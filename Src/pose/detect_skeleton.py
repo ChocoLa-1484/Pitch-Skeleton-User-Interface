@@ -273,6 +273,17 @@ class PoseEstimater:
                 self.person_df['frame_number'] == frame].copy()
         self.pose_revision += 1
 
+    def forget_frames(self, frames):
+        """Drop poses of these frames so they are inferred again (in order)."""
+        frames = {int(f) for f in frames}
+        self.processed_frames -= frames
+        if frames and not self.person_df.empty and 'frame_number' in self.person_df:
+            keep = ~self.person_df['frame_number'].isin(frames)
+            self.person_df = self.person_df[keep].reset_index(drop=True)
+            self.person_data = self.person_df.to_dict('records')
+            self._rebuild_frame_cache()
+        self.pose_revision += 1
+
     def _rebuild_frame_cache(self):
         self.person_df_by_frame = {
             int(frame): group.copy()

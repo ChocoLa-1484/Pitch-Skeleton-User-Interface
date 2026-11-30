@@ -165,9 +165,9 @@ class VideoCaptureThread(QThread):
         self.serial_front = SN1
         self.serial_side = SN2
 
-        # 全幀率錄影：開啟時每一幀都複製原始 Bayer（約 2 MB/幀）保留下來；顯示仍每 3 幀送一次。
-        # 預錄長度 135 幀，179 FPS 下約 0.75 秒，與 60 FPS 模式的 45 幀相同時間長度。
-        self.keep_raw = False
+        # 錄影一律全幀率：每一幀都複製原始 Bayer（約 2 MB/幀）保留下來；顯示仍每 3 幀送一次。
+        # 預錄長度 135 幀，約 0.75 秒。
+        self.keep_raw = True
         self.raw_pre_frames = deque(maxlen=135)
         self.raw_record = None
         self._raw_lock = threading.Lock()
@@ -249,60 +249,6 @@ class VideoCaptureThread(QThread):
                 break
         print(f"[VideoCaptureThread] 停止: 總捕獲 {count} 幀")
         self.cameras.release()
-
-class VideoWriterThread(QThread):
-    # 使用 signal 傳遞狀態更新
-    writeFinished = pyqtSignal()
-
-    def __init__(self, filepath, filepath_2, frame_width, frame_height, fps=30, codec='mp4v'):
-        super().__init__()
-        self.filepath = filepath
-        self.filepath_2 = filepath_2
-        self.frame_width = frame_width
-        self.frame_height = frame_height
-        self.fps = normalize_fps(fps)
-        self.codec = codec
-        self.is_writing = False
-        self.frame = None
-        self.frame_2 = None
-        self.lock = QMutex()
-
-    def run(self):
-        # 在 run 方法中進行視頻寫入
-        fourcc = cv2.VideoWriter_fourcc(*self.codec)
-        self.writer = cv2.VideoWriter(self.filepath, fourcc, self.fps, (self.frame_width, self.frame_height))
-        self.writer_2 = cv2.VideoWriter(self.filepath_2, fourcc, self.fps, (self.frame_width, self.frame_height))
-        # import gc
-        # 持續寫入直到 is_writing 被設置為 False
-        while self.is_writing:
-            self.lock.lock()
-            if self.frame is not None and self.frame_2 is not None:
-                self.writer.write(self.frame)
-                self.writer_2.write(self.frame_2)
-            self.lock.unlock()
-
-        # 錄製結束後釋放資源
-        self.writer.release()
-        self.writer_2.release()
-        self.writeFinished.emit()
-
-    def start_writing(self):
-        self.is_writing = True
-        self.start()
-
-    def stop_writing(self):
-        self.is_writing = False
-        self.wait()
-
-    def write_frame(self, frame, frame_2):
-        # self.lock.lock()
-        self.frame = frame
-        self.frame_2 = frame_2
-        # self.lock.unlock()
-
-    def release(self):
-        self.stop_writing()
-        self.wait()  # 等待執行緒安全結束
 
 class FramesToVideoWriterThread(QThread):
     """后台线程：将帧列表写入两部视频文件"""

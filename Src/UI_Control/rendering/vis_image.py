@@ -97,7 +97,19 @@ class ImageDrawer():
         image = img.copy()
         curr_person_df = self.pose_estimater.getPersonDf(frame_num = frame_num, is_select=True)
         has_person = curr_person_df is not None and not curr_person_df.empty
-        
+        # Coarse-to-fine scans leave gaps outside the keyframe stretch; show the
+        # nearest inferred pose (at most pose_gap_fill frames away) there.
+        gap = getattr(self, 'pose_gap_fill', 0)
+        if not has_person and frame_num is not None and gap:
+            for distance in range(1, gap + 1):
+                for near in (frame_num - distance, frame_num + distance):
+                    curr_person_df = self.pose_estimater.getPersonDf(frame_num=near, is_select=True)
+                    if curr_person_df is not None and not curr_person_df.empty:
+                        has_person = True
+                        break
+                if has_person:
+                    break
+
         if countdown_time is not None:
             self.show_countdown = True
 

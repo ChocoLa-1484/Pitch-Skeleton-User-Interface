@@ -5,7 +5,7 @@ camera_settings:
   offset_y: 58
   pixel_format: BayerRG8
 acquisition_settings:
-  fps: 179
+  fps: 180
 device_settings:
   device_link_throughput_limit: 380160000
 exposure_settings:

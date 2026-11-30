@@ -288,7 +288,8 @@ class PitchReplayTests(unittest.TestCase):
         phase.assert_called_once_with(11)
 
     def test_replay_restores_mer_br_without_roi_or_skeleton(self):
-        payload = {'Keyframes': {'preparation_frame': 2, 'FC': {'frame': 4},
+        payload = {'Analysis': {'event_detection': self.module.EVENT_METHOD},
+                   'Keyframes': {'preparation_frame': 2, 'FC': {'frame': 4},
                     'MER': {'frame': 7, 'shoulder_angle': 160.}, 'BR': {'frame': 10, 'wrist_speed': 15.}}}
         (self.folder / 'CF_test_BRandRapsodo.json').write_text(json.dumps(payload))
         self.assertTrue(self.tab._load_saved_analysis())
@@ -419,7 +420,8 @@ class PitchReplayTests(unittest.TestCase):
         self.tab.single_video_mode = True
         self.tab.video_loader.video_name = self.tab.video_loader.video_name_2 = 'CS_test'
         payload = {'video_name': 'CF_test', 'video_name_2': 'CS_test',
-                   'Analysis': {'pose_frame_number_space': 'playback_timeline', 'frame_offset': 2},
+                   'Analysis': {'pose_frame_number_space': 'playback_timeline', 'frame_offset': 2,
+                                'event_detection': self.module.EVENT_METHOD},
                    'Keyframes': {'FC': {'frame': 4}, 'MER': {'frame': 7}, 'BR': {'frame': 10}}}
         (self.folder / 'CS_test_BRandRapsodo.json').write_text(json.dumps(payload))
         rows = [self.pose_row(i) for i in range(2, 12)]
@@ -478,6 +480,65 @@ class PitchReplayTests(unittest.TestCase):
         with patch.object(self.tab, 'handleVideoEnd') as handle:
             self.tab._finishVideoEnd(1)
         handle.assert_not_called()
+
+    def label_file(self):
+        return self.folder / 'CS_test_keyframe_labels.json'
+
+    def test_keyframe_labels_save_side_frames_and_override_auto_events(self):
+        self.tab.is_video = True
+        self.tab.single_video_mode = False
+        self.tab.frame_offset = 2
+        self.set_events()
+        self.tab._auto_keyframes = {'fc': 4, 'mer': 7, 'br': 10}
+        self.tab.ui.frameSlider.setValue(5)
+        self.tab.set_keyframe_label('fc')
+        self.tab.ui.frameSlider.setValue(9)
+        self.tab.set_keyframe_label('br')
+        data = json.loads(self.label_file().read_text(encoding='utf-8'))
+        # Stored in the side video's own frame indices (timeline - offset).
+        self.assertEqual(data['labels'], {'fc': 3, 'mer': None, 'br': 7})
+        self.assertEqual(data['auto']['fc'], 2)
+        self.assertEqual((self.tab.foot_contact_frame, self.tab.wrist_speed_frame), (5, 9))
+        self.assertEqual(self.tab.ui.footContact_label.text(), '第5幀（標註）')
+        # Automatic detection cannot overwrite a label.
+        result = SimpleNamespace(preparation=1, fc=4, mer=7, br=10, mer_confirmed=True, br_confirmed=True)
+        with patch.object(self.module, 'detect_pitch_events', return_value=result):
+            self.tab._last_phase_frame = -1
+            self.tab.phaseDetection(11)
+        self.assertEqual((self.tab.foot_contact_frame, self.tab.max_shoulder_angle_frame,
+                          self.tab.wrist_speed_frame), (5, 7, 9))
+        # Reloading maps side frames back onto the timeline.
+        self.tab._manual_keyframes = {}
+        self.tab._load_keyframe_labels()
+        self.assertEqual(self.tab._manual_keyframes, {'fc': 5, 'br': 9})
+
+    def test_keyframe_labels_reject_wrong_order_and_clear_restores_auto(self):
+        self.tab.is_video = True
+        self.tab.single_video_mode = True
+        self.set_events()
+        self.tab._auto_keyframes = {'fc': 4, 'mer': 7, 'br': 10}
+        self.tab.ui.frameSlider.setValue(8)
+        self.tab.set_keyframe_label('br')
+        self.tab.ui.frameSlider.setValue(9)
+        self.tab.set_keyframe_label('mer')
+        self.assertIn('FC < MER < BR', self.tab.label_status.text())
+        self.assertNotIn('mer', self.tab._manual_keyframes)
+        self.tab.clear_keyframe_labels()
+        self.assertFalse(self.label_file().exists())
+        self.assertEqual(self.tab.wrist_speed_frame, 10)
+
+    def test_old_rule_results_are_redetected(self):
+        payload = {'video_name': 'CF_test', 'video_name_2': 'CS_test',
+                   'Analysis': {'event_detection': 'side_view_ground_contact_raised_arm_v3',
+                                'pitch_hand': 'right', 'frame_offset': 0},
+                   'Keyframes': {'preparation_frame': 1, 'FC': {'frame': 3}, 'MER': {'frame': 6},
+                                 'BR': {'frame': 8}}}
+        (self.folder / 'CF_test_BRandRapsodo.json').write_text(json.dumps(payload), encoding='utf-8')
+        self.assertFalse(self.tab._load_saved_analysis())
+        payload['Analysis']['event_detection'] = self.module.EVENT_METHOD
+        (self.folder / 'CF_test_BRandRapsodo.json').write_text(json.dumps(payload), encoding='utf-8')
+        self.assertTrue(self.tab._load_saved_analysis())
+        self.assertEqual(self.tab.wrist_speed_frame, 8)
 
 
 if __name__ == '__main__':

@@ -14,7 +14,7 @@ from Src.UI_Control.widgets.keyframe_navigation import bind_keyframe_navigation
 import pandas as pd
 import sys
 import os
-from Src.paths import DB_DIR, RAPSODO_DATA_DIR
+from Src.paths import DB_DIR, RAPSODO_DATA_DIR, RECORD_DIR, OLD_RECORD_DIR
 import math
 from Src.UI_Control.forms.pitch_ui import Ui_pitch_ui
 from Src.UI_Control.widgets.pitch_layout import align_pitch_layout
@@ -23,7 +23,7 @@ from Src.UI_Control.widgets.playVideo_2 import FullscreenVideoDialog
 from datetime import datetime
 import time
 from Src.common.timer import Timer
-from Src.cameras.video_control import Camera, VideoLoader
+from Src.cameras.video_control import Camera, VideoLoader, normalize_fps
 from Src.UI_Control.controllers.selector import PersonSelector, KptSelector
 from Src.analysis.analyze import PoseAnalyzer
 from Src.UI_Control.rendering.vis_image import ImageDrawer
@@ -35,26 +35,35 @@ from Src.analysis.PitchingAnalyzer import PitchingAnalyzer
 from Src.cameras.video_threads import FramesToVideoWriterThread
 from Src.calibration import calib_store
 from Src.cameras.pitch_profiles import save_recording_context, read_recording_context
+from Src.common.players import next_pitch_number, pitcher_folder, VENUES, VENUE_CODES
+from Src.analysis.keyframe_labels import load_labels, save_labels
+from Src.analysis.coarse_fine import coarse_step, coarse_events, dense_window
 from Src.analysis.analysis_io import atomic_json, read_optional_json
 from Src.analysis.pose_replay import pose_timeline, remap_pose_rows, saved_pose_offset, save_pose_timeline
 from Src.rapsodo.capture_tablet_images import TabletImageCaptureThread
 import cv2
 import json
+import gc
 import base64
 import re
+import traceback
+
+# 手動錄影存全幀率原始幀（兩台約 0.7 GB/秒），超過就自動停止
+MANUAL_RECORD_MAX_S = 15
+
 
 class SliderColorOverlay(QWidget):
+    """Phase bands on the frame slider, with each phase's duration above its band."""
+    LABEL_POINT_SIZE = 13  # at least 12 pt so the durations stay readable
+    BAND_HALF_THICKNESS = 6
+
     def __init__(self, slider: QSlider, segments: list, fps: float = 30):
-        """
-        slider: 你要疊的 QSlider
-        segments: list of tuples (start_frame, end_frame, color)
-        """
+        """segments: (start_frame, end_frame, color[, name]) tuples."""
         super().__init__(slider.parent())
         self.slider = slider
         self.segments = segments
         self.fps = fps
-        # 色塊半厚度（像素）。8 代表總厚度約 16px。
-        self.segment_half_thickness = 9
+        self.label_rects = []  # where the last paint put each label (for tests)
         self.setAttribute(Qt.WA_TransparentForMouseEvents)  # 透明且不阻擋滑鼠
         self.setGeometry(self.slider.geometry())
         self.show()
@@ -68,93 +77,44 @@ class SliderColorOverlay(QWidget):
         self.setGeometry(self.slider.geometry())
         super().resizeEvent(event)
 
+    def label_font(self):
+        font = QFont("Microsoft JhengHei", self.LABEL_POINT_SIZE)
+        font.setBold(True)
+        return font
+
     def paintEvent(self, event):
+        self.setGeometry(self.slider.geometry())
+        total = self.slider.maximum() - self.slider.minimum()
+        segments = [seg for seg in self.segments if seg[0] is not None and seg[1] is not None]
+        self.label_rects = []
+        if not segments or total <= 0:
+            return
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
-        self.setGeometry(self.slider.geometry())
-
-        h = self.slider.height()
-        center_y = h // 2
-        half_thickness = max(3, min(int(self.segment_half_thickness), max(3, h // 2 - 2)))
-        groove_rect = QRect(
-            2,
-            center_y - half_thickness,
-            max(1, self.slider.width() - 4),
-            max(1, half_thickness * 2)
-        )
-        total = self.slider.maximum() - self.slider.minimum()
-
-        if self.segments:
-            start = self.segments[0][0]
-            end = self.segments[-1][1]
-            if start is None or end is None:
-                return
-            per_total = end - start
-        else:
-            per_total = self.slider.maximum() - self.slider.minimum()
-
-        if per_total == 0:
-            return
-
-        # 計算上下可用空間高度
-        top_area_height = groove_rect.top()
-        bottom_area_height = self.height() - groove_rect.bottom()
-
-        # 設置文字字體
-        font = QFont("Arial", 18, QFont.Bold)
-        painter.setFont(font)
-
-        for i, (start, end, color) in enumerate(self.segments):
-            # 1. 檢查是否為 None
-            if end is None or total is None:
-                return  # 如果資料還沒準備好，就不要畫這個部分，直接結束繪圖
-            # 2. 檢查分母是否為 0 (避免 ZeroDivisionError)
-            if total == 0:
-                return 
-            # 3. 確保 start 也不為 None (如果有用到的話)
-            start_val = start if start is not None else 0
-            duration = end - start_val
-            x1 = groove_rect.left() + (start_val / total) * groove_rect.width()
-            x2 = groove_rect.left() + (end / total) * groove_rect.width()
-            segment_width = int(x2 - x1)
-            painter.fillRect(QRect(int(x1), groove_rect.top(), segment_width, groove_rect.height()), color)
-            painter.setPen(color)
-            
-            # 計算百分比
-            percentage = (duration / per_total) * 100
-            
-            # 格式化標籤：Frame 數 / 百分比
-            fps = self.fps if self.fps and self.fps > 0 else 60
-            seconds = duration / fps
-            label = f"{seconds:.2f}s"
-            # label = f"{seconds:.2f}s ({percentage:.1f}%)"
-            
-            # 定義文字繪圖區域
-            # 讓文字繪製在軌道上方，並位於該區塊的中心
-            metrics = painter.fontMetrics()
-            text_width_needed = metrics.horizontalAdvance(label) + 10 # 4px padding
-            text_x = int(x1 + segment_width / 2 - text_width_needed / 2)
-            # 第2個phase (i=1) 的文字標籤往左移
-            # if i == 1:
-            #     text_x -= 30
-            # elif i == 3:
-            #     text_x += 20
-            # 決定 Y 層次： i 為偶數畫上方，i 為奇數畫下方
-            if i % 2 == 0:
-                # 繪製在上方區域 (Y 從 0 開始)
-                text_y_start = 0
-                text_height = top_area_height
-                
-            else:
-                # 繪製在下方區域 (Y 從軌道底部開始)
-                text_y_start = groove_rect.bottom()
-                text_height = bottom_area_height
-            
-            # 文字矩形：使用整個區塊寬度，但高度只佔上半部分
-            text_rect = QRect(text_x, text_y_start, text_width_needed, text_height)
-
-            # 確保文字區塊足夠大，避免繪製過多小區塊的標籤
-            painter.drawText(text_rect, Qt.AlignCenter, label)
+        painter.setFont(self.label_font())
+        metrics = painter.fontMetrics()
+        width = max(1, self.width() - 4)
+        band_top = self.height() // 2 - self.BAND_HALF_THICKNESS
+        band_height = self.BAND_HALF_THICKNESS * 2
+        label_height = min(metrics.height(), band_top)
+        fps = self.fps if self.fps and self.fps > 0 else 60
+        next_free_x = 0
+        for start, end, color, *name in segments:
+            x1 = 2 + start / total * width
+            x2 = 2 + end / total * width
+            painter.fillRect(QRect(int(x1), band_top, max(1, int(x2 - x1)), band_height), color)
+            label = f"{name[0]} " if name else ""
+            label += f"{(end - start) / fps:.2f}s"
+            text_width = metrics.horizontalAdvance(label) + 6
+            # Centre over the band, but never on top of the previous label.
+            x = max(int((x1 + x2) / 2 - text_width / 2), next_free_x)
+            x = min(x, self.width() - text_width)
+            rect = QRect(max(0, x), 0, text_width, label_height)
+            painter.setPen(QColor(color).darker(135))
+            painter.drawText(rect, Qt.AlignCenter, label)
+            self.label_rects.append(rect)
+            next_free_x = rect.right() + 8
+        painter.end()
 
 
 class SpinDirectionWidget(QWidget):
@@ -262,7 +222,33 @@ class SingleVideoKeyframeWorker(QThread):
             "total_frames": total_frames if total_frames > 0 else len(frames),
         })
 
+class TaskThread(QThread):
+    """Run one callable off the UI thread; ``done`` carries its return value."""
+    done = pyqtSignal(object)
+    failed = pyqtSignal(str)
+
+    def __init__(self, task, parent=None):
+        super().__init__(parent)
+        self.task = task
+
+    def run(self):
+        try:
+            self.done.emit(self.task())
+        except Exception as exc:
+            traceback.print_exc()
+            self.failed.emit(str(exc))
+
+
+def bayer_pairs_to_bgr(frames):
+    """Recorded (front, side) raw Bayer pairs as two BGR frame lists."""
+    def bgr(image):
+        return cv2.cvtColor(image, cv2.COLOR_BayerBG2BGR) if image.ndim == 2 else image
+    return [bgr(f) for f, _ in frames], [bgr(f2) for _, f2 in frames]
+
+
 class PosePitchTabControl(QWidget):
+    scanProgress = pyqtSignal(str)
+
     def __init__(self, model:Model, parent=None):
         super().__init__(parent)
         self.ui = Ui_pitch_ui()
@@ -276,7 +262,7 @@ class PosePitchTabControl(QWidget):
         self.fullscreen_view_1 = None  # 對應 FrameView
         self.fullscreen_view_2 = None  # 對應 FrameView_2
         self.play2videos = False
-        self.load_video_list(str(DB_DIR / "Record"))
+        self.load_video_list(str(RECORD_DIR))
         self.video_filename = None  # 用來保存最新錄製的影片路徑
         self.video_filename_2 = None
         self.overlay = None  # 初始化 SliderColorOverlay
@@ -297,6 +283,9 @@ class PosePitchTabControl(QWidget):
             Qt.Key_Space: self.playBtnClicked,
             Qt.Key_A: lambda: self.ui.frameSlider.setValue(self.ui.frameSlider.value() - 1),
             Qt.Key_D: lambda: self.ui.frameSlider.setValue(self.ui.frameSlider.value() + 1),
+            Qt.Key_F: lambda: self.set_keyframe_label('fc'),
+            Qt.Key_M: lambda: self.set_keyframe_label('mer'),
+            Qt.Key_B: lambda: self.set_keyframe_label('br'),
         }
 
     def _applyStartupWindowGeometry(self):
@@ -331,22 +320,15 @@ class PosePitchTabControl(QWidget):
         self.view_scene_2.clear()
         self.is_pitching = False
         self.output_dir = None
+        self.current_player = None
+        self._recording_pitcher = None
         self.mer_locked = False
         self.release_locked = False
         # 投球錄影快取（已由 Camera 負責管理）
         self.is_auto_recording = False
         self.camera_fps = 60
-        self.video_writer_thread = None  # 後台寫入線程
-        # 錄影幀率：60 為原本行為（每 3 幀存 1 幀），179 為全幀率（存原始 Bayer，寫檔時轉色）
-        self.recordRateLabel = QLabel("錄影幀率：", self.ui.camerSettingGroupBox)
-        self.recordRateCombo = QComboBox(self.ui.camerSettingGroupBox)
-        self.recordRateCombo.addItems(["60 FPS", "179 FPS（全幀率）"])
-        record_rate_row = QHBoxLayout()
-        record_rate_row.addWidget(self.recordRateLabel)
-        record_rate_row.addWidget(self.recordRateCombo)
-        record_rate_row.setStretch(0, 2)
-        record_rate_row.setStretch(1, 2)
-        self.ui.verticalLayout_9.addLayout(record_rate_row)
+        self.video_writer_thread = None  # 後台寫入線程（錄影一律全幀率，存原始 Bayer，寫檔時轉色）
+        self.manual_writer_thread = None
         self.pitchCount = 0
         self._resolution_base_text = "(0, 0) - "
         self._perf_ema_ms = {'detect': 0.0, 'analyze': 0.0, 'draw': 0.0, 'total': 0.0}
@@ -413,6 +395,7 @@ class PosePitchTabControl(QWidget):
         self.is_processed = False
         self.play_times = 1
         self.is_auto_recorded_video = False  # 標記是否為自動錄影產生的影片
+        self._poses_prescanned = False  # 已先粗後細掃過骨架：播放時不再逐幀推論
         self._video_end_pending = False
         self._analysis_dirty = False
         self._analysis_finalized = False
@@ -453,9 +436,27 @@ class PosePitchTabControl(QWidget):
         # 投球動作分析器
         self.pitching_analyzer = PitchingAnalyzer()
 
-        self.ui.videoTree.setSelectionMode(QAbstractItemView.MultiSelection)
+        # Click selects one pitch; Ctrl+click adds a second video (front + side).
+        self.ui.videoTree.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.tree =  self.ui.videoTree
-        
+        # Clicking a video (or a pitch folder) in the list loads and analyses it.
+        self.tree.setToolTip("點資料夾內的影片（或一球的資料夾）即可載入並分析")
+        tree_layout = self.ui.verticalLayout_4
+        # Playback speed beside the replay list (it used to sit on the camera tab).
+        speed_row = QHBoxLayout()
+        speed_row.addWidget(QLabel("回放速率"))
+        self.ui.slowMotionInput.setLayoutDirection(Qt.LeftToRight)
+        self.ui.slowMotionInput.setToolTip("影片回放速度：1.0 為原速，0.25 為四分之一慢動作")
+        speed_row.addWidget(self.ui.slowMotionInput, 1)
+        tree_layout.insertLayout(tree_layout.indexOf(self.tree), speed_row)
+        # Wait after an auto-recorded replay before returning live: fixed at 5 s.
+        for widget in (self.ui.label, self.ui.label_5, self.ui.label_6, self.ui.comboBox):
+            widget.hide()
+        self._manual_keyframes = {}
+        self._auto_keyframes = {}
+        self._build_label_panel()
+        self._build_venue_row()
+
         # 建立投手選擇互斥按鈕組
         self.pitch_button_group = QButtonGroup()
         self.pitch_button_group.addButton(self.ui.pitchInput_L, 0)  # 左投
@@ -503,7 +504,6 @@ class PosePitchTabControl(QWidget):
         self.bindVideoUI()
         self.bindCheckBox()
         self.checkBox(visible=False)  # 初始隱藏分析相關的 checkbox
-        self.recordRateCombo.currentIndexChanged.connect(self.onRecordRateChanged)
         self.ui.spinBox.valueChanged.connect(self.onRapsodoSpinChanged)
     
     def bindVideoUI(self):
@@ -527,6 +527,7 @@ class PosePitchTabControl(QWidget):
         )
         self.ui.frameSlider.valueChanged.connect(self.analyzeFrame)
         self.ui.frameSlider.valueChanged.connect(self.syncFullscreenSlider)
+        self.scanProgress.connect(self.ui.frameNumLabel.setText)
 
         self.ui.FrameView.mousePressEvent = self.mousePressEvent
         self.ui.FrameView_2.mousePressEvent = self.mousePressEvent
@@ -544,19 +545,6 @@ class PosePitchTabControl(QWidget):
         self.ui.skeletonVideoCheckBox.stateChanged.connect(self.toggleSkeletonVideo)
         self.ui.showBR_checkBox.stateChanged.connect(self.toggleShowBRPoints)
 
-    def onRecordRateChanged(self, index):
-        full_rate = index == 1
-        if (self.is_auto_recording or self.camera.is_auto_recording or
-                (self.camera.video_writer is not None and self.camera.video_writer.is_writing)):
-            # 錄影途中切換會讓前後幀來源不一致，先擋下
-            self.recordRateCombo.blockSignals(True)
-            self.recordRateCombo.setCurrentIndex(1 if self.camera.full_rate_recording else 0)
-            self.recordRateCombo.blockSignals(False)
-            print("[AutoRecord] 錄影中無法切換錄影幀率")
-            return
-        self.camera.set_full_rate_recording(full_rate)
-        print(f"[AutoRecord] 錄影幀率切換為 {'179（全幀率）' if full_rate else '60'} FPS")
-
     def playBtnClicked(self):
         if self.single_video_scan_running:
             return
@@ -573,7 +561,8 @@ class PosePitchTabControl(QWidget):
         self.ui.playBtn.setText("||" if self.is_play else "▶︎")
         if self.is_play:
             # 開始播放時自動啟用骨架檢測
-            if not self.single_video_mode and not self._analysis_finalized:
+            if (not self.single_video_mode and not self._analysis_finalized
+                    and not self._poses_prescanned):
                 self.ui.skeletonVideoCheckBox.setCheckState(2)
             self.playFrame(self.ui.frameSlider.value())
         else:
@@ -721,6 +710,11 @@ class PosePitchTabControl(QWidget):
 
     def toggleCamera(self, state:int):
         """Toggle the camera on/off based on checkbox state."""
+        if state == 2 and self.single_video_scan_running:
+            self.ui.cameraCheckBox.blockSignals(True)
+            self.ui.cameraCheckBox.setChecked(False)
+            self.ui.cameraCheckBox.blockSignals(False)
+            return  # A scan owns the pose estimators; wait for it to finish.
         if state == 2:
             self.reset()
             self.ui.selectCheckBox.setCheckState(0)
@@ -728,6 +722,7 @@ class PosePitchTabControl(QWidget):
             self.ui.skeletonVideoCheckBox.setCheckState(0)
             self.ui.selectKptCheckBox.setCheckState(0)
             self.is_video = False
+            self._manual_keyframes = {}  # Labels belong to a loaded video, not the live camera.
             try:
                 frame_width, frame_height, fps = self.camera.toggleCamera(True)
             except Exception as exc:
@@ -779,13 +774,24 @@ class PosePitchTabControl(QWidget):
         """Start or stop video recording."""
         if state == 2:
             self.startRecording()
-            print("record!!")
         else:
             if self.camera is None:
                 return
-            print("stop record!!")
-            self.camera.stop_recording()
-            self.load_video_list(str(DB_DIR / "Record"))
+            frames, fps = self.camera.stop_recording()
+            if not frames:
+                return
+            write_fps = round(fps)
+            print(f"[Record] 停止手動錄影：{len(frames)} 幀，實測 {fps:.1f} FPS，背景寫檔中")
+            self.ui.RecordStatelabel.setText("寫入影片中...")
+            self.manual_writer_thread = FramesToVideoWriterThread(
+                frames, self.camera.video_path, self.camera.video_path_2, fps=write_fps)
+            self.manual_writer_thread.finished.connect(self.onManualWriteFinished)
+            self.manual_writer_thread.error.connect(self.onVideoWriteError)
+            self.manual_writer_thread.start()
+
+    def onManualWriteFinished(self):
+        self.ui.RecordStatelabel.setText("影片已儲存")
+        self.load_video_list(str(RECORD_DIR))
 
     def saveCalibrationSnapshot(self):
         """把目前的校正值存進這筆錄影的資料夾，3D 分頁日後依此重建。"""
@@ -793,28 +799,76 @@ class PosePitchTabControl(QWidget):
         front_sn = getattr(thread, 'serial_front', None)
         side_sn = getattr(thread, 'serial_side', None)
         try:
-            context = save_recording_context(self.output_dir, self.camera.pitch_hand, front_sn, side_sn)
+            context = save_recording_context(self.output_dir, self.camera.pitch_hand, front_sn, side_sn,
+                                             pitcher=getattr(self, '_recording_pitcher', None))
             ok = bool(context["calibrations"])
             msg = "；".join(context["warnings"]) or "已儲存左右投相機資訊與可用的校正快照"
         except Exception as e:
             ok, msg = False, str(e)
         print(f"[Calibration] {msg}" if ok else f"[Calibration] 未存校正快照：{msg}")
 
+    def set_current_player(self, player):
+        """Registered player from the roster, or None to use the typed PitcherID."""
+        changed = (player or {}).get("code") != (self.current_player or {}).get("code")
+        self.current_player = player
+        self.ui.PitcherID.setReadOnly(player is not None)
+        self.ui.addPitcherButton.setEnabled(player is None)
+        if player is not None:
+            self.ui.PitcherID.setText(player["code"])
+        if player is not None and player.get("venue") in VENUES:
+            # The roster venue is only a default: the session's venue menu decides the folder.
+            self.venueCombo.setCurrentIndex(self.venueCombo.findData(player["venue"]))
+        if changed:
+            self.pitchCount = 0
+            self.ui.PitchCountLabel.setText(f"{self.pitchCount}")
+
+    def _build_venue_row(self):
+        """場地 menu under the player row; recordings go to Record/<venue code>/..."""
+        self.venueCombo = QComboBox()
+        for venue in VENUES:
+            self.venueCombo.addItem(f"{venue}（{VENUE_CODES[venue]}）", venue)
+        self.venueCombo.setToolTip("這次錄影的場地，決定存檔資料夾：Record/<場地代碼>/<日期>/Pitcher<編號>/")
+        self.venueCombo.setCurrentIndex(self.venueCombo.findData("實驗室"))
+        row = QHBoxLayout()
+        self.venueLabel = QLabel("場地:")
+        row.addWidget(self.venueLabel)
+        row.addWidget(self.venueCombo, 1)
+        self.ui.verticalLayout_10.insertLayout(1, row)
+
+    def _prepare_recording_paths(self):
+        """Create this pitch's folder and file names; P number continues today's numbering.
+
+        Record/<venue code>/<date>/Pitcher<code>/<date_time>_P<nn>/
+        """
+        player = self.current_player
+        typed = self.ui.PitcherID.text().strip()
+        # The ID becomes a folder name, so keep it ASCII (OpenCV cannot open Chinese paths).
+        pitcher_id = player["code"] if player else (re.sub(r'[^A-Za-z0-9_-]', '_', typed)[:20] or "Unknown")
+        venue = self.venueCombo.currentData()
+        now = datetime.now()
+        current_date = now.strftime("%Y%m%d")
+        current_time = now.strftime("%Y%m%d_%H%M")
+        folder = pitcher_folder(venue, current_date, pitcher_id, RECORD_DIR)
+        pitch_no = next_pitch_number(folder)
+        stem = f'{current_time}_Pitcher{pitcher_id}_P{pitch_no:02d}'
+        self.output_dir = str(folder / f'{current_time}_P{pitch_no:02d}')
+        os.makedirs(self.output_dir, exist_ok=True)
+        self._recording_pitcher = dict(player) if player else {"code": pitcher_id, "name": typed}
+        self._recording_pitcher["pitch_number"] = pitch_no
+        self._recording_pitcher["recording_venue"] = venue
+        self.saveCalibrationSnapshot()
+        self.video_filename = os.path.join(self.output_dir, f'CF_{stem}.mp4')
+        self.video_filename_2 = os.path.join(self.output_dir, f'CS_{stem}.mp4')
+
     def startRecording(self):
         """Start recording the video."""
-        if self.camera is None:
+        if self.camera is None or self.camera.video_thread is None or self.camera.is_recording:
             self.ui.recordCheckBox.setCheckState(0)
             return
-        pitcher_id = self.ui.PitcherID.text().strip() or "Unknown"
-        pitch_no = self.pitchCount + 1
-        current_date = datetime.now().strftime("%Y%m%d")
-        current_time = datetime.now().strftime("%Y%m%d_%H%M")
-        self.output_dir = f'{DB_DIR.as_posix()}/Record/{current_date}_Pitcher{pitcher_id}/{current_time}_P{pitch_no:02d}'
-        os.makedirs(self.output_dir, exist_ok=True)
-        self.saveCalibrationSnapshot()
-        self.video_filename = os.path.join(self.output_dir, f'CF_{current_time}_Pitcher{pitcher_id}_P{pitch_no:02d}.mp4')
-        self.video_filename_2 = os.path.join(self.output_dir, f'CS_{current_time}_Pitcher{pitcher_id}_P{pitch_no:02d}.mp4')
+        self._prepare_recording_paths()
         self.camera.startRecording(self.video_filename, self.video_filename_2)
+        self.ui.RecordStatelabel.setText(f"手動錄影中（最多 {MANUAL_RECORD_MAX_S} 秒）")
+        print(f"[Record] 開始手動錄影（全幀率，最多 {MANUAL_RECORD_MAX_S} 秒）")
 
     def startTabletCapture(
         self,
@@ -1366,24 +1420,29 @@ class PosePitchTabControl(QWidget):
         self.preparation_frame, self.foot_contact_frame = result.preparation, result.fc
         self.max_shoulder_angle_frame, self.wrist_speed_frame = result.mer, result.br
         self.mer_locked, self.release_locked = result.mer_confirmed, result.br_confirmed
-        if previous != (result.fc, result.mer, result.br):
+        self._auto_keyframes = {'fc': result.fc, 'mer': result.mer, 'br': result.br}
+        self._apply_manual_keyframes()
+        current = (self.foot_contact_frame, self.max_shoulder_angle_frame, self.wrist_speed_frame)
+        if previous != current:
             self.max_shoulder_angle_value = -np.inf
             self.max_wrist_speed_after_er = -np.inf
             self.release_view_rendered = False
             self._render_keyframe_results()
-        elif result.br is not None and frame_num == result.br + 7:
+        elif self.wrist_speed_frame is not None and frame_num == self.wrist_speed_frame + 7:
             self._render_keyframe_results()
+        self._update_phase_segments()
 
+    def _update_phase_segments(self):
         # 設置顏色區段（僅加入有效區間）
         segments = []
         if self.preparation_frame is not None and self.foot_contact_frame is not None:
-            segments.append((self.preparation_frame, self.foot_contact_frame, QColor("#1C7CDB")))
+            segments.append((self.preparation_frame, self.foot_contact_frame, QColor("#1C7CDB"), "跨步"))
         if self.foot_contact_frame is not None and self.max_shoulder_angle_frame is not None:
-            segments.append((self.foot_contact_frame, self.max_shoulder_angle_frame, QColor("#C90E0E")))
+            segments.append((self.foot_contact_frame, self.max_shoulder_angle_frame, QColor("#C90E0E"), "舉臂"))
         if self.max_shoulder_angle_frame is not None and self.wrist_speed_frame is not None:
-            segments.append((self.max_shoulder_angle_frame, self.wrist_speed_frame, QColor("#F2A900")))
+            segments.append((self.max_shoulder_angle_frame, self.wrist_speed_frame, QColor("#F2A900"), "加速"))
         if self.wrist_speed_frame is not None:
-            segments.append((self.wrist_speed_frame, self.wrist_speed_frame + 7, QColor("#00AC2D")))
+            segments.append((self.wrist_speed_frame, self.wrist_speed_frame + 7, QColor("#00AC2D"), "跟隨"))
         
         # 更新 Slider 顏色覆蓋層
         overlay_fps = self.video_loader.video_fps if self.video_loader.video_fps else self.camera_fps
@@ -1392,6 +1451,169 @@ class PosePitchTabControl(QWidget):
         else:
             self.overlay.fps = overlay_fps
             self.overlay.updateSegments(segments)
+
+    KEYFRAME_FIELDS = (('fc', 'foot_contact_frame', 'FC'),
+                       ('mer', 'max_shoulder_angle_frame', 'MER'),
+                       ('br', 'wrist_speed_frame', 'BR'))
+
+    def _build_label_panel(self):
+        box = QGroupBox("關鍵幀標註")
+        layout = QVBoxLayout(box)
+        hint = QLabel("移到正確畫面後按按鈕或 F / M / B，立即存檔並取代自動判定。")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+        # Follows the slider / A–D keys, so the frame being labelled is always visible.
+        self.label_frame = QLabel("目前：—")
+        self.label_frame.setStyleSheet('font-size: 16pt; font-weight: 700;')
+        self.label_frame.setAlignment(Qt.AlignCenter)
+        layout.addWidget(self.label_frame)
+        row = QHBoxLayout()
+        self.label_buttons = {}
+        for key, _, title in self.KEYFRAME_FIELDS:
+            button = QPushButton(f"設為 {title}")
+            button.clicked.connect(lambda checked=False, k=key: self.set_keyframe_label(k))
+            row.addWidget(button)
+            self.label_buttons[key] = button
+        layout.addLayout(row)
+        self.clear_labels_button = QPushButton("清除本球標註")
+        self.clear_labels_button.clicked.connect(self.clear_keyframe_labels)
+        layout.addWidget(self.clear_labels_button)
+        self.label_status = QLabel("載入影片後即可標註。")
+        self.label_status.setWordWrap(True)
+        layout.addWidget(self.label_status)
+        # Own sidebar tab beside 回放, so the replay list keeps its room.
+        page = QWidget()
+        page_layout = QVBoxLayout(page)
+        page_layout.addWidget(box)
+        page_layout.addStretch(1)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QScrollArea.NoFrame)
+        scroll.setWidget(page)
+        tabs = self.ui.tabWidget
+        replay = next((i for i in range(tabs.count()) if tabs.tabText(i) == "回放"), tabs.count() - 1)
+        tabs.insertTab(replay + 1, scroll, "關鍵幀標註")
+        self.label_panel = box
+
+    def _show_label_frame(self, frame_num):
+        total = self.video_loader.total_frames
+        if not total:
+            self.label_frame.setText("目前：—")
+            return
+        fps = self.video_loader.video_fps or 60
+        self.label_frame.setText(f"目前 第 {frame_num} 幀\n共 {total} 幀・{frame_num / fps:.2f} s")
+
+    def _side_video(self):
+        """(folder, stem, offset) of the side video; labels use its own frame indices."""
+        loader = self.video_loader
+        path = getattr(loader, 'video_path_2', None)
+        if not path or not loader.total_frames:
+            return None
+        offset = 0 if self.single_video_mode else self.frame_offset
+        return os.path.dirname(path), loader.video_name_2, offset
+
+    def _load_keyframe_labels(self):
+        self._manual_keyframes = {}
+        self._auto_keyframes = {}
+        side = self._side_video()
+        if side is None:
+            self.label_status.setText("載入影片後即可標註。")
+            return
+        folder, name, offset = side
+        try:
+            labels = load_labels(folder, name) or {}
+        except (OSError, ValueError) as exc:
+            self.label_status.setText(f"標註檔無法讀取：{exc}")
+            return
+        self._manual_keyframes = {key: frame + offset for key, frame in labels.items() if frame is not None}
+        self._show_label_status()
+
+    def _apply_manual_keyframes(self):
+        for key, attr, _ in self.KEYFRAME_FIELDS:
+            frame = self._manual_keyframes.get(key)
+            if frame is not None:
+                setattr(self, attr, frame)
+        if 'mer' in self._manual_keyframes:
+            self.mer_locked = True
+        if 'br' in self._manual_keyframes:
+            self.release_locked = True
+
+    def _labeling_ready(self):
+        if not self.is_video or self.single_video_scan_running or self._side_video() is None:
+            self.label_status.setText("請先載入影片再標註。")
+            return False
+        return True
+
+    def set_keyframe_label(self, key):
+        """Mark the current slider frame as FC/MER/BR for this pitch and save it."""
+        if not self._labeling_ready():
+            return
+        manual = dict(self._manual_keyframes)
+        manual[key] = self.ui.frameSlider.value()
+        if self._store_labels(manual) and self.is_play:
+            self.playBtnClicked()
+
+    def clear_keyframe_labels(self):
+        if not self._labeling_ready() or not self._manual_keyframes:
+            return
+        cleared = dict(self._manual_keyframes)
+        if self._store_labels({}):
+            # Bring back the automatic result for the cleared events.
+            for key, attr, _ in self.KEYFRAME_FIELDS:
+                if key in cleared:
+                    setattr(self, attr, self._auto_keyframes.get(key))
+            self._render_keyframe_results()
+            self._update_phase_segments()
+
+    def _store_labels(self, manual):
+        folder, name, offset = self._side_video()
+        frames_2 = self.video_loader.video_frames_2
+        try:
+            save_labels(folder, name, {k: f - offset for k, f in manual.items()},
+                        fps=self.video_loader.video_fps,
+                        total_frames=len(frames_2) if frames_2 is not None else self.video_loader.total_frames,
+                        pitch_hand="right" if self.ui.pitchInput.isChecked() else "left",
+                        auto={k: (f - offset if f is not None else None)
+                              for k, f in self._auto_keyframes.items()},
+                        auto_method=EVENT_METHOD)
+        except (OSError, ValueError) as exc:
+            self.label_status.setText(f"未儲存：{exc}")
+            return False
+        self._manual_keyframes = manual
+        self._apply_manual_keyframes()
+        self._analysis_dirty = True
+        self._analysis_finalized = False
+        self.max_shoulder_angle_value = -np.inf
+        self.max_wrist_speed_after_er = -np.inf
+        self._render_keyframe_results()
+        self._update_phase_segments()
+        self._show_label_status()
+        return True
+
+    def _show_label_status(self):
+        if not self._manual_keyframes:
+            self.label_status.setText("本球尚未標註（顯示自動判定）。")
+            return
+        fps = self.video_loader.video_fps or 60
+        parts = [f"{title} 第{self._manual_keyframes[key]}幀（{self._manual_keyframes[key] / fps:.2f} s）"
+                 for key, _, title in self.KEYFRAME_FIELDS if key in self._manual_keyframes]
+        missing = [title for key, _, title in self.KEYFRAME_FIELDS if key not in self._manual_keyframes]
+        text = "已標註：" + "、".join(parts)
+        if missing:
+            text += "\n未標註：" + "、".join(missing) + "（使用自動判定）"
+        self.label_status.setText(text)
+
+    def _show_manual_marks(self):
+        labels = {'fc': self.ui.footContact_label, 'mer': self.ui.maxER_label, 'br': self.ui.release_label}
+        locked = {'fc': True, 'mer': self.mer_locked, 'br': self.release_locked}
+        for key, attr, _ in self.KEYFRAME_FIELDS:
+            frame = getattr(self, attr)
+            if frame is None:
+                labels[key].setText("未找到")
+            elif key in self._manual_keyframes:
+                labels[key].setText(f"第{frame}幀（標註）")
+            else:
+                labels[key].setText(f"第{frame}幀" + ("" if locked[key] else "（候選）"))
 
     def resetPhaseDetection(self):
         """重置階段檢測相關變量"""
@@ -1433,14 +1655,9 @@ class PosePitchTabControl(QWidget):
                            or frame_num == self.video_loader.total_frames - 1)
             video_fps = self.video_loader.video_fps if self.video_loader.video_fps else 60
 
-            if self.preparation_frame is not None and self.wrist_speed_frame is not None:
-                start_frame = self.preparation_frame
-                end_frame = self.wrist_speed_frame + 7
-                total_seconds = max(0.0, (end_frame - start_frame) / video_fps)
-                self.ui.frameNumLabel.setText(f'{frame_num}/{self.video_loader.total_frames - 1} ({total_seconds :.2f}s)')
-            else:
-                total_seconds = self.video_loader.total_frames / video_fps
-                self.ui.frameNumLabel.setText(f'{frame_num}/{self.video_loader.total_frames - 1}')
+            # Current position / whole clip; the phase durations are on the slider bands.
+            self.ui.frameNumLabel.setText(self._time_text(frame_num))
+            self._show_label_frame(frame_num)
 
             frame, frame_2 = self.video_loader.getVideoImage(frame_num)
             if self.ui.skeletonVideoCheckBox.isChecked():
@@ -1508,6 +1725,9 @@ class PosePitchTabControl(QWidget):
                 total_ms = (time.perf_counter() - total_start) * 1000.0
                 # self._update_perf_status(detect_ms, analyze_ms, draw_ms, total_ms, fps=fps)
 
+                if self.camera.manual_record_seconds() >= MANUAL_RECORD_MAX_S:
+                    # 全幀率原始幀約 0.7 GB/秒，達上限自動停止以免記憶體用盡
+                    self.ui.recordCheckBox.setCheckState(0)
                 if self.is_auto_recording and self.camera.record_frames is not None:
                     # 以顯示幀數計時（約 60 FPS 下 135 幀 = 2.25 秒），全幀率模式錄影長度相同
                     new_frames_count = self.camera.auto_record_display_frames()
@@ -1521,7 +1741,7 @@ class PosePitchTabControl(QWidget):
             return
         self._video_end_pending = False
         self.handleVideoEnd()
-        self.load_video_list(str(DB_DIR / "Record"))
+        self.load_video_list(str(RECORD_DIR))
 
     def _get_video_end_delay_ms(self) -> int:
         """根據 comboBox 的設定取得影片結束後的等待時間（毫秒）。"""
@@ -1713,6 +1933,7 @@ class PosePitchTabControl(QWidget):
             "Analysis": {
                 "schema": "pitch_2d_analysis_v1",
                 "event_detection": EVENT_METHOD,
+                "manual_events": sorted(self._manual_keyframes),
                 "pitch_hand": "right" if self.ui.pitchInput.isChecked() else "left",
                 "pose_frame_number_space": "playback_timeline",
                 "frame_offset": self.video_loader.frame_offset,
@@ -1888,39 +2109,48 @@ class PosePitchTabControl(QWidget):
         # self.initAnalyzeFrame()
 
     def load_video_list(self, root_folder):
-        """掃描所有子資料夾並分類加入 Tree"""
+        """List every folder under root_folder that holds videos, at any depth.
+
+        Recordings from before the Db reorganisation follow as one 舊資料 folder.
+        """
+        self.tree.clear()
+        if os.path.isdir(root_folder):
+            self._add_video_folder(self.tree.invisibleRootItem(), root_folder)
+        old = str(self.old_record_dir)
+        if os.path.isdir(old) and os.path.normcase(os.path.abspath(old)) != os.path.normcase(os.path.abspath(root_folder)):
+            item = QTreeWidgetItem()
+            item.setText(0, "舊資料（Db_old）")
+            item.setToolTip(0, old)
+            if self._add_video_folder(item, old):
+                self.tree.addTopLevelItem(item)
+
+    old_record_dir = OLD_RECORD_DIR
+
+    def _add_video_folder(self, parent, folder):
+        """Add folder's subfolders and videos under parent; False if it has none."""
         video_exts = (".mp4", ".avi", ".mov", ".mkv", ".wmv")
-        self.tree.clear()  # 清空 TreeWidget
-        if not os.path.isdir(root_folder):
-            # 全新安裝尚未錄影時 Db/Record 不存在；列表留空，錄影時才會建立（P1-013）
-            return
-        for pitcher_folder in os.listdir(root_folder):
-            pitcher_path = os.path.join(root_folder, pitcher_folder)
-            if not os.path.isdir(pitcher_path):
-                continue
-
-            pitcher_item = QTreeWidgetItem(self.tree)
-            pitcher_item.setText(0, pitcher_folder)
-
-            for play_folder in os.listdir(pitcher_path):
-                play_path = os.path.join(pitcher_path, play_folder)
-                if not os.path.isdir(play_path):
-                    continue
-
-                play_item = QTreeWidgetItem(pitcher_item)
-                play_item.setText(0, play_folder)
-                play_item.setData(0, Qt.UserRole, play_path)  # 儲存播放資料夾路徑
-
-                for file in os.listdir(play_path):
-                    # 過濾掉檔名包含 "Sk26" 的文件
-                    if "Sk26" in file:
-                        continue
-                    
-                    if file.lower().endswith(video_exts):
-                        video_path = os.path.join(play_path, file)
-                        video_item = QTreeWidgetItem(play_item)
-                        video_item.setText(0, file)
-                        video_item.setData(0, 1, video_path)  # 儲存影片路徑
+        try:
+            entries = sorted(os.scandir(folder), key=lambda e: e.name.lower())
+        except OSError:
+            return False
+        found = False
+        for entry in entries:
+            if entry.is_dir():
+                item = QTreeWidgetItem()
+                item.setText(0, entry.name)
+                if self._add_video_folder(item, entry.path):
+                    parent.addChild(item)
+                    found = True
+        # 過濾掉畫好骨架的影片（檔名含 "Sk26"）
+        videos = [e for e in entries if e.is_file() and e.name.lower().endswith(video_exts)
+                  and "Sk26" not in e.name]
+        if videos and parent is not self.tree.invisibleRootItem():
+            parent.setData(0, Qt.UserRole, folder)  # 儲存播放資料夾路徑
+        for entry in videos:
+            video_item = QTreeWidgetItem(parent)
+            video_item.setText(0, entry.name)
+            video_item.setData(0, 1, entry.path)  # 儲存影片路徑
+        return found or bool(videos)
 
     @staticmethod
     def _find_side_video(folder):
@@ -1966,12 +2196,6 @@ class PosePitchTabControl(QWidget):
             if len(folder_videos) >= 1:
                 selected_items = folder_videos
 
-        # 清除 checkbox 狀態
-        self.ui.startPitchCheckBox.setCheckState(0)
-        self.ui.showSkeletonCheckBox.setCheckState(0)
-        self.ui.skeletonVideoCheckBox.setCheckState(0)
-        self.ui.cameraCheckBox.setCheckState(0)
-
         # 多於 2 個影片則只保留前兩個
         if len(selected_items) > 2:
             video_paths = [os.path.abspath(item.data(0, 1)) for item in selected_items]
@@ -1986,7 +2210,11 @@ class PosePitchTabControl(QWidget):
         elif len(selected_items) == 1:
             video_paths = [os.path.abspath(selected_items[0].data(0, 1))]
         else:
-            video_paths = []
+            # A folder that only holds other folders: open or close it instead.
+            if len(selected_tree_items) == 1:
+                folder = selected_tree_items[0]
+                folder.setExpanded(not folder.isExpanded())
+            return
 
         # 只點一個項目（一支影片或一球的資料夾）時，一律改用該球的側面（CS）影片做單影片分析：
         # 2D 生物力學只用側面計算，只選到正面（CF）會分析錯視角（TODO P1-001）。
@@ -2006,6 +2234,15 @@ class PosePitchTabControl(QWidget):
             by_prefix = {os.path.basename(p)[:3].upper(): p for p in video_paths}
             if set(by_prefix) == {"CF_", "CS_"}:
                 video_paths = [by_prefix["CF_"], by_prefix["CS_"]]
+        self._open_replay_videos(video_paths)
+
+    def _open_replay_videos(self, video_paths):
+        """Load [front, side] (or one side video) for replay and analysis."""
+        # 清除 checkbox 狀態
+        self.ui.startPitchCheckBox.setCheckState(0)
+        self.ui.showSkeletonCheckBox.setCheckState(0)
+        self.ui.skeletonVideoCheckBox.setCheckState(0)
+        self.ui.cameraCheckBox.setCheckState(0)
 
         self.single_video_mode = len(video_paths) == 1
         if self.single_video_mode:
@@ -2037,7 +2274,7 @@ class PosePitchTabControl(QWidget):
             self.video_loader.loadVideo(video_path1, video_path2)
             self.checkVideoLoad()
             # self.init3DViewer()
-            rapsodo_json_path = os.path.join(self.video_loader.folder_path, f"{os.path.splitext(os.path.basename(video_path1))[0]}_BRandRapsodo.json")
+            rapsodo_json_path = os.path.join(os.path.dirname(video_path1), f"{os.path.splitext(os.path.basename(video_path1))[0]}_BRandRapsodo.json")
             self.display_roi_from_json(rapsodo_json_path, self.ui.RoiLabel, self.ui.RapsodoDataLabel, self.spin_direction_widget)
 
             # 清除選取狀態
@@ -2161,6 +2398,7 @@ class PosePitchTabControl(QWidget):
             self.changePitcher()
         # 重置分析器和UI显示（video_loader已在play_video_from_item中清理过）
         self.reset()
+        self._poses_prescanned = False
         video_fps = self.video_loader.video_fps if self.video_loader.video_fps else 60
         self.pose_analyzer = PoseAnalyzer(self.pose_estimater, video_fps)
         self.pose_analyzer_2 = PoseAnalyzer(self.pose_estimater_2, video_fps)
@@ -2178,6 +2416,7 @@ class PosePitchTabControl(QWidget):
         self.ui.StateLabel.setStyleSheet("color: white; background-color: blue; font-weight: bold;")
         # 以確定性流程啟動播放：先停止舊播放，再啟動新播放
         self.setFrameOffset(self.frame_offset)
+        self._load_keyframe_labels()
         restored = self._load_saved_analysis()
         # Restoring pose rows does not restore the drawer's visibility flag.
         # Display saved skeletons without enabling inference during replay.
@@ -2196,6 +2435,10 @@ class PosePitchTabControl(QWidget):
             self.ui.StateLabel.setText("單影片分析模式")
             self.ui.StateLabel.setStyleSheet("color: white; background-color: #2c7be5; font-weight: bold;")
             QTimer.singleShot(0, self.scan_single_video_keyframes)
+            return
+        if self.is_auto_recorded_video and not restored and coarse_step(video_fps) > 1:
+            # 剛錄完的高幀率投球：先粗後細掃側面骨架，再播放（播放時不推論）
+            QTimer.singleShot(0, self.scan_recorded_pitch)
             return
         if self.is_play:
             self.playBtnClicked()
@@ -2238,6 +2481,8 @@ class PosePitchTabControl(QWidget):
         hand = "right" if self.ui.pitchInput.isChecked() else "left"
         if analysis.get('pitch_hand', 'right') != hand:
             return False  # Reuse poses, but re-detect events for the selected hand.
+        if analysis.get('event_detection') != EVENT_METHOD:
+            return False  # Reuse poses, but re-detect events with the current rules.
         events = data.get('Keyframes')
         if not isinstance(events, dict):
             return False
@@ -2266,14 +2511,21 @@ class PosePitchTabControl(QWidget):
         self.release_locked = self.wrist_speed_frame is not None and br.get('confirmed', True)
         self.image_drawer_2.stride_distance = fc.get('stride_distance')
         self.image_drawer_2.extension_distance = br.get('extension_distance')
+        self._auto_keyframes = {'fc': self.foot_contact_frame, 'mer': self.max_shoulder_angle_frame,
+                                'br': self.wrist_speed_frame}
+        self._apply_manual_keyframes()
         restored = any(f is not None for f in (self.foot_contact_frame, self.max_shoulder_angle_frame, self.wrist_speed_frame))
         if restored:
             self._render_keyframe_results()
+            self._update_phase_segments()
             self._last_phase_frame = self.video_loader.total_frames - 1
             self._analysis_finalized = True
         return restored
 
     def _refresh_keyframe_labels(self):
+        if getattr(self, '_manual_keyframes', None):
+            self._show_manual_marks()
+            return
         if hasattr(self.ui, 'footContact_label'):
             self.ui.footContact_label.setText(f"第{self.foot_contact_frame}幀" if self.foot_contact_frame is not None else "未找到")
         if hasattr(self.ui, 'maxER_label'):
@@ -2294,19 +2546,139 @@ class PosePitchTabControl(QWidget):
         self.pose_analyzer.analyze_df = self.pose_analyzer_2.analyze_df.copy()
         self.pose_analyzer.processed_frames = set(self.pose_analyzer_2.processed_frames)
 
+    def _infer_side_frames(self, frames, stage, total_frames):
+        """Infer poses for frames in order; False if the scan was cancelled."""
+        next_progress_at = 0.0
+        frames = list(frames)
+        for index, frame_num in enumerate(frames):
+            if not self.single_video_scan_running:
+                return False
+            # Same mapping as playback: side image = playback frame - offset.
+            _, side_image = self.video_loader.getVideoImage(frame_num)
+            self.pose_estimater_2.detectKpt(side_image, frame_num, is_video=True)
+            if time.perf_counter() >= next_progress_at or index == len(frames) - 1:
+                self._report_scan_progress(f"{stage} {self._time_text(frame_num, total_frames)}")
+                next_progress_at = time.perf_counter() + 0.1
+        return True
+
+    def _report_scan_progress(self, text):
+        if QThread.currentThread() is self.thread():
+            self.ui.frameNumLabel.setText(text)
+            QApplication.processEvents()
+        else:
+            self.scanProgress.emit(text)  # queued to the UI thread
+
+    def _scan_side_poses(self, total_frames, hand=None):
+        """Infer side-view poses; high-fps clips use a coarse-to-fine schedule.
+
+        Returns the last frame number, -1 for an empty video, None if cancelled.
+        """
+        fps = self.video_loader.video_fps or 60
+        step = coarse_step(fps)
+        estimator = self.pose_estimater_2
+        already = len(estimator.processed_frames)
+        if step > 1 and already < .9 * total_frames:
+            # Coarse pass at about 60 fps, then every frame from FC to BR.
+            if not self._infer_side_frames(range(0, total_frames, step), "粗掃", total_frames):
+                return None
+            hand = hand or ('right' if self.ui.pitchInput.isChecked() else 'left')
+            events = coarse_events(estimator.person_df, fps, step, hand, estimator.person_id)
+            window = dense_window(events, fps, total_frames)
+            dense = range(window[0], window[1] + 1) if window else range(total_frames)
+            # Re-infer coarse frames inside the stretch so smoothing runs in order.
+            estimator.forget_frames(f for f in dense if f % step == 0)
+            if not self._infer_side_frames(dense, "細補", total_frames):
+                return None
+            gap = step - 1 if window else 0
+            print(f"[2D] 先粗後細：每 {step} 幀粗掃，細補第 {dense.start}–{dense.stop - 1} 幀，"
+                  f"共推論 {len(estimator.processed_frames)}/{total_frames} 幀")
+        else:
+            if not self._infer_side_frames(range(total_frames), "分析", total_frames):
+                return None
+            gap = 0
+        for drawer in (self.image_drawer, self.image_drawer_2):
+            drawer.pose_gap_fill = gap
+        # Measurements use the previous frame, so add them in frame order.
+        for frame_num in sorted(estimator.processed_frames):
+            if estimator.getPersonDf(frame_num=frame_num) is not None:
+                self._analysis_dirty = True
+                self.pose_analyzer_2.addAnalyzeInfo(int(frame_num))
+        return total_frames - 1 if total_frames else -1
+
+    def scan_recorded_pitch(self):
+        """Coarse-to-fine scan of a just-recorded pitch in a worker thread, then play it."""
+        if not self._begin_scan(recorded=True):
+            return
+        total_frames = int(self.video_loader.total_frames or 0)
+        hand = 'right' if self.ui.pitchInput.isChecked() else 'left'  # read widgets on the UI thread
+        self._scan_thread = TaskThread(lambda: self._scan_side_poses(total_frames, hand), self)
+        self._scan_thread.done.connect(self._on_recorded_scan_done)
+        self._scan_thread.failed.connect(self._on_recorded_scan_failed)
+        self._scan_thread.start()
+
+    def _on_recorded_scan_failed(self, message):
+        self._on_recorded_scan_done(None, message)
+
+    def _on_recorded_scan_done(self, last_frame, error=None):
+        finished = False
+        try:
+            if error is not None:
+                QMessageBox.warning(self, "錄影分析失敗", error)
+            elif last_frame is not None:
+                finished = self._finish_scan(last_frame, recorded=True)
+        except Exception as e:
+            QMessageBox.warning(self, "錄影分析失敗", str(e))
+            print(f"[recorded scan] {e}")
+        finally:
+            self._end_scan()
+        if finished:
+            self._play_prescanned()
+
+    def _play_prescanned(self):
+        """Play with the scanned skeletons; playback itself infers nothing."""
+        self._poses_prescanned = True
+        self.ui.skeletonVideoCheckBox.blockSignals(True)
+        self.ui.skeletonVideoCheckBox.setChecked(False)
+        self.ui.skeletonVideoCheckBox.blockSignals(False)
+        self.ui.StateLabel.setText("回放模式")
+        self.ui.StateLabel.setStyleSheet("color: white; background-color: blue; font-weight: bold;")
+        self.ui.frameSlider.setValue(0)
+        if self.is_play:
+            self.playBtnClicked()
+        self.playBtnClicked()
+
     def scan_single_video_keyframes(self):
+        self._scan_keyframes(recorded=False)
+
+    def _scan_keyframes(self, recorded):
+        """Infer side poses and detect keyframes on the UI thread; True when finished."""
+        if not self._begin_scan(recorded):
+            return False
+        try:
+            last_frame = self._scan_side_poses(int(self.video_loader.total_frames or 0))
+            if last_frame is None:
+                return False
+            return self._finish_scan(last_frame, recorded)
+        except Exception as e:
+            QMessageBox.warning(self, "錄影分析失敗" if recorded else "單影片分析失敗", str(e))
+            print(f"[single video scan] {e}")
+            return False
+        finally:
+            self._end_scan()
+
+    def _begin_scan(self, recorded):
+        """Lock the controls and reset analysis state; False if a scan cannot start."""
         if self.single_video_scan_running:
-            return
+            return False
         if self.video_loader.video_frames_2 is None or self.video_loader.total_frames is None:
-            return
+            return False
 
         self.single_video_scan_running = True
         self.tree.setEnabled(False)
         self.ui.frameSlider.setEnabled(False)
         self.ui.playBtn.setEnabled(False)
-        self.ui.StateLabel.setText("單影片分析中...")
+        self.ui.StateLabel.setText("錄影分析中..." if recorded else "單影片分析中...")
         self.ui.StateLabel.setStyleSheet("color: white; background-color: #5a5a5a; font-weight: bold;")
-
         try:
             self.resetPhaseDetection()
             # The loader already resets poses when the source changes. Preserve
@@ -2329,51 +2701,38 @@ class PosePitchTabControl(QWidget):
                 self.ui.skeletonVideoCheckBox.blockSignals(True)
                 self.ui.skeletonVideoCheckBox.setCheckState(2)
                 self.ui.skeletonVideoCheckBox.blockSignals(False)
+        except Exception:
+            self._end_scan()
+            raise
+        return True
 
-            total_frames = int(self.video_loader.total_frames or 0)
-            last_frame = -1
-            next_progress_at = 0.0
-            for frame_num in range(total_frames):
-                if not self.single_video_scan_running:
-                    return
+    def _end_scan(self):
+        self.single_video_scan_running = False
+        self.tree.setEnabled(True)
+        self.ui.frameSlider.setEnabled(True)
+        self.ui.playBtn.setEnabled(True)
 
-                frame = self.video_loader.video_frames_2[frame_num]
-                self.pose_estimater_2.detectKpt(frame, frame_num, is_video=True)
-                person_df = self.pose_estimater_2.getPersonDf(frame_num=frame_num)
-                if person_df is not None and not person_df.empty:
-                    self._analysis_dirty = True
-                    self.pose_analyzer_2.addAnalyzeInfo(frame_num)
-                last_frame = frame_num
-
-                if time.perf_counter() >= next_progress_at or frame_num == total_frames - 1:
-                    self.ui.frameNumLabel.setText(f"{frame_num}/{total_frames - 1}")
-                    QApplication.processEvents()
-                    next_progress_at = time.perf_counter() + 0.1
-
-            if not self.single_video_scan_running:
-                return
-            if last_frame >= 0:
-                self.phaseDetection(last_frame)
-            self._mirror_single_video_analysis()
-            self.single_video_keyframes = {
-                "preparation_frame": self.preparation_frame,
-                "foot_contact_frame": self.foot_contact_frame,
-                "max_shoulder_angle_frame": self.max_shoulder_angle_frame,
-                "wrist_speed_frame": self.wrist_speed_frame,
-            }
-            self._refresh_keyframe_labels()
-            self._complete_video_analysis()
-            self.ui.StateLabel.setText("單影片分析完成")
-            self.ui.StateLabel.setStyleSheet("color: white; background-color: #1f9d55; font-weight: bold;")
-            self.updateFrame(frame_num=self.ui.frameSlider.value())
-        except Exception as e:
-            QMessageBox.warning(self, "單影片分析失敗", str(e))
-            print(f"[single video scan] {e}")
-        finally:
-            self.single_video_scan_running = False
-            self.tree.setEnabled(True)
-            self.ui.frameSlider.setEnabled(True)
-            self.ui.playBtn.setEnabled(True)
+    def _finish_scan(self, last_frame, recorded):
+        """Detect keyframes from the scanned poses (UI thread)."""
+        if last_frame >= 0:
+            self.phaseDetection(last_frame)
+        if recorded:
+            # Saved when playback ends, as before.
+            self._render_keyframe_results()
+            return True
+        self._mirror_single_video_analysis()
+        self.single_video_keyframes = {
+            "preparation_frame": self.preparation_frame,
+            "foot_contact_frame": self.foot_contact_frame,
+            "max_shoulder_angle_frame": self.max_shoulder_angle_frame,
+            "wrist_speed_frame": self.wrist_speed_frame,
+        }
+        self._refresh_keyframe_labels()
+        self._complete_video_analysis()
+        self.ui.StateLabel.setText("單影片分析完成")
+        self.ui.StateLabel.setStyleSheet("color: white; background-color: #1f9d55; font-weight: bold;")
+        self.updateFrame(frame_num=self.ui.frameSlider.value())
+        return True
 
     def initAnalyzeFrame(self):
         self.ui.showSkeletonCheckBox.setCheckState(2)
@@ -2385,6 +2744,14 @@ class PosePitchTabControl(QWidget):
         if not self.is_play:
             self.playBtnClicked()
 
+    def _time_text(self, frame_num, total_frames=None):
+        """Slider position as seconds: 'current / total s'."""
+        if total_frames is None:
+            total_frames = self.video_loader.total_frames
+        fps = self.video_loader.video_fps or 60
+        last = max(int(total_frames or 1) - 1, 0)
+        return f'{frame_num / fps:.2f} / {last / fps:.2f} s'
+
     def initFrameSlider(self):
         """初始化影片滑桿和相關的標籤。"""
         total_frames = self.video_loader.total_frames
@@ -2393,14 +2760,16 @@ class PosePitchTabControl(QWidget):
         self.ui.frameSlider.setMaximum(total_frames - 1)
         self.ui.frameSlider.setValue(0)
         self.ui.frameSlider.blockSignals(False)
-        self.ui.frameNumLabel.setText(f'0/{total_frames - 1}')
+        self.ui.frameNumLabel.setText(self._time_text(0, total_frames))
+        self._show_label_frame(0)
 
     def resetFrameSlider(self):
         self.ui.frameSlider.blockSignals(True)
         self.ui.frameSlider.setValue(0)
         self.ui.frameSlider.setRange(0, 0)
         self.ui.frameSlider.blockSignals(False)
-        self.ui.frameNumLabel.setText(f'0/0')
+        self.ui.frameNumLabel.setText(self._time_text(0, 1))
+        self.label_frame.setText("目前：—")
         self.ui.RecordStatelabel.setText(" ")
         if hasattr(self.ui, 'FC_label'):
             self.ui.FC_label.setText(" ")
@@ -2459,8 +2828,7 @@ class PosePitchTabControl(QWidget):
             self.overlay.setParent(None)
             self.overlay = None
         
-        # 清理摄像头和预存帧及 frame_buffer
-        self.camera.pre_frames.clear()
+        # 清理摄像头 frame_buffer（預錄幀由擷取執行緒管理）
         if self.camera.frame_buffer is not None:
             while not self.camera.frame_buffer.empty():
                 try:
@@ -2568,17 +2936,53 @@ class PosePitchTabControl(QWidget):
             self._play_timer.start(self._get_play_interval_ms())
     
     def onVideoWriteFinished(self):
-        """視頻寶入完成後自動載入並回放"""
-        print("[AutoRecord] Video write finished, loading for playback...")
-        self.video_loader.reset()
+        """影片寫檔完成；分析已同時用記憶體中的幀進行，不必再讀回影片"""
+        elapsed = time.perf_counter() - getattr(self, '_record_stop_at', time.perf_counter())
+        print(f"[AutoRecord] 影片寫檔完成（{elapsed:.1f} 秒）")
+        if not self.single_video_scan_running and self.ui.RecordStatelabel.text() == "寫入影片中...":
+            self.ui.RecordStatelabel.setText("影片已儲存")
+
+    def _begin_recorded_analysis(self, frames, write_fps):
+        """Leave live mode and analyse the recorded frames while they are written."""
+        self._record_stop_at = time.perf_counter()
         self.ui.recordCheckBox.setCheckState(0)
         self.ui.startPitchCheckBox.setCheckState(0)
         self.ui.cameraCheckBox.setCheckState(0)
-        self.video_loader.loadVideo(self.video_filename, self.video_filename_2)
+        self.video_loader.reset()
         self.is_auto_recorded_video = True  # 標記為自動錄影產生的影片
         self.play2videos = False  # 自動錄影的影片不啟用雙視窗播放
+        self.single_video_mode = False
+        self.ui.StateLabel.setText("錄影分析中...")
+        self.ui.StateLabel.setStyleSheet("color: white; background-color: #5a5a5a; font-weight: bold;")
+        self._recorded_write_fps = write_fps
+        # Slots are the tab's own methods, so Qt queues them onto the UI thread.
+        self._convert_thread = TaskThread(lambda: bayer_pairs_to_bgr(frames), self)
+        self._convert_thread.done.connect(self._on_recorded_frames)
+        self._convert_thread.failed.connect(self._on_recorded_task_failed)
+        self._convert_thread.start()
+
+    def _on_recorded_task_failed(self, message):
+        QMessageBox.warning(self, "錄影分析失敗", message)
+
+    def _on_recorded_frames(self, result):
+        """Hand the in-memory frames to the replay path, as if loaded from the files."""
+        loader = self.video_loader
+        if (self.sender() is not self._convert_thread or self.ui.cameraCheckBox.isChecked()
+                or loader.video_name or loader.is_loading):
+            return  # The user moved on (camera reopened or another video loaded).
+        write_fps = self._recorded_write_fps
+        front, side = result
+        loader.video_path, loader.video_path_2 = self.video_filename, self.video_filename_2
+        loader.video_name = os.path.splitext(os.path.basename(self.video_filename))[0]
+        loader.video_name_2 = os.path.splitext(os.path.basename(self.video_filename_2))[0]
+        loader.folder_path = os.path.dirname(self.video_filename)
+        loader.video_frames, loader.video_frames_2 = front, side
+        loader.total_frames = min(len(front), len(side))
+        loader.video_fps_raw = write_fps
+        loader.video_fps = round(normalize_fps(write_fps), 3)
+        loader.video_size = (front[0].shape[1], front[0].shape[0])
+        print(f"[AutoRecord] 轉色完成（{time.perf_counter() - self._record_stop_at:.1f} 秒），開始分析")
         self.checkVideoLoad()
-        # self.init3DViewer()
     
     def onVideoWriteError(self, error_msg):
         """視頻寶入出錯"""
@@ -2587,18 +2991,9 @@ class PosePitchTabControl(QWidget):
 
     def startAutoRecording(self):
         """開始自動錄影：包含前60幀預存，直接獲取原始帧（每一帧）。"""
-        if self.is_auto_recording:
+        if self.is_auto_recording or self.camera.manual_recording or self.camera.video_thread is None:
             return
-        pitcher_id = self.ui.PitcherID.text().strip() or "Unknown"
-        pitch_no = self.pitchCount + 1
-        # 建立輸出路徑
-        current_date = datetime.now().strftime("%Y%m%d")
-        current_time = datetime.now().strftime("%Y%m%d_%H%M")
-        self.output_dir = f'{DB_DIR.as_posix()}/Record/{current_date}_Pitcher{pitcher_id}/{current_time}_P{pitch_no:02d}'
-        os.makedirs(self.output_dir, exist_ok=True)
-        self.saveCalibrationSnapshot()
-        self.video_filename = os.path.join(self.output_dir, f'CF_{current_time}_Pitcher{pitcher_id}_P{pitch_no:02d}.mp4')
-        self.video_filename_2 = os.path.join(self.output_dir, f'CS_{current_time}_Pitcher{pitcher_id}_P{pitch_no:02d}.mp4')
+        self._prepare_recording_paths()
 
         self.camera.start_auto_recording()
         self.is_auto_recording = True
@@ -2630,7 +3025,7 @@ class PosePitchTabControl(QWidget):
         self.ui.startPitchCheckBox.setCheckState(0)
         self.ui.RecordStatelabel.setText("寫入影片中...")
 
-        # 在後台執行寫檔，不阻塞 UI
+        # 寫檔和分析同時在背景執行：寫檔執行緒存 mp4，分析直接用記憶體中的幀
         self.video_writer_thread = FramesToVideoWriterThread(
             frames_copy, 
             self.video_filename, 
@@ -2643,6 +3038,8 @@ class PosePitchTabControl(QWidget):
         print(f"[AutoRecord] STOP, writing {len(frames_copy)} frames in background...")
         self.pitchCount += 1
         self.ui.PitchCountLabel.setText(f"{self.pitchCount}")
+        # Called from the live-frame handler: leave live mode after it returns.
+        QTimer.singleShot(0, lambda: self._begin_recorded_analysis(frames_copy, write_fps))
 
     def _draw_br_points(self, image):
         point = release_point(self.pose_estimater, self.wrist_speed_frame)

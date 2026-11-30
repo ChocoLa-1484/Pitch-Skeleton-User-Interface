@@ -1,0 +1,206 @@
+"""Player selector and roster editor (Db/Players/players.json)."""
+from PyQt5.QtCore import Qt, pyqtSignal
+from PyQt5.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout,
+    QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPushButton, QVBoxLayout, QWidget,
+    QSizePolicy)
+
+from Src.common.players import (load_roster, save_roster, normalize_player, suggest_code,
+                                player_label, ROSTER_FILE, VENUES)
+
+
+class PlayerEditDialog(QDialog):
+    def __init__(self, players, player=None, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("編輯選手" if player else "新增選手")
+        self.players = players
+        self.original_code = player["code"] if player else None
+        form = QFormLayout(self)
+        self.name = QLineEdit(player["name"] if player else "")
+        self.number = QLineEdit(player["number"] if player else "")
+        self.code = QLineEdit(player["code"] if player else "")
+        self.code.setPlaceholderText("留空則用背號；只能英數字、- 或 _")
+        self.hand = QComboBox()
+        self.hand.addItem("右投", "right")
+        self.hand.addItem("左投", "left")
+        if player:
+            self.hand.setCurrentIndex(self.hand.findData(player["hand"]))
+        self.venue = QComboBox()
+        self.venue.addItem("（未指定）", "")
+        for venue in VENUES:
+            self.venue.addItem(venue, venue)
+        saved = player["venue"] if player else ""
+        if saved and self.venue.findData(saved) < 0:
+            self.venue.addItem(saved, saved)  # keep an older free-text value
+        self.venue.setCurrentIndex(max(self.venue.findData(saved), 0))
+        self.note = QLineEdit(player["note"] if player else "")
+        form.addRow("姓名 *", self.name)
+        form.addRow("背號", self.number)
+        form.addRow("編號（資料夾名）", self.code)
+        form.addRow("投球手別", self.hand)
+        form.addRow("場地", self.venue)
+        form.addRow("備註", self.note)
+        if player:
+            # Renaming the code would split one pitcher's recordings into two folders.
+            self.code.setReadOnly(True)
+            self.code.setToolTip("編號已用於錄影資料夾，建立後不可修改。")
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Ok).setText("確定")
+        buttons.button(QDialogButtonBox.Cancel).setText("取消")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        form.addRow(buttons)
+        self.result_player = None
+
+    def accept(self):
+        others = [p for p in self.players if p["code"] != self.original_code]
+        code = self.code.text().strip() or suggest_code(others, self.number.text())
+        player = {"code": code, "name": self.name.text(), "number": self.number.text(),
+                  "hand": self.hand.currentData(), "venue": self.venue.currentData(),
+                  "note": self.note.text()}
+        try:
+            player = normalize_player(player)
+        except ValueError as exc:
+            QMessageBox.warning(self, "資料不完整", str(exc))
+            return
+        if any(p["code"].lower() == code.lower() for p in others):
+            QMessageBox.warning(self, "編號重複", f"編號 {code} 已被其他選手使用。")
+            return
+        self.result_player = player
+        super().accept()
+
+
+class RosterDialog(QDialog):
+    def __init__(self, players, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("選手名冊")
+        self.resize(460, 360)
+        self.players = list(players)
+        layout = QVBoxLayout(self)
+        self.list = QListWidget()
+        self.list.itemDoubleClicked.connect(lambda _: self.edit())
+        layout.addWidget(self.list)
+        row = QHBoxLayout()
+        for text, slot in (("新增", self.add), ("編輯", self.edit), ("刪除", self.remove)):
+            button = QPushButton(text)
+            button.clicked.connect(slot)
+            row.addWidget(button)
+        layout.addLayout(row)
+        buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Save).setText("儲存")
+        buttons.button(QDialogButtonBox.Cancel).setText("取消")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.refresh()
+
+    def refresh(self, select=None):
+        self.list.clear()
+        for player in self.players:
+            item = QListWidgetItem(player_label(player))
+            self.list.addItem(item)
+            if player["code"] == select:
+                self.list.setCurrentItem(item)
+
+    def add(self):
+        dialog = PlayerEditDialog(self.players, parent=self)
+        if dialog.exec_():
+            self.players.append(dialog.result_player)
+            self.refresh(dialog.result_player["code"])
+
+    def edit(self):
+        row = self.list.currentRow()
+        if row < 0:
+            return
+        dialog = PlayerEditDialog(self.players, self.players[row], parent=self)
+        if dialog.exec_():
+            self.players[row] = dialog.result_player
+            self.refresh(dialog.result_player["code"])
+
+    def remove(self):
+        row = self.list.currentRow()
+        if row < 0:
+            return
+        player = self.players[row]
+        if QMessageBox.question(self, "刪除選手",
+                                f"從名冊刪除 {player['name']}？\n（已錄的影片不會被刪除）") \
+                == QMessageBox.Yes:
+            del self.players[row]
+            self.refresh()
+
+    def accept(self):
+        try:
+            self.players = save_roster(self.players)
+        except (ValueError, OSError) as exc:
+            QMessageBox.warning(self, "無法儲存名冊", str(exc))
+            return
+        super().accept()
+
+
+class PlayerSelector(QWidget):
+    """Combo box of registered players; emits the chosen player dict or None."""
+    playerChanged = pyqtSignal(object)
+
+    def __init__(self, can_change=None, parent=None):
+        super().__init__(parent)
+        self.can_change = can_change or (lambda: True)
+        self.players = []
+        self._current = None
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self.combo = QComboBox()
+        self.combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.combo.setMinimumContentsLength(6)
+        self.combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.manage = QPushButton("名冊")
+        self.manage.setToolTip("新增、編輯或刪除選手")
+        layout.addWidget(self.combo, 1)
+        layout.addWidget(self.manage)
+        self.combo.currentIndexChanged.connect(self._index_changed)
+        self.manage.clicked.connect(self.edit_roster)
+        self.reload()
+
+    def current_player(self):
+        return self._current
+
+    def reload(self, select=None):
+        try:
+            self.players = load_roster()
+        except (ValueError, OSError) as exc:
+            self.players = []
+            QMessageBox.warning(self, "選手名冊讀取失敗", f"{exc}\n檔案：{ROSTER_FILE}")
+        select = select if select is not None else (self._current or {}).get("code")
+        self.combo.blockSignals(True)
+        self.combo.clear()
+        self.combo.addItem("（未登記）", None)
+        self.combo.setItemData(0, "未登記：錄影使用右側手動輸入的背號", Qt.ToolTipRole)
+        for player in self.players:
+            number = f" #{player['number']}" if player["number"] else ""
+            self.combo.addItem(player["name"] + number, player["code"])
+            self.combo.setItemData(self.combo.count() - 1, player_label(player), Qt.ToolTipRole)
+        index = self.combo.findData(select) if select else 0
+        self.combo.setCurrentIndex(max(index, 0))
+        self.combo.blockSignals(False)
+        self._apply(self.combo.currentData(), force=True)
+
+    def _index_changed(self, _):
+        code = self.combo.currentData()
+        if code == (self._current or {}).get("code"):
+            return
+        if not self.can_change():
+            self.combo.blockSignals(True)
+            self.combo.setCurrentIndex(max(self.combo.findData((self._current or {}).get("code")), 0))
+            self.combo.blockSignals(False)
+            return
+        self._apply(code)
+
+    def _apply(self, code, force=False):
+        player = next((p for p in self.players if p["code"] == code), None)
+        if not force and player == self._current:
+            return
+        self._current = player
+        self.playerChanged.emit(player)
+
+    def edit_roster(self):
+        dialog = RosterDialog(self.players, self)
+        if dialog.exec_():
+            self.reload()

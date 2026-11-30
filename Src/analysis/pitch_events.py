@@ -1,14 +1,22 @@
 """Shared CS-image event timing for 2D and 3D replay (HALPE-26).
 
 These are image-based candidates, not a measurement of glenohumeral rotation
-or ball separation. Look-ahead confirms landing/peaks but returns the event's
-frame, not the later confirmation frame. All distances scale with leg length.
+or ball separation. All distances scale with leg length; time windows use fps.
+
+Release-anchored (v4): ball release is found first, as the throwing wrist's
+speed peak while the hand is near or above shoulder height and the feet are in
+a stride. Everything else is searched backwards from it, so knee lifts or arm
+swings after the pitch cannot move the earlier events:
+  - direction: the stride's sign at release (not a vote over all later frames)
+  - MER: largest forearm lay-back within 150 ms before release
+  - FC: start of the lead foot's last still, grounded period before MER
+  - preparation: highest knee lift within 2 s before FC
 """
 from dataclasses import dataclass, replace
 import numpy as np
 from Src.analysis.pitch_hand import pitch_joints
 
-EVENT_METHOD = 'side_view_ground_contact_raised_arm_v3'
+EVENT_METHOD = 'side_view_release_anchored_v4'
 
 
 @dataclass
@@ -135,6 +143,10 @@ def _detect_arrays(frames, p, fps, throwing_hand):
     except (ValueError, TypeError):
         fps = 60.
     fps = max(fps, 1.) if np.isfinite(fps) else 60.
+
+    def span(seconds):
+        return max(1, int(round(seconds * fps)))
+
     joints = pitch_joints(throwing_hand)
     hip, knee, ankle, rear = joints.hip, joints.knee, joints.ankle, joints.rear_ankle
     shoulder, elbow, wrist = joints.shoulder, joints.elbow, joints.wrist
@@ -148,74 +160,87 @@ def _detect_arrays(frames, p, fps, throwing_hand):
     leg = float(np.median(lengths))
     lift = p[:, hip, 1] - p[:, knee, 1]
     raised = valid[:, [hip, knee]].all(axis=1) & (lift > -.2 * leg)
-    if not raised.any():
-        return result
-    prep = int(np.argmax(np.where(raised, lift, -np.inf)))
-    result.preparation = int(frames[prep])
-    after = frames > frames[prep]
-    stride = p[:, ankle, 0] - p[:, rear, 0]
-    striding = after & valid[:, [ankle, rear]].all(axis=1) & (np.abs(stride) > .55 * leg)
-    if not striding.any():
-        return result
-    direction = 1. if np.median(stride[striding]) >= 0 else -1.
 
-    # A backward arm swing below the elbow can also have an angle near 180°.
-    # Only evaluate cocking once the throwing arm is raised, wrist above elbow.
-    arm_ok = valid[:, [shoulder, elbow, wrist]].all(axis=1)
-    forearm = p[:, wrist, :2] - p[:, elbow, :2]
-    norm = np.linalg.norm(forearm, axis=1)
-    cocked = (after & arm_ok & (norm > .08 * leg)
-              & (p[:, wrist, 1] < p[:, elbow, 1] - .015 * leg)
-              & (p[:, wrist, 1] < p[:, shoulder, 1] - .05 * leg)
-              & (p[:, elbow, 1] < p[:, shoulder, 1] + .25 * leg)
-              & (direction * forearm[:, 0] < 0))
-    angle = np.degrees(np.arccos(np.clip(direction * forearm[:, 0] / np.maximum(norm, 1e-9), -1, 1)))
-    mer = int(np.argmax(np.where(cocked, angle, -np.inf))) if cocked.any() else None
-
-    # Estimate the eventual support height using the foot during the stride.
-    # An aerial pause is not contact: it must reach this height and stay there.
-    foot_y = np.max(np.where(valid[:, foot], p[:, foot, 1], -np.inf), axis=1)
-    foot_ok = np.isfinite(foot_y)
-    limit = frames[mer] if mer is not None else frames[-1]
-    stance = striding & foot_ok & (frames <= limit)
-    window = max(3, int(round(.045 * fps)))
-    if len(frames) >= window:
-        # Read-only rolling views replace per-frame Python slicing/reductions.
-        # Sorted unique frames make a span of window-1 equivalent to no gaps.
-        rolling = np.lib.stride_tricks.sliding_window_view
-        starts = np.arange(len(frames) - window + 1)
-        stable = np.flatnonzero((starts > prep) & rolling(stance, window).all(axis=1)
-                               & (frames[window - 1:] - frames[:len(starts)] == window - 1))
-        ankle_windows = rolling(p[:, ankle, 0], window)[stable]
-        foot_windows = rolling(foot_y, window)[stable]
-        steady = ((np.ptp(ankle_windows, axis=1) <= .04 * leg)
-                  & (np.ptp(foot_windows, axis=1) <= .04 * leg))
-        stable, foot_windows = stable[steady], foot_windows[steady]
-        if len(stable):
-            ground = np.percentile(np.median(foot_windows, axis=1), 80)
-            contacts = stable[np.min(foot_windows, axis=1) >= ground - .025 * leg]
-            if len(contacts):
-                result.fc = int(frames[contacts[0]])
-    if result.fc is None or mer is None or frames[mer] <= result.fc:
-        return result
-    # Select the maximum raised-arm angle after contact, rather than locking
-    # the first local fluctuation. Reviewable candidate until it turns forward.
-    cocked &= frames > result.fc
-    if not cocked.any():
-        return result
-    mer = int(np.argmax(np.where(cocked, angle, -np.inf)))
-    result.mer = int(frames[mer])
-    later = (frames > frames[mer]) & arm_ok
-    result.mer_confirmed = bool(np.any(later & (angle < angle[mer] - 5)))
+    # 1) Release: wrist speed peak with the hand high and the feet in a stride.
     speeds = np.full(len(frames), np.nan)
     consecutive = np.diff(frames) == 1
     speed_ok = consecutive & valid[1:, wrist] & valid[:-1, wrist]
-    speeds[1:] = np.where(speed_ok, np.linalg.norm(np.diff(p[:, wrist, :2], axis=0), axis=1) * fps, np.nan)
-    releasing = (later & (frames <= frames[mer] + int(round(.3 * fps)))
-                 & (p[:, wrist, 1] <= p[:, shoulder, 1] + .15 * leg) & np.isfinite(speeds))
-    if result.mer_confirmed and releasing.any():
-        br = int(np.argmax(np.where(releasing, speeds, -np.inf)))
-        result.br = int(frames[br])
-        result.br_confirmed = bool(np.any((frames > frames[br]) & (frames <= frames[br] + window)
-                                          & np.isfinite(speeds) & (speeds < .9 * speeds[br])))
+    speeds[1:] = np.where(speed_ok, np.linalg.norm(np.diff(p[:, wrist, :2], axis=0), axis=1) * fps / leg, np.nan)
+    stride = p[:, ankle, 0] - p[:, rear, 0]
+    striding = valid[:, [ankle, rear]].all(axis=1) & (np.abs(stride) > .55 * leg)
+    high_hand = valid[:, [wrist, shoulder]].all(axis=1) & (p[:, wrist, 1] <= p[:, shoulder, 1] + .15 * leg)
+    candidate = striding & high_hand & np.isfinite(speeds)
+
+    # Raised-arm lay-back. A backward swing below the elbow can also be near
+    # 180 degrees, so the wrist must be above the elbow and the shoulder.
+    arm_ok = valid[:, [shoulder, elbow, wrist]].all(axis=1)
+    forearm = p[:, wrist, :2] - p[:, elbow, :2]
+    norm = np.linalg.norm(forearm, axis=1)
+    raised_arm = (arm_ok & (norm > .08 * leg)
+                  & (p[:, wrist, 1] < p[:, elbow, 1] - .015 * leg)
+                  & (p[:, wrist, 1] < p[:, shoulder, 1] - .05 * leg)
+                  & (p[:, elbow, 1] < p[:, shoulder, 1] + .25 * leg))
+    window = max(3, span(.045))
+    best = None  # (finished peak, speed, br index, mer index, angle array)
+    for index in np.flatnonzero(candidate):
+        direction = 1. if stride[index] >= 0 else -1.
+        angle = np.degrees(np.arccos(np.clip(direction * forearm[:, 0] / np.maximum(norm, 1e-9), -1, 1)))
+        cocked = (raised_arm & (direction * forearm[:, 0] < 0)
+                  & (frames < frames[index]) & (frames >= frames[index] - span(.15)))
+        if not cocked.any():
+            continue
+        mer = int(np.argmax(np.where(cocked, angle, -np.inf)))
+        # A release follows a lay-back that has already started to unwind.
+        unwound = (frames > frames[mer]) & (frames <= frames[index]) & arm_ok & (angle < angle[mer] - 5)
+        if not unwound.any():
+            continue
+        after = (frames > frames[index]) & (frames <= frames[index] + window) & np.isfinite(speeds)
+        finished = bool(np.any(speeds[after] < .9 * speeds[index]))
+        # A finished peak beats one that may still be rising.
+        key = (finished, speeds[index])
+        if best is None or key > best[0]:
+            best = (key, index, mer)
+    br = mer = None
+    if best is not None:
+        (finished, _), br, mer = best
+        result.br, result.br_confirmed = int(frames[br]), finished
+        result.mer, result.mer_confirmed = int(frames[mer]), True
+
+    if br is not None:
+        # 3) FC: walk back from MER through the lead foot's still, grounded
+        # period; contact is where that period starts.
+        anchor = mer
+        foot_y = np.max(np.where(valid[:, foot], p[:, foot, 1], -np.inf), axis=1)
+        foot_ok = np.isfinite(foot_y) & valid[:, ankle]
+        near = foot_ok & (frames <= frames[anchor]) & (frames >= frames[anchor] - span(.03))
+        if near.any() and anchor + 1 >= window:
+            ground = float(np.median(foot_y[near]))
+            rolling = np.lib.stride_tricks.sliding_window_view
+            ends = np.arange(window - 1, anchor + 1)
+            starts = ends - window + 1
+            ok = (rolling(foot_ok, window)[starts].all(axis=1)
+                  & (frames[ends] - frames[starts] == window - 1)
+                  & (frames[starts] >= frames[anchor] - span(.6)))
+            ankle_x = rolling(np.where(foot_ok, p[:, ankle, 0], np.nan), window)[starts]
+            # The toe can touch while the heel and ankle are still coming down.
+            ankle_y = rolling(np.where(foot_ok, p[:, ankle, 1], np.nan), window)[starts]
+            feet = rolling(np.where(foot_ok, foot_y, np.nan), window)[starts]
+            with np.errstate(invalid='ignore'):
+                ok &= ((np.ptp(ankle_x, axis=1) <= .04 * leg) & (np.ptp(ankle_y, axis=1) <= .04 * leg)
+                       & (np.ptp(feet, axis=1) <= .04 * leg)
+                       & (np.min(feet, axis=1) >= ground - .03 * leg))
+            if ok.any():
+                last = int(np.flatnonzero(ok)[-1])
+                first = last
+                while first > 0 and ok[first - 1]:
+                    first -= 1
+                result.fc = int(frames[starts[first]])
+
+    # 4) Preparation: highest knee lift before contact (or release), not the
+    # global maximum, which a later step or follow-through can win.
+    limit = result.fc if result.fc is not None else result.br
+    reach = span(2.0) if result.fc is not None else span(2.5)
+    scope = raised & ((frames < limit) & (frames >= limit - reach) if limit is not None else True)
+    if scope.any():
+        result.preparation = int(frames[int(np.argmax(np.where(scope, lift, -np.inf)))])
     return result

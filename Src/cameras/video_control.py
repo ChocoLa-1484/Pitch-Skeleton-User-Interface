@@ -10,7 +10,7 @@ import os
 import json
 import pandas as pd
 from enum import Enum
-from Src.cameras.video_threads import VideoCaptureThread, VideoWriterThread, VideoToImagesThread
+from Src.cameras.video_threads import VideoCaptureThread, VideoToImagesThread
 from PyQt5.QtWidgets import *
 from collections import deque
 import time
@@ -39,23 +39,21 @@ class Camera:
         self.frame_buffer = queue.Queue()
         self.frame_buffer_2 = queue.Queue()
         self.video_path = None
-        self.video_writer = None
         self.video_thread = None
-        # 預存最近60幀（用於自動錄影的前幀）
-        self.pre_frames = deque(maxlen=45)
-        # 自動錄影用的所有幀（包括預存的60幀 + 錄製期間的幀）
+        # 錄影一律保留相機每一幀（約 180 FPS 的原始 Bayer），由擷取執行緒收集
         self.record_frames = None
         self.is_auto_recording = False
         self.auto_record_start_time = None
-        # True：錄影保留相機每一幀（179 FPS）；False：沿用顯示用的每 3 幀一張（約 60 FPS）
-        self.full_rate_recording = False
         self._record_start_frame_count = 0
+        # 手動錄影（錄影勾選框）：同樣是全幀率，存在記憶體，停止後才寫檔
+        self.manual_recording = False
+        self.manual_record_start = None
 
     def open_camera(self):
         # 開啟相機，並設置回調來處理每一幀
         self.frame_count = 0
         self.video_thread = VideoCaptureThread(pitch_hand=self.pitch_hand)
-        self.video_thread.set_keep_raw(self.full_rate_recording)
+        self.video_thread.set_keep_raw(True)
         self.video_thread.frame_ready.connect(self.buffer_frame)
         self.video_thread.start_capture()
         self.is_opened = True
@@ -88,18 +86,13 @@ class Camera:
                 break
         self.frame_buffer = queue.Queue()
         self.frame_buffer_2 = queue.Queue()
-        self.pre_frames.clear()
-        
+
         # 清理录影相关数据
         if self.record_frames is not None:
             self.record_frames.clear() if isinstance(self.record_frames, list) else None
             self.record_frames = None
         self.is_auto_recording = False
-        
-        # 清理视频写入器
-        if self.video_writer is not None:
-            self.video_writer.release()
-            self.video_writer = None
+        self.manual_recording = False
 
     def toggleCamera(self, is_checked:bool):
         # 根據checkbox狀態切換相機
@@ -117,53 +110,54 @@ class Camera:
 
     def buffer_frame(self, frame:np.ndarray, frame_2:np.ndarray):
         # 接收每一幀並進行處理
+        # 這裡收到的是顯示用畫面（每 3 幀 1 張）；錄影的原始幀由擷取執行緒保留
         self.frame_count += 1
-        
-        # 維護預存幀池（60 FPS 模式用；全幀率模式改由擷取執行緒保留原始幀）
-        if not self.full_rate_recording:
-            self.pre_frames.append((frame.copy(), frame_2.copy()))
-        
-        # 采样帧放入 queue（用于正常显示）
         if self.is_opened and self.frame_count % self.fps_control == 0:
             self.frame_buffer.put(frame)
             self.frame_buffer_2.put(frame_2)
-            # print(self.frame_buffer.qsize())
 
-        # 普通录影（受采样影响）
-        if self.video_writer is not None and self.video_writer.is_writing:
-            self.video_writer.write_frame(frame, frame_2)
-        
-        # 60 FPS 模式的自動錄影：這裡收到的已是每 3 幀抽 1 幀的畫面
-        if self.is_auto_recording and self.record_frames is not None and not self.full_rate_recording:
-            self.record_frames.append((frame.copy(), frame_2.copy()))
+    @property
+    def is_recording(self) -> bool:
+        return self.is_auto_recording or self.manual_recording
 
-    def startRecording(self, filename: str, filename_2: str):
-        # 開始錄製影片
-        if self.video_thread is None:
-            return
-        frame_width = int(self.video_thread.camera1.get_width())
-        frame_height = int(self.video_thread.camera1.get_height())
-        fps = self.video_thread.camera1.get_fps()
+    def startRecording(self, filename: str, filename_2: str) -> bool:
+        """手動錄影：全幀率存在記憶體（約 0.7 GB/秒），停止時由 stop_recording 交出。"""
+        if self.video_thread is None or self.is_recording:
+            return False
         self.video_path = filename
         self.video_path_2 = filename_2
+        self.record_frames = self.video_thread.start_raw_record()
+        self.manual_record_pre_count = len(self.record_frames)
+        self.manual_record_start = time.time()
+        self.manual_recording = True
+        return True
 
-        write_fps = normalize_fps(fps / 3 if fps else 0)
-        self.video_writer = VideoWriterThread(filename, filename_2, frame_width, frame_height, fps=write_fps)
-        self.video_writer.start_writing()
+    def manual_record_seconds(self) -> float:
+        return time.time() - self.manual_record_start if self.manual_recording else 0.0
 
     def stop_recording(self):
-        # 停止錄製影片
-        if self.video_writer is not None:
-            self.video_writer.stop_writing()  # 停止寫入
-            self.video_writer.release()  # 釋放執行緒
-    
+        """停止手動錄影，回傳 (幀, 實際 FPS)；沒有在錄就回傳 ([], 0)。"""
+        if not self.manual_recording:
+            return [], 0.0
+        self.manual_recording = False
+        if self.video_thread is not None:
+            self.video_thread.stop_raw_record()
+        frames = self.record_frames or []
+        self.record_frames = None
+        duration = time.time() - self.manual_record_start
+        # 預錄幀在開始前就有，不算在計時區間內
+        return frames, self._measured_fps(len(frames) - self.manual_record_pre_count, duration)
+
+    def _measured_fps(self, new_frames, duration):
+        if duration > 0 and new_frames > 0:
+            return normalize_fps(new_frames / duration)
+        return normalize_fps(self.video_thread.camera1.get_fps() if self.video_thread else 180)
+
     def start_auto_recording(self):
-        """開始自動錄影，初始化 record_frames 並設置錄影標記"""
-        # 從預存的60幀開始（pre_frames 已經由 buffer_frame 持續維護）
-        if self.full_rate_recording and self.video_thread is not None:
-            self.record_frames = self.video_thread.start_raw_record()
-        else:
-            self.record_frames = [(f.copy(), f2.copy()) for f, f2 in list(self.pre_frames)]
+        """開始自動錄影：從擷取執行緒的預錄幀（約 0.75 秒）開始收集每一幀"""
+        if self.video_thread is None:
+            return
+        self.record_frames = self.video_thread.start_raw_record()
         self._record_start_frame_count = self.frame_count
         # 記下實際預錄幀數，計算 FPS 時要扣掉（預錄的幀不在計時區間內）
         self.auto_record_pre_count = len(self.record_frames)
@@ -173,37 +167,22 @@ class Camera:
     def stop_auto_recording(self):
         """停止自動錄影，返回錄製的所有幀並清理"""
         self.is_auto_recording = False
-        if self.full_rate_recording and self.video_thread is not None:
+        if self.video_thread is not None:
             self.video_thread.stop_raw_record()
         duration = time.time() - self.auto_record_start_time if self.auto_record_start_time else 0
         # 總幀數
         total_frames = len(self.record_frames) if self.record_frames else 0
-        # 預存幀數：用開始錄影時實際複製的數量（pre_frames 上限 45，原本寫死 30 會讓 FPS 高估）
+        # 預錄幀數：開始錄影時擷取執行緒已保留的幀，不在計時區間內
         pre_roll_count = getattr(self, 'auto_record_pre_count', 0)
         # 實際在 duration 期間產生的幀數
         new_frames_count = total_frames - pre_roll_count
-        # 計算這段時間的真實產出率
-        if duration > 0 and new_frames_count > 0:
-            actual_fps = new_frames_count / duration
-        else:
-            # 如果錄太短，就用回相機設定值（60 FPS 模式為 1/3）
-            divisor = 1 if self.full_rate_recording else 3
-            actual_fps = (self.video_thread.camera1.get_fps() / divisor) if self.video_thread else 30
-            
+        actual_fps = self._measured_fps(new_frames_count, duration)
         frames = self.record_frames[:] if self.record_frames else []
         self.record_frames = None
-        
-        return frames, normalize_fps(actual_fps) # 回傳計算出來的真實 FPS
-
-    def set_full_rate_recording(self, enabled: bool):
-        """切換錄影幀率；相機開啟中也可切換（錄影中請勿切換）"""
-        self.full_rate_recording = enabled
-        self.pre_frames.clear()
-        if self.video_thread is not None:
-            self.video_thread.set_keep_raw(enabled)
+        return frames, actual_fps  # 回傳計算出來的真實 FPS
 
     def auto_record_display_frames(self) -> int:
-        """錄影開始後經過的顯示幀數（約 60 FPS），兩種模式都用它判斷錄影長度"""
+        """錄影開始後經過的顯示幀數（約 60 FPS），用來判斷錄影長度"""
         return self.frame_count - self._record_start_frame_count
 
     def setCameraId(self, new_idx: int):

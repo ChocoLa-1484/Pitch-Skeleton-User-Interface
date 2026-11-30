@@ -35,6 +35,7 @@ from Src.cameras.pitch_profiles import profile_serials
 from Src.UI_Control.widgets.pitch_camera_settings import (PitchCameraSettingsDialog,
                                                          PitchCameraAssignmentsPanel)
 from Src.UI_Control.widgets.appearance import configure_high_dpi, style_main_window
+from Src.UI_Control.widgets.player_roster import PlayerSelector
 
 class Main(QMainWindow):
     def __init__(self):
@@ -45,7 +46,33 @@ class Main(QMainWindow):
         self.init_tabs()
         self.camera_tab.configure_settings(self.pitch_tab, self.camera_sources)
         self.configure_pitch_hand()
+        self.configure_player()
         style_main_window(self)
+        # Sizes depend on the stylesheet's fonts and padding, so align after styling.
+        self._align_pitch_camera_rows(self._pitch_hand_form)
+
+    def configure_player(self):
+        """Player roster selector on the 2D tab, beside the typed pitcher ID."""
+        ui = self.pitch_tab.ui
+        self.player_selector = PlayerSelector(self._can_change_player)
+        ui.label_2.setText("選手:")
+        ui.horizontalLayout_12.insertWidget(0, self.player_selector, 1)
+        ui.PitcherID.setMaximumWidth(70)
+        ui.PitcherID.setToolTip("未登記的選手可在此手動輸入背號；選擇名冊選手時自動帶入編號。")
+        ui.addPitcherButton.setText("確定")
+        self.player_selector.playerChanged.connect(self._player_changed)
+        self._player_changed(self.player_selector.current_player())
+
+    def _can_change_player(self):
+        if self._capture_busy():
+            QMessageBox.warning(self, "暫時無法切換", "錄影中請先停止錄影，再切換選手。")
+            return False
+        return True
+
+    def _player_changed(self, player):
+        if player is not None:
+            self.set_pitch_hand(player["hand"])
+        self.pitch_tab.set_current_player(player)
 
     def configure_pitch_hand(self):
         self.pitch_hand = "right" if self.pitch_tab.ui.pitchInput.isChecked() else "left"
@@ -60,6 +87,7 @@ class Main(QMainWindow):
         self.pitch_camera_assignments = PitchCameraAssignmentsPanel(self.can_edit_pitch_profiles)
         self.pitch_camera_assignments.saved.connect(self._pitch_profiles_saved)
         form.addRow(self.pitch_camera_assignments)
+        self._pitch_hand_form = form
         edit = QPushButton("左右投相機設定（含外參）")
         form.addRow(edit)
         self.camera_tab.ui.verticalLayout_7.insertWidget(1, group)
@@ -69,6 +97,27 @@ class Main(QMainWindow):
             lambda: self.set_pitch_hand(self.pitch_hand_combo.currentData()))
         edit.clicked.connect(self.edit_pitch_profiles)
         self._sync_pitch_hand_controls()
+
+    def _align_pitch_camera_rows(self, form):
+        """Give 投球手別 and the nested CF/CS rows one label column and one box height."""
+        panel = self.pitch_camera_assignments
+        rows = [(form, self.pitch_hand_combo)] + [(panel.form, panel.stacks[role])
+                                                  for role in ("front", "side")]
+        labels = [layout.labelForField(field) for layout, field in rows]
+        for widget in [*labels, self.pitch_hand_combo, *panel.fields.values()]:
+            widget.ensurePolished()
+        width = max(label.sizeHint().width() for label in labels)
+        height = max(self.pitch_hand_combo.sizeHint().height(),
+                     *(edit.sizeHint().height() for edit in panel.fields.values()))
+        for layout in (form, panel.form):
+            layout.setHorizontalSpacing(8)
+        for label in labels:
+            label.setFixedWidth(width)
+        self.pitch_hand_combo.setFixedHeight(height)
+        for edit in panel.fields.values():
+            edit.setFixedHeight(height)
+        for stack in panel.stacks.values():
+            stack.setFixedHeight(height)
 
     def _sync_pitch_hand_controls(self):
         hand = self.pitch_hand
@@ -91,8 +140,7 @@ class Main(QMainWindow):
 
     def _capture_busy(self):
         return (getattr(self.pitch_tab, "is_auto_recording", False)
-                or any(camera.is_auto_recording or
-                       (camera.video_writer is not None and camera.video_writer.is_writing)
+                or any(camera.is_auto_recording or getattr(camera, "manual_recording", False)
                        for _, camera in self.camera_sources()))
 
     def set_pitch_hand(self, hand):

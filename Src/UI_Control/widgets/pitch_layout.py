@@ -1,4 +1,5 @@
 """Layout adjustments shared by the 2D controller and UI previews."""
+from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QGridLayout, QHBoxLayout, QWidget, QSizePolicy, QScrollArea, QLabel
 from Src.UI_Control.widgets.analysis_layout import event_card, view_title, SIDEBAR_WIDTH
 
@@ -26,7 +27,7 @@ def align_pitch_layout(ui):
         old.removeItem(header)
         header.setParent(None)
         header.setContentsMargins(0, 0, 0, 0)
-        name = view_title('正面 CF' if column == 0 else '側面 CS')
+        name = view_title('側面 CS' if column == 0 else '側面骨架')
         header.insertWidget(0, name)
         header_widget = QWidget()
         header_widget.setLayout(header)
@@ -72,6 +73,9 @@ def align_pitch_layout(ui):
         title.hide()
         metric_widgets = [metrics.itemAt(i).widget() for i in range(metrics.count())
                           if metrics.itemAt(i).widget() is not None]
+        view.setAlignment(Qt.AlignCenter)
+        view.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        view.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         card = event_card(button, label, view, metric_widgets)
         old.deleteLater()
         keyframes.addWidget(card, 1)
@@ -89,7 +93,8 @@ def align_pitch_layout(ui):
         button.setMinimumSize(44, 34)
         button.setMaximumSize(52, 40)
     ui.frameSlider.setMinimumSize(200, 40)
-    ui.frameNumLabel.setMinimumWidth(100)
+    ui.frameNumLabel.setMinimumWidth(200)
+    ui.frameNumLabel.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
 
     for name in ("FC_label", "FC_label_2", "FC_label_unit", "MER_label",
                  "MER_label_2", "MER_label_unit", "BR_label", "BR_label_2",

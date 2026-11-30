@@ -30,7 +30,7 @@ class PoseCameraTabControl(QWidget):
         self.bindUI()
 
     def configure_settings(self, pitch_tab, sources):
-        """Keep the live camera controls and 2D preferences in one place."""
+        """Keep the live camera controls in one place."""
         self.pitch_tab = pitch_tab
         self._sharing_pitch_preview = False
         self.ui.settingGroupBox.setTitle("相機與 2D 設定")
@@ -43,26 +43,11 @@ class PoseCameraTabControl(QWidget):
         self.ui.horizontalLayout_2.setStretch(0, 1)
         self.ui.horizontalLayout_2.setStretch(1, 1)
 
-        # Move the actual controls so the analysis tab keeps its existing signal
-        # bindings and reads the same values during playback and recording.
-        preferences = QGroupBox("2D 回放與錄影")
-        form = QFormLayout(preferences)
-        for label, control in (("回放速率", pitch_tab.ui.slowMotionInput),
-                               ("回放後等待（秒）", pitch_tab.ui.comboBox),
-                               ("錄影幀率", pitch_tab.recordRateCombo)):
-            form.addRow(label, control)
-        pitch_tab.ui.slowMotionInput.setToolTip("調整「2D」分頁的影片回放速度。")
-        pitch_tab.ui.comboBox.setToolTip("原「更新速率」：回放結束後，等待幾秒再返回即時畫面。")
-        pitch_tab.recordRateCombo.setToolTip("套用到「2D」分頁的投球錄影。")
-        for label in (pitch_tab.ui.label, pitch_tab.ui.label_5,
-                      pitch_tab.ui.label_6, pitch_tab.recordRateLabel):
-            label.hide()
-
+        # 2D playback speed lives beside the replay list on the 2D tab.
         hardware = QGroupBox("曝光、調色與鏡頭")
         self.settings_panel = CameraSettingsPanel(sources, hardware)
         QVBoxLayout(hardware).addWidget(self.settings_panel)
-        self.ui.verticalLayout_7.insertWidget(1, preferences)
-        self.ui.verticalLayout_7.insertWidget(2, hardware)
+        self.ui.verticalLayout_7.insertWidget(1, hardware)
 
         # The controls remain usable on laptops without forcing a tall window.
         self.ui.horizontalLayout_4.removeWidget(self.ui.settingGroupBox)

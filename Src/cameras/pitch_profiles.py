@@ -149,11 +149,16 @@ def recording_calibration(folder, method):
     return path
 
 
-def save_recording_context(folder, hand, front, side):
-    """Always save hand/serials, even when calibration is not available yet."""
+def save_recording_context(folder, hand, front, side, pitcher=None):
+    """Always save hand/serials, even when calibration is not available yet.
+
+    ``pitcher`` (code, name, number, ... from the player roster) is optional.
+    """
     hand = normalize_hand(hand)
     context = {"schema": "pitch_recording_v1", "pitch_hand": hand,
                "front": front, "side": side, "calibrations": {}, "warnings": []}
+    if pitcher:
+        context["pitcher"] = dict(pitcher)
     configured = get_profile(hand)
     if configured and (front, side) != (configured["front"], configured["side"]):
         raise ValueError("錄影相機序號與所選左右投設定不符。")

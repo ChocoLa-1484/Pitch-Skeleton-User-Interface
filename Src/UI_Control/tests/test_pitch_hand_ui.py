@@ -49,6 +49,40 @@ class PitchHandUiTests(unittest.TestCase):
         self.assertEqual(self.window.pitch_tab.pose_estimater_2.pitch_hand_id, 10)
         self.assertEqual(self.window.pitch_hand_combo.currentData(), "right")
 
+    def test_12pt_text_fits_the_sidebars_without_scrolling_sideways(self):
+        from PyQt5.QtWidgets import QScrollArea
+        from Src.UI_Control.widgets import appearance
+        self.assertIn("font-size: 12pt", appearance.STYLESHEET.split("\n")[1])
+        window = self.window
+        window.resize(1920, 1080)
+        window.show()
+        for tab_index, sidebar in ((1, window.pitch_tab.ui.tabWidget), (2, window.video_tab.ui.replay_sidebar)):
+            window.ui.Two_d_Tab.setCurrentIndex(tab_index)
+            for page in range(sidebar.count()):
+                sidebar.setCurrentIndex(page)
+                for _ in range(5):
+                    self.app.processEvents()
+                bar = sidebar.tabBar()
+                self.assertLessEqual(sum(bar.tabRect(i).width() for i in range(bar.count())), bar.width(),
+                                     "sidebar tabs need scroll arrows")
+                for area in sidebar.widget(page).findChildren(QScrollArea) + [sidebar.widget(page)]:
+                    if isinstance(area, QScrollArea) and area.isVisible():
+                        self.assertFalse(area.horizontalScrollBar().isVisible(), sidebar.tabText(page))
+
+    def test_pitch_hand_rows_are_not_squeezed_by_the_stylesheet(self):
+        window = self.window
+        panel = window.pitch_camera_assignments
+        form = window._pitch_hand_form
+        labels = [form.labelForField(window.pitch_hand_combo)] + [
+            panel.form.labelForField(panel.stacks[role]) for role in ("front", "side")]
+        for label in labels:
+            self.assertGreaterEqual(label.width(), label.sizeHint().width(), label.text())
+        boxes = [window.pitch_hand_combo, *panel.fields.values(), *panel.stacks.values()]
+        heights = {box.height() for box in boxes}
+        self.assertEqual(len(heights), 1)
+        for box in [window.pitch_hand_combo, *panel.fields.values()]:
+            self.assertGreaterEqual(box.height(), box.sizeHint().height())
+
     def test_camera_fields_follow_selected_hand_and_keep_unsaved_edits(self):
         from PyQt5.QtCore import QPoint
         panel = self.window.pitch_camera_assignments
@@ -98,7 +132,9 @@ class PitchHandUiTests(unittest.TestCase):
                 self.assertFalse(ui.frameSlider.isHidden())
                 self.assertTrue(ui.resetBRBtn.isHidden())
                 headings = self.window.responsive_pages[index].findChildren(QLabel, 'viewTitle')
-                self.assertEqual([label.text() for label in headings], ['正面 CF', '側面 CS'])
+                # 2D shows the side video raw and with skeleton; 3D shows CF and CS.
+                expected = ['側面 CS', '側面骨架'] if index == 1 else ['正面 CF', '側面 CS']
+                self.assertEqual([label.text() for label in headings], expected)
                 heading_fonts.append([(label.font().weight(), label.font().pointSize()) for label in headings])
                 if index == 1:
                     self.assertTrue(ui.line.isHidden())

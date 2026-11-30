@@ -19,15 +19,15 @@ def configure_high_dpi():
 
 
 STYLESHEET = """
-QWidget { font-family: 'Microsoft JhengHei', 'Segoe UI'; font-size: 10pt; color: #24354b; }
+QWidget { font-family: 'Microsoft JhengHei', 'Segoe UI'; font-size: 12pt; color: #24354b; }
 QMainWindow, QWidget#centralwidget { background: #edf2f7; }
 QFrame#appHeader { background: #132b46; border-radius: 10px; }
 QLabel#appTitle { color: #ffffff; font-size: 17pt; font-weight: 700; }
-QLabel#appSubtitle { color: #bbd0e4; font-size: 9pt; }
+QLabel#appSubtitle { color: #bbd0e4; font-size: 11pt; }
 QLabel#appBadge { color: #82e5d5; background: #24445c; padding: 6px 12px; border-radius: 12px; font-weight: 600; }
 QLabel#viewTitle { color: #365474; font-weight: 600; }
 QTabWidget::pane { background: #f7f9fc; border: 1px solid #d6e0eb; border-radius: 8px; }
-QTabBar::tab { background: #e7edf5; color: #52657c; padding: 8px 14px; margin-right: 3px; border-top-left-radius: 6px; border-top-right-radius: 6px; }
+QTabBar::tab { background: #e7edf5; color: #52657c; padding: 8px 10px; margin-right: 3px; border-top-left-radius: 6px; border-top-right-radius: 6px; }
 QTabBar::tab:selected { background: #ffffff; color: #087f8c; border-bottom: 3px solid #14a6a1; font-weight: 600; }
 QTabBar::tab:hover { background: #d8e9ee; }
 QTabWidget#Two_d_Tab > QTabBar::tab { padding: 10px 22px; }
@@ -173,7 +173,7 @@ def style_main_window(window):
         window.responsive_pages.append(wrapper)
         tabs.addTab(wrapper, title)
     tabs.setCurrentIndex(1)
-    window.ui.statusbar.showMessage('空白鍵  播放 / 暫停     A / D  逐幀移動     點選 FC / MER / BR  跳至關鍵幀')
+    window.ui.statusbar.showMessage('空白鍵  播放 / 暫停     A / D  逐幀移動     點選 FC / MER / BR  跳至關鍵幀     F / M / B  標註關鍵幀（2D 回放）')
     window.setMinimumSize(720, 480)
     screen = window.screen() or app.primaryScreen()
     if screen is not None:

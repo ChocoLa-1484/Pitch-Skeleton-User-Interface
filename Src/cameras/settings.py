@@ -14,6 +14,17 @@ import tempfile
 import yaml
 
 
+FALLBACK_FPS = 179.0
+
+
+def choose_frame_rate(requested, maximum, fallback=FALLBACK_FPS):
+    """Frame rate to write: the request if the camera allows it, else 179, else its maximum."""
+    for rate in (float(requested), float(fallback)):
+        if rate <= maximum:
+            return rate
+    return float(math.floor(maximum))
+
+
 @dataclass
 class ControlState:
     value: float = 0.0

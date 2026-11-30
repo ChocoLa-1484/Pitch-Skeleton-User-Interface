@@ -28,7 +28,7 @@ ROOT = HERE.parents[1]
 def parse_options(argv=None):
     parser = argparse.ArgumentParser(description="保留 main.py 功能，新增棋盤校正的同一後腳位移量測")
     parser.add_argument("--calibration", type=Path, default=ROOT / "Db/Calibration/chessboard/pnp/stereo.json")
-    parser.add_argument("--video-dir", type=Path, default=ROOT / "Db/Record/20261008_Pitcher01/20261008_1130_P05")
+    parser.add_argument("--video-dir", type=Path, default=ROOT / "Db_old/Record/20261008_Pitcher01/20261008_1130_P05")
     parser.add_argument("--frame", type=int, help="落地 CF 幀（0 起算）；預設讀取既有 FC 候選")
     parser.add_argument("--reference-frame", type=int, default=0)
     parser.add_argument("--cs-frame-offset", type=int, default=0, help="CS frame = CF frame + offset")

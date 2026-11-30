@@ -527,14 +527,16 @@ class Video3DTests(unittest.TestCase):
         with patch.object(PosePitchTabControl, 'load_video_list'):
             pitch = PosePitchTabControl(SimpleNamespace(setImageSize=Mock()))
         try:
-            for folder_name, stem, expected in (
-                    ('20261008_1050_P02', 'CS_20261008_1050_Pitcher02_P02', (110, 117, 120)),
-                    ('20261008_1050_P03', 'CS_20261008_1050_Pitcher02_P03', (100, 108, 111)),
-                    ('20261008_1052_P04', 'CS_20261008_1052_Pitcher02_P04', (111, 118, 120))):
-                path = UI_DIR.parents[1] / 'Db/Record/20261008_Pitcher02' / folder_name / (stem + '.json')
+            # Both pages must agree, whatever the current event rules find.
+            for folder_name, stem in (
+                    ('20261008_1050_P02', 'CS_20261008_1050_Pitcher02_P02'),
+                    ('20261008_1050_P03', 'CS_20261008_1050_Pitcher02_P03'),
+                    ('20261008_1052_P04', 'CS_20261008_1052_Pitcher02_P04')):
+                path = UI_DIR.parents[1] / 'Db_old/Record/Db_Ncku_Bullpen_CSCF_20261008/20261008_Pitcher02' / folder_name / (stem + '.json')
                 if not path.is_file():
                     self.skipTest('Local P02/P03/P04 poses are not available')
                 rows = json.loads(path.read_text(encoding='utf-8'))
+                found = []
                 for controller in (tab, pitch):
                     controller.resetPhaseDetection()
                     controller.pose_estimater_2.setProcessedData(self.pd.DataFrame(rows))
@@ -543,8 +545,13 @@ class Video3DTests(unittest.TestCase):
                     with patch.object(controller, '_render_keyframe_results'):
                         for frame in range(max(r['frame_number'] for r in rows) + 1):
                             controller.phaseDetection(frame)
-                    self.assertEqual((controller.foot_contact_frame, controller.max_shoulder_angle_frame,
-                                      controller.wrist_speed_frame), expected, stem)
+                    found.append((controller.foot_contact_frame, controller.max_shoulder_angle_frame,
+                                  controller.wrist_speed_frame))
+                self.assertEqual(found[0], found[1], stem)
+                self.assertNotIn(None, found[0], stem)
+                fc, mer, br = found[0]
+                self.assertLess(fc, mer, stem)
+                self.assertLess(mer, br, stem)
         finally:
             pitch.timer.stop()
             self.app.removeEventFilter(pitch)

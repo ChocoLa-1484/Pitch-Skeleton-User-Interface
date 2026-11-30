@@ -11,7 +11,7 @@ import PySpin
 
 from Src.common.file_utils import parse_yaml_config
 from Src.cameras.single_camera.single_camera_system import SingleCameraSystem
-from Src.cameras.settings import CameraSettings
+from Src.cameras.settings import CameraSettings, choose_frame_rate
 
 class FlirCameraSystem(SingleCameraSystem):
     """
@@ -191,7 +191,7 @@ class FlirCameraSystem(SingleCameraSystem):
         int:
             - int: Fps of the camera system.
         """
-        return int(self.full_config['acquisition_settings']['fps'])
+        return int(round(float(self.full_config['acquisition_settings']['fps'])))
     def release(self) -> bool:
         # Serialize node access with DeInit when the capture thread closes.
         with self.settings_lock:
@@ -423,7 +423,7 @@ class FlirCameraSystem(SingleCameraSystem):
                 'pixel_format': 'BayerRG8'
             },
             'acquisition_settings': {
-                'fps': 179
+                'fps': 180
             },
             'device_settings': {
                 'device_link_throughput_limit': 380160000
@@ -596,9 +596,17 @@ class FlirCameraSystem(SingleCameraSystem):
 
         frame_rate = PySpin.CFloatPtr(nodemap.GetNode('AcquisitionFrameRate'))
         if PySpin.IsWritable(frame_rate):
-            frame_rate.SetValue(acquisition_config['fps'])
-            logging.info('Frame rate of camera %s is set to %s fps',
-                         serial_number, acquisition_config['fps'])
+            # 設定檔要 180；相機在目前解析度／曝光下上不去時退回 179
+            requested = float(acquisition_config['fps'])
+            rate = choose_frame_rate(requested, frame_rate.GetMax())
+            frame_rate.SetValue(rate)
+            actual = float(frame_rate.GetValue())
+            acquisition_config['fps'] = actual
+            message = f'[FLIR] 相機 {serial_number} 幀率 {actual:g} fps'
+            if rate < requested:
+                message += f'（要求 {requested:g}，相機上限 {frame_rate.GetMax():.2f}）'
+            print(message)
+            logging.info(message)
 
     def _configure_exposure(self) -> None:
         """

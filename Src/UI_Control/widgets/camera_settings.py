@@ -80,8 +80,7 @@ class CameraSettingsPanel(QWidget):
 
     @staticmethod
     def _recording(controller):
-        writer = getattr(controller, "video_writer", None)
-        return bool(controller.is_auto_recording or (writer is not None and writer.is_writing))
+        return bool(controller.is_auto_recording or getattr(controller, "manual_recording", False))
 
     def sync_sources(self):
         available = self._available()

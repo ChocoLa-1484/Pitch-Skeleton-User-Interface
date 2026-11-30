@@ -28,9 +28,9 @@ EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff"}
 
 def build_parser():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.ArgumentDefaultsHelpFormatter)
-    parser.add_argument("--input", type=Path, default=ROOT / "Db/Record/Calibrate_Picture_Auto",
+    parser.add_argument("--input", type=Path, default=ROOT / "Db_old/Record/Calibrate_Picture_Auto",
                         help="Single image or folder searched recursively; no paired filenames required")
-    parser.add_argument("--output", type=Path, help="New output directory; defaults to Db/Record/Ball_Extraction/<time>")
+    parser.add_argument("--output", type=Path, help="New output directory; defaults to Db_old/Record/Ball_Extraction/<time>")
     parser.add_argument("--expected-count", type=int, default=8,
                         help="Count check only, never drops/adds candidates; 0 disables this check")
     parser.add_argument("--roi", type=int, nargs=4, metavar=("X", "Y", "W", "H"),
@@ -91,7 +91,7 @@ def run(args):
         raise ValueError("Expected count must be >= 0.")
     source = args.input.resolve()
     base, files = collect_images(source)
-    output = (args.output or ROOT / "Db/Record/Ball_Extraction" /
+    output = (args.output or ROOT / "Db_old/Record/Ball_Extraction" /
               datetime.now().strftime("%Y%m%d_%H%M%S_%f")).resolve()
     # Prevent a later run from treating generated masks/overlays as source data.
     if source.is_dir() and (output == source or source in output.parents):
