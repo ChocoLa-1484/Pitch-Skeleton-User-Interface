@@ -32,6 +32,16 @@ def scene():
     return image, points
 
 
+def cluttered_scene():
+    """Both markers with no white margin, on a blocky random background."""
+    image = scene()[0]
+    clutter = cv2.resize(np.random.default_rng(1).integers(0, 256, (50, 83)).astype(np.uint8),
+                         (1000, 600), interpolation=cv2.INTER_NEAREST)
+    markers = np.zeros(image.shape, bool)
+    markers[150:390, 100:340] = markers[150:390, 600:840] = True
+    return np.where(markers, image, clutter)
+
+
 class ArucoTests(unittest.TestCase):
     def test_decoded_corners_follow_physical_ids_for_all_image_rotations(self):
         target = wood_frame_target()
@@ -64,6 +74,36 @@ class ArucoTests(unittest.TestCase):
         self.assertEqual(len(detected["cs"]["points"]), 4)
         image[150:390, 100:340] = marker(1)
         self.assertEqual(detect_frame_markers(image, wood_frame_target())["cs"]["status"], "duplicate")
+
+    def test_marker_without_white_margin_is_decoded_but_not_used(self):
+        # The black border touches a cluttered background: the ID still decodes,
+        # but the corners drift several pixels, so they must not become control points.
+        detected = detect_frame_markers(cluttered_scene(), wood_frame_target())
+        expected = scene()[1]
+        for role, ids in wood_frame_target()["view_point_ids"].items():
+            result = detected[role]
+            self.assertEqual(result["points"], {})
+            self.assertEqual(result["status"], "misaligned")
+            self.assertIn("請補拍或手動標記", result["note"])
+            drift = max(np.linalg.norm(np.subtract(result["rejected_points"][p], expected[role][i]))
+                        for i, p in enumerate(ids))
+            self.assertGreater(drift, 3.)
+
+    def test_edge_check_accepts_the_border_and_rejects_shifted_corners_or_no_margin(self):
+        from Src.calibration.wood_frame_aruco import corner_check, marker_config
+        _, dictionary = marker_config(wood_frame_target())
+        image, expected = scene()
+        corners = expected["cs"]            # ID 1 is upright: S1..S4 are its canonical corners
+        status, offset = corner_check(image, corners, dictionary, 1)
+        self.assertEqual(status, "ok")
+        self.assertLess(offset, 1.)
+        centre = corners.mean(axis=0)
+        for scale in (.95, 1.05):           # about 6 px inside / outside the border of a 240 px marker
+            self.assertEqual(corner_check(image, centre + (corners - centre) * scale, dictionary, 1)[0],
+                             "misaligned")
+        image[120:420, 570:870] = 0         # black surround: the border has no edge to find
+        image[150:390, 600:840] = marker(1)
+        self.assertEqual(corner_check(image, corners, dictionary, 1), ("no_margin", None))
 
     def test_legacy_target_is_not_silently_assigned_new_marker_mapping(self):
         target = wood_frame_target()
@@ -125,6 +165,26 @@ class ArucoUiTests(unittest.TestCase):
                 window.detect_aruco_pairs([0], overwrite=True)
                 self.wait_job(window)
             self.assertEqual(window.pairs, before)
+            window.close()
+
+    def test_capture_without_white_margin_leaves_points_for_manual_marking(self):
+        with tempfile.TemporaryDirectory() as folder, \
+                patch.object(self.wood.calib_store, "CALIB_DIR", folder), \
+                patch.object(self.wood.WoodFrameWindow, "_load_defaults"):
+            window = self.wood.WoodFrameWindow()
+            window.fail = Mock()
+            image = cv2.cvtColor(cluttered_scene(), cv2.COLOR_GRAY2BGR)
+            window.set_intrinsics({"front": self.camera(), "side": self.camera()}, "test.json")
+            window.start_session()
+            window.capture = Mock(latest=(time.monotonic(), image, image))
+            window.capture_pair()
+            window.capture = None
+            self.assertEqual(len(window.pairs), 1)
+            for role in ("cf", "cs"):
+                self.assertEqual(window.pairs[0][role]["points"], {})
+                self.assertEqual(window.pairs[0][role]["aruco_detection"]["status"], "misaligned")
+            self.assertIn("偏離黑框邊緣", window.status.text())
+            window.fail.assert_not_called()
             window.close()
 
     def test_geometry_photo_import_automatically_fills_all_eight_points(self):

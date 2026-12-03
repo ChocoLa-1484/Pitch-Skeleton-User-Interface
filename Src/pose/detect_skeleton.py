@@ -46,6 +46,9 @@ class PoseEstimater:
         self.pose_revision = 0
         self.fps_timer = FPSTimer()
         self.smooth_filter = OneEuroFilter()
+        self.frame_rate = None   # 影片幀率（平滑用秒計時）；None 視為 60
+        self._smooth_state = {}  # (幀號, person_id) → 該幀各關節 x、y 的平滑導數
+        self._live_dx, self._live_time = {}, {}
         self.is_detect = False
         self.kpt_buffer = []
         self.joints = {
@@ -217,14 +220,26 @@ class PoseEstimater:
         fps = fps if fps < 100 else 0
         return image, self.person_df, fps
 
-    def smoothKpt(self, person_ids: list, frame_num=None):
-        # 如果是即時處理，則初始化前一幀的數據，否則依賴 frame_slider 進行處理
-        if frame_num is not None:
-            curr_frame = frame_num
-            if curr_frame == 0:
-                return  # 初始幀，無需處理
-            pre_frame_num = curr_frame - 1
+    # Smooth against the nearest earlier inferred frame up to this far back (s); the
+    # coarse pass of a 180 fps clip infers every 3rd frame (1/60 s apart).
+    SMOOTH_MAX_GAP_S = 0.05
 
+    def video_frame_rate(self):
+        """Frame rate of the video being analysed (60 when unknown)."""
+        try:
+            fps = float(self.frame_rate)
+        except (TypeError, ValueError):
+            return 60.
+        return fps if np.isfinite(fps) and fps > 0 else 60.
+
+    def smoothKpt(self, person_ids: list, frame_num=None):
+        """One Euro smoothing of each joint's x and y, each with its own derivative state.
+
+        Video: against the nearest earlier inferred frame (at most SMOOTH_MAX_GAP_S back),
+        with that frame's derivative state, so out-of-order or coarse-then-fine inference
+        uses the right history. Live: against the previous live frame, timed by the clock.
+        A point at (0, 0) is undetected and is neither smoothed nor used.
+        """
         # 用於即時處理時的前一幀數據
         if frame_num is None and self.pre_person_df.empty:
             self.pre_person_df = self.person_df.copy()
@@ -234,29 +249,48 @@ class PoseEstimater:
             return
 
         for person_id in person_ids:
-            # 如果使用 frame_slider，根據前後幀數據進行處理
             if frame_num is not None:
-                pre_person_data = self.person_df.loc[(self.person_df['frame_number'] == pre_frame_num) &
-                                                    (self.person_df['person_id'] == person_id)]
-                curr_person_data = self.person_df.loc[(self.person_df['frame_number'] == curr_frame) &
-                                                    (self.person_df['person_id'] == person_id)]
-            # 即時處理時，使用 self.pre_person_df 作為前幀數據
+                frames, people = self.person_df['frame_number'], self.person_df['person_id']
+                curr_person_data = self.person_df.loc[(frames == frame_num) & (people == person_id)]
+                fps = self.video_frame_rate()
+                pre_person_data, gap = None, 0
+                for gap in range(1, max(1, int(round(self.SMOOTH_MAX_GAP_S * fps))) + 1):
+                    candidate = self.person_df.loc[(frames == frame_num - gap) & (people == person_id)]
+                    if not candidate.empty:
+                        pre_person_data = candidate
+                        break
+                state_key = (int(frame_num), person_id)
+                if pre_person_data is None:
+                    self._smooth_state[state_key] = np.zeros((26, 2))
+                    continue
+                t_e = gap / fps
+                dx_prev = self._smooth_state.get((int(frame_num) - gap, person_id))
             else:
                 pre_person_data = self.pre_person_df.loc[self.pre_person_df['person_id'] == person_id]
                 curr_person_data = self.person_df.loc[self.person_df['person_id'] == person_id]
+                now = time.perf_counter()
+                last = self._live_time.get(person_id)
+                t_e = min(max(now - last, 1 / 240), 0.5) if last is not None else 1 / 30
+                self._live_time[person_id] = now
+                state_key = None
+                dx_prev = self._live_dx.get(person_id)
 
             if curr_person_data.empty or pre_person_data.empty:
                 continue  # 當前幀或前幀沒有該 person_id 的數據，跳過
 
-            # Only 26 points are involved. CUDA scalar operations here used to
-            # synchronize the GPU hundreds of times per frame. Keep the legacy
-            # stateful X-then-Y/point order, but calculate these scalars on CPU.
             pre_kpts = np.asarray(pre_person_data.iloc[0]['keypoints'], dtype=np.float64)
             curr_kpts = np.asarray(curr_person_data.iloc[0]['keypoints'], dtype=np.float64).copy()
-            for pre_kpt, curr_kpt in zip(pre_kpts, curr_kpts):
-                if pre_kpt[0] != 0 and pre_kpt[1] != 0 and curr_kpt[0] != 0 and curr_kpt[1] != 0:
-                    curr_kpt[0] = self.smooth_filter(curr_kpt[0], pre_kpt[0])
-                    curr_kpt[1] = self.smooth_filter(curr_kpt[1], pre_kpt[1])
+            if dx_prev is None or np.shape(dx_prev) != curr_kpts[:, :2].shape:
+                dx_prev = np.zeros(curr_kpts[:, :2].shape)
+            valid = ((pre_kpts[:, 0] != 0) & (pre_kpts[:, 1] != 0)
+                     & (curr_kpts[:, 0] != 0) & (curr_kpts[:, 1] != 0))
+            smoothed, dx = self.smooth_filter.step(curr_kpts[:, :2], pre_kpts[:, :2], dx_prev, t_e)
+            curr_kpts[valid, :2] = smoothed[valid]
+            dx[~valid] = 0.
+            if state_key is None:
+                self._live_dx[person_id] = dx
+            else:
+                self._smooth_state[state_key] = dx
             self._store_keypoints(curr_person_data.index[0], curr_kpts.tolist())
 
     def _store_keypoints(self, row_index, keypoints):
@@ -277,6 +311,7 @@ class PoseEstimater:
         """Drop poses of these frames so they are inferred again (in order)."""
         frames = {int(f) for f in frames}
         self.processed_frames -= frames
+        self._smooth_state = {key: dx for key, dx in self._smooth_state.items() if key[0] not in frames}
         if frames and not self.person_df.empty and 'frame_number' in self.person_df:
             keep = ~self.person_df['frame_number'].isin(frames)
             self.person_df = self.person_df[keep].reset_index(drop=True)
@@ -569,5 +604,8 @@ class PoseEstimater:
         self._frame_cache_source = self.person_df
         self.fps_timer = FPSTimer()
         self.smooth_filter = OneEuroFilter()
+        self.frame_rate = None
+        self._smooth_state = {}
+        self._live_dx, self._live_time = {}, {}
         self.is_detect = False
         self.kpt_buffer = []

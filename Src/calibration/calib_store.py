@@ -1,9 +1,16 @@
 """
 校正資料的統一存放位置與讀寫函式。
 
-所有校正產出都放在 Db/Calibration/ 底下（Db 不進 git）：
+所有校正產出都放在 Db/Calibration/<場地代碼>/ 底下（Db 不進 git）。場地代碼見 Src/common/players.py
+（NCKU_Bullpen、TSG_Bullpen、KCGH、Lab）；主程式與校正中心選場地，見 set_venue。
+直接放在 Db/Calibration/ 的是分場地之前的舊資料，場地還沒校正時讀取會退回它（with_legacy）。
 
     Db/Calibration/
+    ├─ active_venue.json            主程式上次選的場地（直接執行校正工具時也用這個場地）
+    ├─ center_venue.json            校正中心上次選的場地
+    └─ <場地代碼>/
+    ├─ pitch_camera_profiles.json   左右投的 CF／CS 實體序號與外參檔（pitch_profiles）
+    ├─ chessboard|wood_frame|two_rods/<日期>_CF<序號>_CS<序號>/   外參（校正中心指定日期與序號）
     ├─ camera_roles.json            哪台是正面、哪台是側面（校正精靈產生）
     ├─ sessions/<日期_時分秒>_<方法>_SN<正面>_SN<側面>/   每次校正的照片與紀錄（new_session_dir）
     ├─ photos/<日期_時分>/cf、cs/    「2D 相機」分頁拍的照片
@@ -25,20 +32,104 @@ from datetime import datetime
 import numpy as np
 
 from Src.paths import DB_DIR
-CALIB_DIR = str(DB_DIR / "Calibration")
+# ---------- 場地 ----------
+# 每個場地的相機擺位、對焦不同，校正結果分開存：Db/Calibration/<場地代碼>/（底下結構同上方說明）。
+# 未選場地（VENUE 為 None）時就是 Db/Calibration/ 本身，也就是分場地之前的舊資料。
+# 選了場地但該場地還沒有某項校正時，讀取會退回舊資料（legacy_dir），寫入一律寫到場地資料夾。
+# 校正中心以環境變數把場地、日期、正面／側面序號傳給它開啟的各個校正工具。
+CALIB_ROOT = str(DB_DIR / "Calibration")
+ENV_VENUE, ENV_DATE, ENV_FRONT, ENV_SIDE = ("PITCH_CALIB_VENUE", "PITCH_CALIB_DATE",
+                                            "PITCH_CALIB_FRONT", "PITCH_CALIB_SIDE")
+ACTIVE_VENUE_NAME = "active_venue.json"   # 主程式上次選的場地；直接執行校正工具時也用它
+CENTER_VENUE_NAME = "center_venue.json"   # 校正中心上次選的場地（不影響主程式）
 INTRINSIC_SUBDIR = "Intrinsics"   # 2026-11-11 由 intrinsic 改名
-INTRINSIC_DIR = os.path.join(CALIB_DIR, INTRINSIC_SUBDIR)
-EXTRINSIC_DIR = os.path.join(CALIB_DIR, "extrinsic")
+VENUE = None
+CALIB_DIR = INTRINSIC_DIR = EXTRINSIC_DIR = ROLES_JSON = FUNDAMENTAL_JSON = OLD_RIG_DIR = None
+POINTS_JSON = {}
 
-ROLES_JSON = os.path.join(CALIB_DIR, "camera_roles.json")
-POINTS_JSON = {
-    "cf": os.path.join(EXTRINSIC_DIR, "selected_points_cf.json"),
-    "cs": os.path.join(EXTRINSIC_DIR, "selected_points_cs.json"),
-}
-FUNDAMENTAL_JSON = os.path.join(EXTRINSIC_DIR, "fundamental.json")
 
-# 舊設備（2026-02 前人）的校正資料；讀寫它的舊工具已於 2026-10-13 刪除，資料夾保留備查，主流程不使用
-OLD_RIG_DIR = os.path.join(CALIB_DIR, "old_rig_20260223")
+def _check_code(code):
+    if code and (not code.isascii() or not code.replace("_", "").replace("-", "").isalnum()):
+        raise ValueError(f"場地代碼只能用英數字、底線、減號：{code}")
+    return code or None
+
+
+def set_venue(code):
+    """切換目前場地（None = 未分場地），重算所有校正路徑；回傳場地資料夾。"""
+    global VENUE, CALIB_DIR, INTRINSIC_DIR, EXTRINSIC_DIR, ROLES_JSON, POINTS_JSON, FUNDAMENTAL_JSON, OLD_RIG_DIR
+    VENUE = _check_code(code)
+    CALIB_DIR = os.path.join(CALIB_ROOT, VENUE) if VENUE else CALIB_ROOT
+    INTRINSIC_DIR = os.path.join(CALIB_DIR, INTRINSIC_SUBDIR)
+    EXTRINSIC_DIR = os.path.join(CALIB_DIR, "extrinsic")
+    ROLES_JSON = os.path.join(CALIB_DIR, "camera_roles.json")
+    POINTS_JSON = {
+        "cf": os.path.join(EXTRINSIC_DIR, "selected_points_cf.json"),
+        "cs": os.path.join(EXTRINSIC_DIR, "selected_points_cs.json"),
+    }
+    FUNDAMENTAL_JSON = os.path.join(EXTRINSIC_DIR, "fundamental.json")
+    # 舊設備（2026-02 前人）的校正資料；讀寫它的舊工具已於 2026-10-13 刪除，資料夾保留備查，主流程不使用
+    OLD_RIG_DIR = os.path.join(CALIB_ROOT, "old_rig_20260223")
+    return CALIB_DIR
+
+
+def legacy_dir():
+    """選了場地時，分場地之前的舊校正資料夾；沒選場地時回傳 None（本來就在用它）。"""
+    return CALIB_ROOT if VENUE and os.path.normcase(CALIB_ROOT) != os.path.normcase(CALIB_DIR) else None
+
+
+def with_legacy(path):
+    """場地資料夾裡沒有這個檔案時，改用舊資料夾裡同位置的檔案（有的話）。"""
+    legacy = legacy_dir()
+    if legacy and not os.path.exists(path):
+        old = os.path.join(legacy, os.path.relpath(path, CALIB_DIR))
+        if os.path.exists(old):
+            return old
+    return path
+
+
+def state():
+    """測試用：記下目前場地與路徑，之後以 restore_state 還原。"""
+    return {name: globals()[name] for name in ("CALIB_ROOT", "VENUE", "CALIB_DIR", "INTRINSIC_DIR", "EXTRINSIC_DIR",
+                                               "ROLES_JSON", "POINTS_JSON", "FUNDAMENTAL_JSON", "OLD_RIG_DIR")}
+
+
+def restore_state(saved):
+    globals().update(saved)
+
+
+def load_active_venue(name=None):
+    """主程式上次選的場地代碼（name=CENTER_VENUE_NAME 為校正中心上次選的）；
+    沒有記錄或檔案損壞回傳 None，不讓程式因此打不開。"""
+    try:
+        data = read_json(os.path.join(CALIB_ROOT, name or ACTIVE_VENUE_NAME))
+        if not isinstance(data, dict):
+            return None
+        return _check_code(data.get("venue"))
+    except (ValueError, OSError, AttributeError, TypeError):
+        return None
+
+
+def save_active_venue(code, name=None):
+    write_json(os.path.join(CALIB_ROOT, name or ACTIVE_VENUE_NAME),
+               {"venue": _check_code(code), "updated_at": datetime.now().isoformat(timespec="seconds")})
+
+
+def session_date():
+    """校正資料的日期 YYYYMMDD：校正中心指定的日期，否則今天。"""
+    date = os.environ.get(ENV_DATE, "").strip()
+    return date if len(date) == 8 and date.isdigit() else datetime.now().strftime("%Y%m%d")
+
+
+def session_serials():
+    """校正中心指定的 (正面序號, 側面序號)，沒填的是 None。"""
+    return tuple(os.environ.get(name, "").strip() or None for name in (ENV_FRONT, ENV_SIDE))
+
+
+def dated_output_dir(kind):
+    """外參等產出的資料夾：<場地>/<kind>/<日期>[_CF<序號>][_CS<序號>]。"""
+    front, side = session_serials()
+    label = session_date() + (f"_CF{front}" if front else "") + (f"_CS{side}" if side else "")
+    return os.path.join(CALIB_DIR, kind, label)
 
 
 def read_json(path):
@@ -50,9 +141,28 @@ def read_json(path):
 
 
 def write_json(path, data):
+    """先寫到暫存檔再整個換上去，寫到一半被中斷也不會留下壞掉的 JSON。"""
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2, ensure_ascii=False)
+    temp = f"{path}.{os.getpid()}.tmp"
+    try:
+        with open(temp, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+        os.replace(temp, path)
+    finally:
+        if os.path.exists(temp):
+            os.remove(temp)
+
+
+def default_venue():
+    """啟動時的場地：校正中心以環境變數指定的；直接執行校正工具時用主程式上次選的場地，
+    才不會把校正結果存到主程式讀不到（或被場地舊資料蓋過）的地方。"""
+    try:
+        return _check_code(os.environ.get(ENV_VENUE)) or load_active_venue()
+    except ValueError:
+        return load_active_venue()
+
+
+set_venue(default_venue())
 
 
 # ---------- 校正工作階段 ----------
@@ -75,8 +185,11 @@ def new_session_dir(method, serials):
 # ---------- 相機角色 ----------
 
 def load_roles():
-    """回傳 (front_sn, side_sn)；未設定則回傳 None。"""
-    data = read_json(ROLES_JSON)
+    """回傳 (front_sn, side_sn)；未設定則回傳 None。校正中心有指定兩台序號時以它為準。"""
+    front, side = session_serials()
+    if front and side:
+        return front, side
+    data = read_json(with_legacy(ROLES_JSON))
     if data and data.get("front") and data.get("side"):
         return str(data["front"]), str(data["side"])
     return None
@@ -108,13 +221,14 @@ def _date_of(name):
     return date if len(date) == 8 and date.isdigit() else None
 
 
-def dated_intrinsic_files():
-    """[(日期, Intrinsics_all.json 路徑)]，由舊到新；讀取當下的 INTRINSIC_DIR，測試可以替換。"""
-    if not os.path.isdir(INTRINSIC_DIR):
+def dated_intrinsic_files(intrinsic_dir=None):
+    """[(日期, Intrinsics_all.json 路徑)]，由舊到新；預設讀取當下的 INTRINSIC_DIR，測試可以替換。"""
+    intrinsic_dir = intrinsic_dir or INTRINSIC_DIR
+    if not os.path.isdir(intrinsic_dir):
         return []
     found = []
-    for name in os.listdir(INTRINSIC_DIR):
-        date, folder = _date_of(name), os.path.join(INTRINSIC_DIR, name)
+    for name in os.listdir(intrinsic_dir):
+        date, folder = _date_of(name), os.path.join(intrinsic_dir, name)
         if date is None or not os.path.isdir(folder):
             continue
         for candidate in os.listdir(folder):
@@ -124,11 +238,13 @@ def dated_intrinsic_files():
 
 
 def latest_intrinsics_json():
-    """最新一天的 Intrinsics_all.json；還沒有任何內參時回傳今天的預定路徑（檔案不存在）。"""
-    files = dated_intrinsic_files()
-    if files:
-        return files[-1][1]
-    return os.path.join(intrinsic_date_dir(datetime.now().strftime("%Y%m%d")), DATED_INTRINSICS_NAME)
+    """最新一天的 Intrinsics_all.json：先找目前場地，場地還沒有內參時用分場地之前的舊內參；
+    都沒有時回傳校正日期（校正中心指定，否則今天）的預定路徑（檔案不存在）。"""
+    for _, folder in _intrinsic_dirs():
+        files = dated_intrinsic_files(folder)
+        if files:
+            return files[-1][1]
+    return os.path.join(intrinsic_date_dir(session_date()), DATED_INTRINSICS_NAME)
 
 
 def intrinsic_key(sn, hand=None, view=None):
@@ -142,13 +258,28 @@ def intrinsic_key(sn, hand=None, view=None):
     return "_".join(parts)
 
 
-def _all_intrinsic_records():
+def _intrinsic_dirs():
+    """[(來源, Intrinsics 資料夾)]：目前場地優先，再來是分場地之前的舊資料。"""
+    dirs = [("venue" if VENUE else "legacy", INTRINSIC_DIR)]
+    if legacy_dir():
+        dirs.append(("legacy", os.path.join(legacy_dir(), INTRINSIC_SUBDIR)))
+    return dirs
+
+
+def _all_intrinsic_records(intrinsic_dir=None):
     """[(排序戳, 序號, hand, view, entry)]，涵蓋所有日期資料夾，由舊到新。
 
     舊格式以序號為鍵、沒有 serial_number 欄位，鍵本身就是序號。"""
     records = []
-    for date, path in dated_intrinsic_files():
-        for key, entry in (read_json(path) or {}).items():
+    for date, path in dated_intrinsic_files(intrinsic_dir):
+        try:
+            data = read_json(path) or {}
+            if not isinstance(data, dict):
+                raise ValueError("不是 JSON 物件")
+        except (ValueError, OSError) as exc:   # 一天的檔案壞掉不該讓所有內參都不能用
+            print(f"[calib_store] 略過無法讀取的內參檔 {path}：{exc}")
+            continue
+        for key, entry in data.items():
             if not isinstance(entry, dict) or "intrinsic_matrix" not in entry:
                 continue
             sn = str(entry.get("serial_number") or key)
@@ -161,17 +292,55 @@ def _all_intrinsic_records():
 def load_intrinsics():
     """回傳 {序號: 內參資料}，每台相機取最新的一次（不分位置）；沒有任何內參回傳空 dict。
     只用來列出「有哪些相機做過內參」；計算 3D 請用 get_intrinsic(序號, hand, view) 取對應位置的內參。"""
-    return {sn: entry for _, sn, _, _, entry in _all_intrinsic_records()}
+    merged = {}
+    for _, folder in reversed(_intrinsic_dirs()):   # 舊資料先放，場地的覆蓋上去
+        merged.update({sn: entry for _, sn, _, _, entry in _all_intrinsic_records(folder)})
+    return merged
 
 
 def find_intrinsic(sn, hand=None, view=None):
     """回傳這台相機在這個位置最新的內參條目；找不到回傳 None。
 
-    依序找：同序號＋同左右投＋同 CF/CS → 同序號＋同 CF/CS 且沒記左右投（校正精靈）
-    → 同序號的任何一筆（舊資料沒有記位置）。同一層有多筆時取最新。"""
+    先找目前場地，場地還沒校正這台時才用分場地之前的舊內參（見 intrinsic_source）。"""
+    source = intrinsic_source(sn, hand, view)
+    return source[1] if source else None
+
+
+def intrinsic_source(sn, hand=None, view=None):
+    """(來源, 內參條目)；來源為 "venue"（目前場地）或 "legacy"（舊資料）。找不到回傳 None。
+
+    位置比來源重要：先在所有來源找最吻合的一層（見 _intrinsic_tiers），同一層才以目前場地優先。
+    否則場地只有這台的「左投 CF」時，會蓋過舊資料裡正好吻合的「右投 CF」，3D 用錯焦距。"""
     sn = str(sn)
     view = view.upper() if view else None
-    candidates = [r for r in _all_intrinsic_records() if r[1] == sn]
+    sources = [(source, [r for r in _all_intrinsic_records(folder) if r[1] == sn])
+               for source, folder in _intrinsic_dirs()]
+    for match in _intrinsic_tiers(hand, view):
+        failed = None
+        for source, candidates in sources:
+            found = [r for r in candidates if match(r)]
+            passed = [r for r in found if intrinsic_passed(r[4])]
+            if passed:
+                return source, passed[-1][4]
+            if found and failed is None:
+                failed = (source, found[-1][4])
+        # Only failed results at this position: better than a wrong position's lens.
+        if failed:
+            return failed
+    return None
+
+
+def intrinsic_passed(entry):
+    """False for a result the intrinsic tool judged 不合格 (saved anyway, for the record).
+
+    Within one position the newest passing result is used, so saving a failed
+    calibration never replaces an earlier good one. Entries without a verdict pass."""
+    return not str(entry.get("verdict") or "").startswith("不合格")
+
+
+def _intrinsic_tiers(hand, view):
+    """依序：同左右投＋同 CF/CS → 同 CF/CS 且沒記左右投（校正精靈）→ 沒記位置（舊格式）
+    → 同序號的任何一筆。同一層有多筆時取最新。"""
     tiers = []
     if hand and view:
         tiers.append(lambda r: r[2] == hand and r[3] == view)
@@ -179,11 +348,7 @@ def find_intrinsic(sn, hand=None, view=None):
         tiers.append(lambda r: r[2] is None and r[3] == view)
     tiers.append(lambda r: r[2] is None and r[3] is None)   # 舊格式
     tiers.append(lambda r: True)
-    for match in tiers:
-        found = [r for r in candidates if match(r)]
-        if found:
-            return found[-1][4]
-    return None
+    return tiers
 
 
 def intrinsic_date_dir(date):
@@ -286,7 +451,10 @@ def save_dated_intrinsic(date, sn, entry, hand=None, view=None):
         entry["pitch_hand"] = hand
     if view:
         entry["view"] = view.upper()
-    data[intrinsic_key(sn, hand, view)] = entry
+    key = intrinsic_key(sn, hand, view)
+    if not intrinsic_passed(entry) and isinstance(data.get(key), dict) and intrinsic_passed(data[key]):
+        key += "_failed"   # 同一天先前通過的結果不被不合格的覆蓋
+    data[key] = entry
     write_json(path, data)
     return path, len(data)
 
@@ -321,7 +489,7 @@ def save_fundamental(F, front_sn, side_sn, inliers, total, threshold, extra=None
 
 def load_fundamental():
     """回傳 fundamental.json 內容（F 已轉為 ndarray）；不存在回傳 None。"""
-    data = read_json(FUNDAMENTAL_JSON)
+    data = read_json(with_legacy(FUNDAMENTAL_JSON))
     if data is None:
         return None
     data["F"] = np.array(data["F"], dtype=np.float64)

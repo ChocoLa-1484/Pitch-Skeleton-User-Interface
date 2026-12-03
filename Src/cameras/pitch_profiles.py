@@ -5,6 +5,7 @@ pixels or assumes a left rig is the mirror image of the right rig.
 """
 import copy
 import json
+import math
 from pathlib import Path
 
 import numpy as np
@@ -28,7 +29,8 @@ def normalize_hand(hand):
 
 
 def load_profiles():
-    path = profile_file()
+    # 這個場地還沒存過相機配置時，沿用分場地之前的設定（存檔時才寫進場地資料夾）。
+    path = Path(calib_store.with_legacy(str(profile_file())))
     if not path.exists():
         return {}
     data = json.loads(path.read_text(encoding="utf-8"))
@@ -43,17 +45,23 @@ def save_profile(hand, front, side, calibrations=None):
     if not front or not side or front == side:
         raise ValueError("請填入不同的正面 CF 與側面 CS 實體相機序號。")
     profiles = load_profiles()
-    profiles[hand] = {"front": front, "side": side,
+    kept = {k: v for k, v in profiles.get(hand, {}).items() if k == "side_distance_m"}
+    profiles[hand] = {"front": front, "side": side, **kept,
                       "calibrations": {k: str(Path(v).resolve()) for k, v in (calibrations or {}).items() if v}}
     atomic_json(profile_file(), {"schema": "pitch_camera_profiles_v1", "profiles": profiles})
 
 
 def save_camera_assignments(assignments):
-    """Save both hands together without changing their calibration settings."""
+    """Save both hands together without changing their calibration settings.
+
+    Each value is (front, side) or (front, side, side_distance_m); a distance of
+    0 or None clears it (2D distances and speeds are then not shown in cm).
+    """
     profiles = load_profiles()
-    for hand, (front, side) in assignments.items():
+    for hand, values in assignments.items():
         normalize_hand(hand)
-        front, side = str(front).strip(), str(side).strip()
+        front, side = str(values[0]).strip(), str(values[1]).strip()
+        distance = values[2] if len(values) > 2 else profiles.get(hand, {}).get("side_distance_m")
         if not front and not side and hand not in profiles:
             continue  # An unused hand need not be configured yet.
         label = "左投" if hand == "left" else "右投"
@@ -61,7 +69,45 @@ def save_camera_assignments(assignments):
             raise ValueError(f"{label}請填入不同的正面 CF 與側面 CS 實體相機序號。")
         profile = profiles.setdefault(hand, {"calibrations": {}})
         profile.update(front=front, side=side)
+        distance = _side_distance(distance)
+        if distance is None:
+            profile.pop("side_distance_m", None)
+        else:
+            profile["side_distance_m"] = distance
     atomic_json(profile_file(), {"schema": "pitch_camera_profiles_v1", "profiles": profiles})
+
+
+def _side_distance(value):
+    """Side camera to pitcher distance in metres, or None when unset or invalid."""
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return None
+    return value if math.isfinite(value) and value > 0 else None
+
+
+def side_cm_per_px(hand):
+    """Centimetres per side-image pixel at the pitcher: side camera distance / side fx.
+
+    The pitcher moves in a plane roughly perpendicular to the side camera, so a pixel
+    there spans distance / fx (pinhole model, distortion ignored). None when this
+    venue has no side distance for the hand or the side camera has no intrinsics;
+    2D stride, release distance and wrist speed are then not shown in cm.
+    """
+    try:
+        profile = get_profile(hand)
+        if not profile:
+            return None
+        distance = _side_distance(profile.get("side_distance_m"))
+        if distance is None:
+            return None
+        intrinsic = calib_store.get_intrinsic(profile["side"], hand, "CS")
+    except (ValueError, OSError, KeyError, TypeError):
+        return None
+    if intrinsic is None:
+        return None
+    fx = float(np.asarray(intrinsic[0], dtype=float)[0, 0])
+    return distance * 100. / fx if math.isfinite(fx) and fx > 0 else None
 
 
 def get_profile(hand):
@@ -95,14 +141,24 @@ def calibration_path(hand, method):
     configured = (profile or {}).get("calibrations", {}).get(method)
     if configured:
         return Path(configured)
+    if profile and method != "legacy":
+        # The calibration center saves <venue>/chessboard/<date>_CF<front>_CS<side>/<method>/;
+        # the serials say which hand's camera pair it belongs to. Newest date wins.
+        pair = f"_CF{profile['front']}_CS{profile['side']}"
+        dated = sorted(path for path in Path(calib_store.CALIB_DIR).glob(f"chessboard/*/{method}/stereo.json")
+                       if path.parent.parent.name.endswith(pair))
+        if dated:
+            return dated[-1]
     base = Path(calib_store.CALIB_DIR)
     # Existing right-hand defaults remain compatible. Left-hand defaults are
     # deliberately distinct and may not exist until that rig is calibrated.
     if hand == "left":
         base = base / "left"
     if method == "legacy":
-        return base / "extrinsic" / "fundamental.json"
-    return base / "chessboard" / method / "stereo.json"
+        path = base / "extrinsic" / "fundamental.json"
+    else:
+        path = base / "chessboard" / method / "stereo.json"
+    return Path(calib_store.with_legacy(str(path)))
 
 
 def load_profile_legacy(hand, serials=None):
@@ -159,6 +215,8 @@ def save_recording_context(folder, hand, front, side, pitcher=None):
                "front": front, "side": side, "calibrations": {}, "warnings": []}
     if pitcher:
         context["pitcher"] = dict(pitcher)
+    # The scale that was valid when this pitch was recorded, for replay later.
+    context["side_cm_per_px"] = side_cm_per_px(hand)
     configured = get_profile(hand)
     if configured and (front, side) != (configured["front"], configured["side"]):
         raise ValueError("錄影相機序號與所選左右投設定不符。")

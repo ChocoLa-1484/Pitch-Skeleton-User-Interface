@@ -21,9 +21,10 @@ class PitchHandUiTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        patcher = patch.object(self.profiles.calib_store, "CALIB_DIR", self.temp.name)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        store = self.profiles.calib_store
+        self.addCleanup(store.restore_state, store.state())  # Main switches the venue globally
+        store.CALIB_ROOT = self.temp.name
+        store.set_venue(None)
         self.profiles.save_profile("right", "front", "side-R")
         self.profiles.save_profile("left", "front", "side-L")
         with patch.object(self.main, "Model", return_value=SimpleNamespace(setImageSize=Mock())):

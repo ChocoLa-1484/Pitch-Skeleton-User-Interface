@@ -11,7 +11,7 @@
 選項：
     --frames 0,30,60   每支錄影取哪幾幀（預設 0,30,60；超出影片長度的會略過）
     --pitcher-region   只用投手附近的匹配點（依 CS 骨架 JSON 的人物框，研究中、尚待驗證）
-    --save             寫入 Db/Calibration/extrinsic/fundamental.json（之後錄影的校正快照會用它）
+    --save             寫入 Db/Calibration/<場地代碼>/extrinsic/fundamental.json（之後錄影的校正快照會用它）
     --snapshot         另外替每一球寫入 calibration.json（已有的不覆蓋，加 --force 才覆蓋）
 """
 import argparse

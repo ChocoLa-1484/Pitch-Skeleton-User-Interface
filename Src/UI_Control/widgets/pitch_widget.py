@@ -9,7 +9,7 @@ from PyQt5.QtWidgets import *
 from PyQt5.QtGui import QImage, QPixmap, QColor, QPainter, QFont, QPen
 from PyQt5.QtCore import Qt, QTimer, QRect, QEvent, QThread, pyqtSignal
 import numpy as np
-from Src.analysis.pitch_events import detect_pitch_events, PitchEventDetector, EVENT_METHOD
+from Src.analysis.pitch_events import detect_pitch_events, PitchEventDetector, EVENT_METHOD, knee_lift_peak
 from Src.UI_Control.widgets.keyframe_navigation import bind_keyframe_navigation
 import pandas as pd
 import sys
@@ -34,8 +34,14 @@ from Src.pose.model import Model
 from Src.analysis.PitchingAnalyzer import PitchingAnalyzer
 from Src.cameras.video_threads import FramesToVideoWriterThread
 from Src.calibration import calib_store
-from Src.cameras.pitch_profiles import save_recording_context, read_recording_context
-from Src.common.players import next_pitch_number, pitcher_folder, VENUES, VENUE_CODES
+from Src.cameras.pitch_profiles import save_recording_context, read_recording_context, side_cm_per_px
+from Src.common.players import (next_pitch_number, pitcher_folder, VENUES, VENUE_CODES, DEFAULT_VENUE,
+                                load_roster, name_to_code, is_unnamed, UNNAMED)
+
+# 回放「選手」選單的特殊選項：全部、舊資料（UnNamed…）
+REPLAY_ALL, REPLAY_OTHERS = "", "*others*"
+# Db_old 的舊錄影都是成大牛棚錄的，只在這個場地列出；各場地自己的 UnNamed 則在每個場地都列
+OLD_DATA_VENUE = "成大牛棚"
 from Src.analysis.keyframe_labels import load_labels, save_labels
 from Src.analysis.coarse_fine import coarse_step, coarse_events, dense_window
 from Src.analysis.analysis_io import atomic_json, read_optional_json
@@ -58,7 +64,11 @@ class SliderColorOverlay(QWidget):
     BAND_HALF_THICKNESS = 6
 
     def __init__(self, slider: QSlider, segments: list, fps: float = 30):
-        """segments: (start_frame, end_frame, color[, name]) tuples."""
+        """segments: (start_frame, end_frame, color[, name[, timed]]) tuples.
+
+        timed=False draws the band with its name only: the follow-through band is a
+        fixed display window after BR, not a measured phase, so it gets no duration.
+        """
         super().__init__(slider.parent())
         self.slider = slider
         self.segments = segments
@@ -85,7 +95,10 @@ class SliderColorOverlay(QWidget):
     def paintEvent(self, event):
         self.setGeometry(self.slider.geometry())
         total = self.slider.maximum() - self.slider.minimum()
-        segments = [seg for seg in self.segments if seg[0] is not None and seg[1] is not None]
+        # A band whose end is not after its start (e.g. a hand label against an
+        # automatic event) has no duration to show.
+        segments = [seg for seg in self.segments
+                    if seg[0] is not None and seg[1] is not None and seg[1] > seg[0]]
         self.label_rects = []
         if not segments or total <= 0:
             return
@@ -99,12 +112,14 @@ class SliderColorOverlay(QWidget):
         label_height = min(metrics.height(), band_top)
         fps = self.fps if self.fps and self.fps > 0 else 60
         next_free_x = 0
-        for start, end, color, *name in segments:
+        for start, end, color, *rest in segments:
+            name = rest[0] if rest else None
+            timed = rest[1] if len(rest) > 1 else True
             x1 = 2 + start / total * width
             x2 = 2 + end / total * width
             painter.fillRect(QRect(int(x1), band_top, max(1, int(x2 - x1)), band_height), color)
-            label = f"{name[0]} " if name else ""
-            label += f"{(end - start) / fps:.2f}s"
+            label = " ".join(part for part in (name, f"{(end - start) / fps:.2f}s" if timed else None)
+                             if part)
             text_width = metrics.horizontalAdvance(label) + 6
             # Centre over the band, but never on top of the previous label.
             x = max(int((x1 + x2) / 2 - text_width / 2), next_free_x)
@@ -442,6 +457,7 @@ class PosePitchTabControl(QWidget):
         # Clicking a video (or a pitch folder) in the list loads and analyses it.
         self.tree.setToolTip("點資料夾內的影片（或一球的資料夾）即可載入並分析")
         tree_layout = self.ui.verticalLayout_4
+        self._build_replay_pitcher_row(tree_layout)
         # Playback speed beside the replay list (it used to sit on the camera tab).
         speed_row = QHBoxLayout()
         speed_row.addWidget(QLabel("回放速率"))
@@ -497,7 +513,7 @@ class PosePitchTabControl(QWidget):
 
         bind_keyframe_navigation(self)
 
-        self.ui.PitcherID.setText("01")  # 預設 PitcherID 為 01
+        self.ui.PitcherID.setText("")  # 空白：未登記的錄影存到 UnNamed
         self.changePitcher()  # 立即應用預設值，無需按 OK
         self.ui.pitchInput.toggled.connect(self.changePitcher)
         self.ui.addPitcherButton.clicked.connect(self.onPitcherIDConfirmed)
@@ -699,13 +715,42 @@ class PosePitchTabControl(QWidget):
             if self.is_video and self.video_loader.total_frames:
                 self.updateFrame(frame_num=self.ui.frameSlider.value())
         self._analysis_hand = hand
+        if hasattr(self, 'pose_analyzer_2'):
+            self._apply_side_scale()
+
+    def _apply_side_scale(self, context=None):
+        """Centimetres per side-image pixel for 2D stride, release distance and wrist speed.
+
+        The value saved with the recording (recording_context.json) wins, so a replay
+        keeps the scale of the venue it was recorded at; otherwise this venue's side
+        camera distance / side fx. None when neither is known: no cm values are shown.
+        """
+        hand = 'right' if self.ui.pitchInput.isChecked() else 'left'
+        if context is None and getattr(self.video_loader, 'folder_path', None):
+            try:
+                context = read_recording_context(self.video_loader.folder_path)
+            except (OSError, ValueError):
+                context = None
+        scale = None
+        if context and context.get('pitch_hand') == hand:
+            try:
+                saved = float(context.get('side_cm_per_px'))
+                scale = saved if np.isfinite(saved) and saved > 0 else None
+            except (TypeError, ValueError):
+                scale = None
+        if scale is None:
+            scale = side_cm_per_px(hand)
+        self.pose_analyzer_2.cm_per_px = self.image_drawer_2.cm_per_px = scale
+        self.pose_analyzer.cm_per_px = self.image_drawer.cm_per_px = None  # front camera: no scale
+        tip = "" if scale else ("沒有側面相機距離或側面內參，2D 跨步距離、出手點距離與手腕速度不換算公分。\n"
+                                "請到「2D 相機 → 左右投相機設定」填側面距離。")
+        for label in (self.ui.FC_label, self.ui.BR_label):
+            label.setToolTip(tip)
+        self.side_cm_per_px = scale
+        return scale
 
     def onPitcherIDConfirmed(self):
-        """當按下 PitcherID 的 OK 按鈕時觸發"""
-        pitcher_id = self.ui.PitcherID.text().strip()
-        if not pitcher_id:
-            QMessageBox.warning(self, "投手背號為空", "請輸入投手背號後再按 OK")
-            return
+        """當按下 PitcherID 的 OK 按鈕時觸發（空白時錄影存到 UnNamed）"""
         self.changePitcher()
 
     def toggleCamera(self, state:int):
@@ -815,10 +860,10 @@ class PosePitchTabControl(QWidget):
         self.ui.addPitcherButton.setEnabled(player is None)
         if player is not None:
             self.ui.PitcherID.setText(player["code"])
-        if player is not None and player.get("venue") in VENUES:
-            # The roster venue is only a default: the session's venue menu decides the folder.
-            self.venueCombo.setCurrentIndex(self.venueCombo.findData(player["venue"]))
+        # The venue is not taken from the roster: it also selects the venue's calibration.
         if changed:
+            # Replay follows the chosen player; it can still be changed there by hand.
+            self.select_replay_pitcher(player["code"] if player else REPLAY_ALL)
             self.pitchCount = 0
             self.ui.PitchCountLabel.setText(f"{self.pitchCount}")
 
@@ -827,30 +872,59 @@ class PosePitchTabControl(QWidget):
         self.venueCombo = QComboBox()
         for venue in VENUES:
             self.venueCombo.addItem(f"{venue}（{VENUE_CODES[venue]}）", venue)
-        self.venueCombo.setToolTip("這次錄影的場地，決定存檔資料夾：Record/<場地代碼>/<日期>/Pitcher<編號>/")
-        self.venueCombo.setCurrentIndex(self.venueCombo.findData("實驗室"))
+        self.venueCombo.setToolTip("這次錄影的場地：決定存檔資料夾 Record/<場地代碼>/<日期>/<選手英文名>/，"
+                                   "也切換成這個場地的相機配置與內參。")
+        self.venueCombo.setCurrentIndex(self.venueCombo.findData(DEFAULT_VENUE))
+        self.venue_handler = None  # set by the main window, which keeps every venue menu in step
+        self.venueCombo.currentIndexChanged.connect(self._venue_menu_changed)
         row = QHBoxLayout()
         self.venueLabel = QLabel("場地:")
         row.addWidget(self.venueLabel)
         row.addWidget(self.venueCombo, 1)
-        self.ui.verticalLayout_10.insertLayout(1, row)
+        self.ui.verticalLayout_10.insertLayout(0, row)  # above the player row
 
-    def _prepare_recording_paths(self):
+    def set_venue(self, venue):
+        """Show the venue chosen elsewhere, without asking the main window again."""
+        self.venueCombo.blockSignals(True)
+        self.venueCombo.setCurrentIndex(self.venueCombo.findData(venue))
+        self.venueCombo.blockSignals(False)
+        changed = venue != getattr(self, "_venue", None)
+        self._venue = venue
+        if changed:
+            self.select_replay_pitcher(REPLAY_ALL)  # the replay list follows the venue
+
+    def _venue_menu_changed(self):
+        venue = self.venueCombo.currentData()
+        if self.venue_handler is not None and not self.venue_handler(venue):
+            self.set_venue(getattr(self, "_venue", DEFAULT_VENUE))  # switch refused (e.g. recording)
+        else:
+            changed = venue != getattr(self, "_venue", None)
+            self._venue = venue
+            if changed:
+                self.select_replay_pitcher(REPLAY_ALL)
+
+    def current_venue(self):
+        return getattr(self, "_venue", None) or (self.venueCombo.currentData() if hasattr(self, "venueCombo")
+                                                 else DEFAULT_VENUE)
+
+    def _prepare_recording_paths(self, start_time=None):
         """Create this pitch's folder and file names; P number continues today's numbering.
 
-        Record/<venue code>/<date>/Pitcher<code>/<date_time>_P<nn>/
+        Record/<venue code>/<date>/<code>/<date_time>_P<nn>/, where the time is the clip's
+        first frame (start_time) or now. <code> is the player's English name without spaces;
+        an unregistered pitcher uses the typed English name, or UnNamed when it is empty.
         """
         player = self.current_player
         typed = self.ui.PitcherID.text().strip()
-        # The ID becomes a folder name, so keep it ASCII (OpenCV cannot open Chinese paths).
-        pitcher_id = player["code"] if player else (re.sub(r'[^A-Za-z0-9_-]', '_', typed)[:20] or "Unknown")
+        # The name becomes a folder name, so keep it ASCII (OpenCV cannot open Chinese paths).
+        pitcher_id = player["code"] if player else (name_to_code(typed) or UNNAMED)
         venue = self.venueCombo.currentData()
-        now = datetime.now()
+        now = start_time or datetime.now()
         current_date = now.strftime("%Y%m%d")
         current_time = now.strftime("%Y%m%d_%H%M")
         folder = pitcher_folder(venue, current_date, pitcher_id, RECORD_DIR)
         pitch_no = next_pitch_number(folder)
-        stem = f'{current_time}_Pitcher{pitcher_id}_P{pitch_no:02d}'
+        stem = f'{current_time}_{pitcher_id}_P{pitch_no:02d}'
         self.output_dir = str(folder / f'{current_time}_P{pitch_no:02d}')
         os.makedirs(self.output_dir, exist_ok=True)
         self._recording_pitcher = dict(player) if player else {"code": pitcher_id, "name": typed}
@@ -1421,6 +1495,7 @@ class PosePitchTabControl(QWidget):
         self.max_shoulder_angle_frame, self.wrist_speed_frame = result.mer, result.br
         self.mer_locked, self.release_locked = result.mer_confirmed, result.br_confirmed
         self._auto_keyframes = {'fc': result.fc, 'mer': result.mer, 'br': result.br}
+        self._auto_preparation = result.preparation
         self._apply_manual_keyframes()
         current = (self.foot_contact_frame, self.max_shoulder_angle_frame, self.wrist_speed_frame)
         if previous != current:
@@ -1428,9 +1503,17 @@ class PosePitchTabControl(QWidget):
             self.max_wrist_speed_after_er = -np.inf
             self.release_view_rendered = False
             self._render_keyframe_results()
-        elif self.wrist_speed_frame is not None and frame_num == self.wrist_speed_frame + 7:
+        elif self.wrist_speed_frame is not None and frame_num == self.wrist_speed_frame + self._follow_frames():
             self._render_keyframe_results()
         self._update_phase_segments()
+
+    # 跟隨期沒有偵測終點：BR 之後固定顯示這段時間（原本固定 7 幀，在 60 fps 約 0.12 s，
+    # 180 fps 只剩 0.04 s）。它不是量測值，所以時間軸上不標秒數。
+    FOLLOW_THROUGH_S = 0.12
+
+    def _follow_frames(self):
+        fps = self.video_loader.video_fps or self.camera_fps or 60
+        return max(1, int(round(self.FOLLOW_THROUGH_S * fps)))
 
     def _update_phase_segments(self):
         # 設置顏色區段（僅加入有效區間）
@@ -1442,7 +1525,8 @@ class PosePitchTabControl(QWidget):
         if self.max_shoulder_angle_frame is not None and self.wrist_speed_frame is not None:
             segments.append((self.max_shoulder_angle_frame, self.wrist_speed_frame, QColor("#F2A900"), "加速"))
         if self.wrist_speed_frame is not None:
-            segments.append((self.wrist_speed_frame, self.wrist_speed_frame + 7, QColor("#00AC2D"), "跟隨"))
+            segments.append((self.wrist_speed_frame, self.wrist_speed_frame + self._follow_frames(),
+                             QColor("#00AC2D"), "跟隨", False))
         
         # 更新 Slider 顏色覆蓋層
         overlay_fps = self.video_loader.video_fps if self.video_loader.video_fps else self.camera_fps
@@ -1537,6 +1621,28 @@ class PosePitchTabControl(QWidget):
             self.mer_locked = True
         if 'br' in self._manual_keyframes:
             self.release_locked = True
+        if 'fc' in self._manual_keyframes:
+            self.preparation_frame = self._preparation_before(self._manual_keyframes['fc'])
+
+    def _preparation_before(self, fc):
+        """Highest knee lift within 2 s before this FC (cached per FC and pose revision)."""
+        estimator = self.pose_estimater_2
+        key = (fc, estimator.pose_revision, len(estimator.person_df), self.ui.pitchInput.isChecked())
+        if getattr(self, '_preparation_cache', (None, None))[0] != key:
+            frame = knee_lift_peak(estimator.person_df, self.video_loader.video_fps or 60,
+                                   'right' if self.ui.pitchInput.isChecked() else 'left',
+                                   before_frame=fc, person_id=estimator.person_id)
+            self._preparation_cache = (key, frame)
+        return self._preparation_cache[1]
+
+    def _keyframe_order_problem(self, keyframes):
+        """Text naming the first pair that breaks FC < MER < BR, or None."""
+        known = [(title, keyframes.get(key)) for key, _, title in self.KEYFRAME_FIELDS
+                 if keyframes.get(key) is not None]
+        for (a, fa), (b, fb) in zip(known, known[1:]):
+            if fa >= fb:
+                return f"{a} 第{fa}幀不在 {b} 第{fb}幀之前（須 FC < MER < BR）"
+        return None
 
     def _labeling_ready(self):
         if not self.is_video or self.single_video_scan_running or self._side_video() is None:
@@ -1550,6 +1656,7 @@ class PosePitchTabControl(QWidget):
             return
         manual = dict(self._manual_keyframes)
         manual[key] = self.ui.frameSlider.value()
+        # save_labels refuses labels out of FC < MER < BR order among themselves.
         if self._store_labels(manual) and self.is_play:
             self.playBtnClicked()
 
@@ -1562,6 +1669,8 @@ class PosePitchTabControl(QWidget):
             for key, attr, _ in self.KEYFRAME_FIELDS:
                 if key in cleared:
                     setattr(self, attr, self._auto_keyframes.get(key))
+            if 'fc' in cleared:
+                self.preparation_frame = getattr(self, '_auto_preparation', self.preparation_frame)
             self._render_keyframe_results()
             self._update_phase_segments()
 
@@ -1601,6 +1710,10 @@ class PosePitchTabControl(QWidget):
         text = "已標註：" + "、".join(parts)
         if missing:
             text += "\n未標註：" + "、".join(missing) + "（使用自動判定）"
+        shown = {key: getattr(self, attr) for key, attr, _ in self.KEYFRAME_FIELDS}
+        problem = self._keyframe_order_problem(shown)
+        if problem:
+            text += f"\n注意：{problem}，時間軸不畫這一段；請一併標註其他事件。"
         self.label_status.setText(text)
 
     def _show_manual_marks(self):
@@ -1702,9 +1815,9 @@ class PosePitchTabControl(QWidget):
                 if not self.is_auto_recorded_video and self.ui.skeletonVideoCheckBox.isChecked():
                     self._complete_video_analysis()
         else:
-            if not self.camera.frame_buffer.empty() and not self.camera.frame_buffer_2.empty():
-                frame = self.camera.frame_buffer.get().copy()
-                frame_2 = self.camera.frame_buffer_2.get().copy()
+            latest = self.camera.take_latest_frames()
+            if latest is not None:
+                frame, frame_2 = latest[0].copy(), latest[1].copy()
                 t_detect = time.perf_counter()
                 _, _, fps = self.pose_estimater_2.detectKpt(frame_2, is_video=False)
                 detect_ms = (time.perf_counter() - t_detect) * 1000.0
@@ -1728,13 +1841,11 @@ class PosePitchTabControl(QWidget):
                 if self.camera.manual_record_seconds() >= MANUAL_RECORD_MAX_S:
                     # 全幀率原始幀約 0.7 GB/秒，達上限自動停止以免記憶體用盡
                     self.ui.recordCheckBox.setCheckState(0)
-                if self.is_auto_recording and self.camera.record_frames is not None:
-                    # 以顯示幀數計時（約 60 FPS 下 135 幀 = 2.25 秒），全幀率模式錄影長度相同
-                    new_frames_count = self.camera.auto_record_display_frames()
-                    if new_frames_count >= 135:
-                        total_frames = len(self.camera.record_frames)
-                        self.stopAutoRecording()
-                        print(f"自動錄影結束，已錄製 {total_frames} 幀")
+                if self.camera.auto_record_complete():
+                    # 往回取的 540 幀加上觸發後 60 幀，滿 600 幀就存檔
+                    total_frames = self.camera.recorded_frame_count()
+                    self.stopAutoRecording()
+                    print(f"自動錄影結束，已錄製 {total_frames} 幀")
 
     def _finishVideoEnd(self, generation=None):
         if not self._video_end_pending or (generation is not None and generation != self._video_generation):
@@ -1794,7 +1905,7 @@ class PosePitchTabControl(QWidget):
             return "N/A"
 
     def _render_keyframe_results(self):
-        """Render all known events, including a release within the final 7 frames."""
+        """Render all known events, including a release near the end of the clip."""
         events = ((self.foot_contact_frame, self.ui.fcView, 'foot_contact', self.ui.footContact_ptn),
                   (self.max_shoulder_angle_frame, self.ui.merView, 'max_shoulder_er', self.ui.maxER_ptn),
                   (self.wrist_speed_frame, self.ui.brView, 'release', self.ui.release_ptn))
@@ -1993,12 +2104,9 @@ class PosePitchTabControl(QWidget):
         # print(f"Detected state: {self.pitching_analyzer.state}, Signal: {signal}")
         
         # 處理信號
-        if signal == "START":
-            # 從 START 開始錄影，並帶入前60幀預存
+        if signal == "PITCHED":
+            # 手落下＝這球投完：往回取整個投球動作，再錄一小段就存檔（見 startAutoRecording）
             self.startAutoRecording()
-        elif signal == "STOP":
-            # 收到 STOP 後結束錄影並存檔
-            self.stopAutoRecording()
     
     def initRecorderTimer(self, duration:int):
         if self.record_timer is not None and self.record_timer.is_running():
@@ -2114,6 +2222,7 @@ class PosePitchTabControl(QWidget):
         Recordings from before the Db reorganisation follow as one 舊資料 folder.
         """
         self.tree.clear()
+        self._old_record_item = None
         if os.path.isdir(root_folder):
             self._add_video_folder(self.tree.invisibleRootItem(), root_folder)
         old = str(self.old_record_dir)
@@ -2123,6 +2232,128 @@ class PosePitchTabControl(QWidget):
             item.setToolTip(0, old)
             if self._add_video_folder(item, old):
                 self.tree.addTopLevelItem(item)
+                self._old_record_item = item
+        self._replay_root = root_folder
+        if hasattr(self, "replayPitcherCombo"):
+            self._refresh_replay_pitchers()
+            self._apply_replay_filter()
+
+    # ---------- 回放「選手」選單 ----------
+    def _build_replay_pitcher_row(self, layout):
+        """選手 menu above the replay list: show one pitcher's Record/<venue>/<date>/<code> folders."""
+        self.replayPitcherCombo = QComboBox()
+        self.replayPitcherCombo.setToolTip("只列出目前場地、這位選手的錄影；在「即時」選名冊選手時會自動切換。")
+        row = QHBoxLayout()
+        row.addWidget(QLabel("選手"))
+        row.addWidget(self.replayPitcherCombo, 1)
+        layout.insertLayout(layout.indexOf(self.tree), row)
+        self.replayPitcherCombo.currentIndexChanged.connect(self._apply_replay_filter)
+        self._refresh_replay_pitchers()
+        self._apply_replay_filter()
+
+    def _recorded_pitcher_codes(self):
+        """Codes of every Record/<current venue>/<date>/<code> folder."""
+        root, codes = getattr(self, "_replay_root", str(RECORD_DIR)), set()
+        venue_dir = os.path.join(root, VENUE_CODES.get(self.current_venue(), ""))
+        try:
+            for venue in [e for e in os.scandir(root) if os.path.normcase(e.path) == os.path.normcase(venue_dir)]:
+                for day in (os.scandir(venue.path) if venue.is_dir() else ()):
+                    for pitcher in (os.scandir(day.path) if day.is_dir() else ()):
+                        if pitcher.is_dir():
+                            codes.add(pitcher.name)
+        except OSError:
+            pass
+        return codes
+
+    def _refresh_replay_pitchers(self, select=None):
+        """Rebuild the menu: roster players, other recorded codes, then old data. Keeps the choice."""
+        combo = self.replayPitcherCombo
+        wanted = combo.currentData() if select is None else select
+        try:
+            roster = load_roster()
+        except (ValueError, OSError):
+            roster = []
+        codes = self._recorded_pitcher_codes()
+        venue = self.current_venue()
+        items = [("全部選手", REPLAY_ALL)]
+        known = set()
+        here = [p for p in roster if p.get("venue") == venue]  # only this venue's players
+        for player in sorted(here, key=lambda p: (p.get("english_name") or "", p["name"])):
+            items.append((f"{player['name']}（{player['code']}）", player["code"]))
+            known.add(player["code"].lower())
+        for code in sorted(codes, key=str.lower):
+            if code.lower() not in known and not is_unnamed(code):
+                items.append((code, code))
+                known.add(code.lower())
+        has_db_old = venue == OLD_DATA_VENUE and getattr(self, "_old_record_item", None) is not None
+        if has_db_old:
+            items.append((f"舊資料（{UNNAMED}、Db_old）", REPLAY_OTHERS))
+        elif any(is_unnamed(code) for code in codes):
+            items.append((f"舊資料（{UNNAMED}）", REPLAY_OTHERS))
+        if wanted not in (data for _, data in items):  # e.g. a new player without recordings yet
+            wanted = wanted if wanted else REPLAY_ALL
+            if wanted != REPLAY_ALL:
+                items.insert(1, (f"{wanted}（尚無錄影）", wanted))
+        combo.blockSignals(True)
+        combo.clear()
+        for text, data in items:
+            combo.addItem(text, data)
+        combo.setCurrentIndex(max(combo.findData(wanted), 0))
+        combo.blockSignals(False)
+
+    def select_replay_pitcher(self, code):
+        """Show this pitcher's recordings (REPLAY_ALL for everyone)."""
+        if hasattr(self, "replayPitcherCombo"):
+            self._refresh_replay_pitchers(select=code or REPLAY_ALL)
+            self._apply_replay_filter()
+
+    @staticmethod
+    def _replay_code_matches(code, wanted):
+        if wanted == REPLAY_OTHERS:
+            return is_unnamed(code)
+        return code.lower() == wanted.lower()
+
+    def _apply_replay_filter(self):
+        """Hide every pitcher folder that is not the chosen pitcher (and folders left empty).
+
+        Pitcher folders are the third level of the list: <venue>/<date>/<code>.
+        """
+        wanted = self.replayPitcherCombo.currentData() or REPLAY_ALL
+        old_item = getattr(self, "_old_record_item", None)
+        venue = self.current_venue()
+        other_venues = {code for name, code in VENUE_CODES.items() if name != venue}
+
+        def visit(item, decided, depth=0):
+            if decided is None:
+                if item is old_item:
+                    decided = wanted == REPLAY_OTHERS
+                elif depth == 2:
+                    decided = self._replay_code_matches(item.text(0), wanted)
+            if item.childCount() == 0:
+                visible = bool(decided)
+            else:
+                visible = False
+                for i in range(item.childCount()):
+                    visible = visit(item.child(i), decided, depth + 1) or visible
+                if visible and decided is None:
+                    item.setExpanded(True)  # open the path down to the chosen pitcher's folders
+            item.setHidden(not visible)
+            return visible
+
+        root = self.tree.invisibleRootItem()
+        for i in range(root.childCount()):
+            item = root.child(i)
+            if item.text(0) in other_venues or (item is old_item and venue != OLD_DATA_VENUE):
+                item.setHidden(True)  # other venues' recordings; old data belongs to 成大牛棚
+            elif wanted == REPLAY_ALL:
+                self._unhide(item)
+            else:
+                visit(item, None)
+
+    def _unhide(self, item):
+        item.setHidden(False)
+        for i in range(item.childCount()):
+            self._unhide(item.child(i))
 
     old_record_dir = OLD_RECORD_DIR
 
@@ -2406,6 +2637,10 @@ class PosePitchTabControl(QWidget):
         self.pose_analyzer_2.reset()
         self.image_drawer.pose_analyzer = self.pose_analyzer
         self.image_drawer_2.pose_analyzer = self.pose_analyzer_2
+        # Smoothing runs in seconds, so it needs the video's real frame rate.
+        for estimator in (self.pose_estimater, self.pose_estimater_2):
+            estimator.frame_rate = video_fps
+        self._apply_side_scale(context)
 
         self.initFrameSlider()
         self.model.setImageSize(self.video_loader.video_size)
@@ -2513,6 +2748,7 @@ class PosePitchTabControl(QWidget):
         self.image_drawer_2.extension_distance = br.get('extension_distance')
         self._auto_keyframes = {'fc': self.foot_contact_frame, 'mer': self.max_shoulder_angle_frame,
                                 'br': self.wrist_speed_frame}
+        self._auto_preparation = self.preparation_frame
         self._apply_manual_keyframes()
         restored = any(f is not None for f in (self.foot_contact_frame, self.max_shoulder_angle_frame, self.wrist_speed_frame))
         if restored:
@@ -2990,17 +3226,18 @@ class PosePitchTabControl(QWidget):
         QMessageBox.warning(self, "錄影錯誤", f"視頻寶入失敗：{error_msg}")
 
     def startAutoRecording(self):
-        """開始自動錄影：包含前60幀預存，直接獲取原始帧（每一帧）。"""
+        """偵測到投完一球：往回取 540 幀（約 3 秒）、再錄 60 幀，共 600 幀後由 analyzeFrame 存檔。
+
+        資料夾與檔名的時間是影片第一幀的時間，不是觸發的時間。
+        """
         if self.is_auto_recording or self.camera.manual_recording or self.camera.video_thread is None:
             return
-        self._prepare_recording_paths()
-
-        self.camera.start_auto_recording()
+        first_frame_time = self.camera.start_auto_recording()
+        self._prepare_recording_paths(datetime.fromtimestamp(first_frame_time))
         self.is_auto_recording = True
-        self.ui.RecordStatelabel.setText("錄影中...")
-        
+        self.ui.RecordStatelabel.setText("投球完成，錄影中...")
         actual_fps = self.camera.video_thread.camera2.get_fps() if self.camera.video_thread else None
-        print(f"[AutoRecord] START, preload {len(self.camera.record_frames)} frames, 相機FPS: {actual_fps}")
+        print(f"[AutoRecord] PITCHED, 往回取 {self.camera.recorded_frame_count()} 幀, 相機FPS: {actual_fps}")
 
     def stopAutoRecording(self):
         """收到 STOP 信號後在後台寫檔並自動回放。"""

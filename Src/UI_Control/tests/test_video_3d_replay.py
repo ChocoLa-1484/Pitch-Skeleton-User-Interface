@@ -528,13 +528,15 @@ class Video3DTests(unittest.TestCase):
             pitch = PosePitchTabControl(SimpleNamespace(setImageSize=Mock()))
         try:
             # Both pages must agree, whatever the current event rules find.
+            checked = 0
             for folder_name, stem in (
-                    ('20261008_1050_P02', 'CS_20261008_1050_Pitcher02_P02'),
-                    ('20261008_1050_P03', 'CS_20261008_1050_Pitcher02_P03'),
-                    ('20261008_1052_P04', 'CS_20261008_1052_Pitcher02_P04')):
-                path = UI_DIR.parents[1] / 'Db_old/Record/Db_Ncku_Bullpen_CSCF_20261008/20261008_Pitcher02' / folder_name / (stem + '.json')
+                    ('20261008_1050_P02', 'CS_20261008_1050_UnNamed02_P02'),
+                    ('20261008_1050_P03', 'CS_20261008_1050_UnNamed02_P03'),
+                    ('20261008_1052_P04', 'CS_20261008_1052_UnNamed02_P04')):
+                path = UI_DIR.parents[1] / 'Db/Record/NCKU_Bullpen/20261008/UnNamed02' / folder_name / (stem + '.json')
                 if not path.is_file():
-                    self.skipTest('Local P02/P03/P04 poses are not available')
+                    continue
+                checked += 1
                 rows = json.loads(path.read_text(encoding='utf-8'))
                 found = []
                 for controller in (tab, pitch):
@@ -552,6 +554,8 @@ class Video3DTests(unittest.TestCase):
                 fc, mer, br = found[0]
                 self.assertLess(fc, mer, stem)
                 self.assertLess(mer, br, stem)
+            if not checked:
+                self.skipTest('Local P02/P03/P04 poses are not available')
         finally:
             pitch.timer.stop()
             self.app.removeEventFilter(pitch)

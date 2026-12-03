@@ -1030,7 +1030,7 @@ class WoodFrameWindow(QMainWindow):
     def export_result(self):
         if self.result is None:
             return
-        default = Path(calib_store.CALIB_DIR) / "wood_frame" / "stereo.json"
+        default = Path(calib_store.dated_output_dir("wood_frame")) / "stereo.json"
         path, _ = QFileDialog.getSaveFileName(self, "儲存最佳一組 PnP 外參", str(default), "JSON (*.json)")
         if not path:
             return

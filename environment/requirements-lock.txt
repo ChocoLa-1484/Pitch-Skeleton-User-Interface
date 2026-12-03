@@ -9,6 +9,7 @@
 #   mmpose/mmyolo/mmpretrain -> pip install --no-deps -e . inside the project's Src folders
 #   cython_bbox           -> pip install --no-build-isolation cython_bbox==0.1.5 (needs numpy/Cython first)
 #   mmcv-full 1.7.2       -> leftover from an old install, overwritten by mmcv 2.0.1, not used
+#   pypinyin              -> optional (roster: Chinese name to English name); install.bat installs it
 # Keep this file ASCII-only: pip on Windows reads it with the system code page.
 --extra-index-url https://download.pytorch.org/whl/cu118
 --find-links https://download.openmmlab.com/mmcv/dist/cu118/torch2.0.0/index.html

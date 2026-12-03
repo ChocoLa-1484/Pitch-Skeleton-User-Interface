@@ -7,6 +7,9 @@ class PoseAnalyzer:
     def __init__(self, pose_estimater:PoseEstimater, fps: int = 30):
         self.pose_estimater = pose_estimater
         self.fps = fps
+        # 側面影像每像素在投手所在平面的公分數（側面相機距離 ÷ fx，見 pitch_profiles.side_cm_per_px）；
+        # 沒有設定時速度留空，不再用固定的 0.224（只對某一台 8 mm 鏡頭在某個距離成立）
+        self.cm_per_px = None
         self.angle_dict = dict(self.pose_estimater.joints['haple']['angle_dict'])
         self.angle_dict.update({'左手肘': [5, 7, 9], '左肩膀': [18, 5, 7],
                                 '左腋窩': [7, 5, 19], '左肩外旋': [9, 7, 7]})
@@ -93,7 +96,7 @@ class PoseAnalyzer:
         return float(angle_deg)
     
     def _calculate_2d_joint_velocity(self, joint_idx: int, frame_num: int = None):
-        """計算特定關節的 2D 速度（像素/秒）。
+        """計算特定關節在投手平面上的 2D 速度（公分/秒），換算比例見 cm_per_px。
         
         從 person_df 中查詢當前幀和前一幀的關鍵點數據，計算2D速度。
         
@@ -102,9 +105,9 @@ class PoseAnalyzer:
             frame_num: 當前幀號
         
         回傳:
-            float: 2D速度（像素/秒），若資料缺失回傳 NaN
+            float: 2D 速度（公分/秒）；資料缺失或沒有換算比例時回傳 NaN
         """
-        if frame_num is None or self.pose_estimater.person_df.empty:
+        if frame_num is None or self.pose_estimater.person_df.empty or not self.cm_per_px:
             return float('nan')
         
         try:
@@ -154,9 +157,7 @@ class PoseAnalyzer:
             # 轉換為每秒像素數（速度）
             fps = self.fps if self.fps and self.fps > 0 else 60
             dt = 1 / fps
-            # velocity_2d = pixel_distance *0.278 / dt # 6mm鏡頭
-            # velocity_2d = pixel_distance *0.36 / dt # 8mm鏡頭
-            velocity_2d = pixel_distance *0.224 / dt # 8mm鏡頭
+            velocity_2d = pixel_distance * self.cm_per_px / dt
             
             return float(velocity_2d)
         

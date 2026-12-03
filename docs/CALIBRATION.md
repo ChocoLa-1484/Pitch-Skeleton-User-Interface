@@ -127,7 +127,7 @@ python -m unittest discover -s Src/UI_Control/tests -v
 
 - 照片：`Db/Record/Calibrate_Picture_Chessboard/{cf,cs}`，各 142 張。
 - 棋盤：**7×7 內角點，每格 100×100 mm**。首尾內角點有 6 個間隔，即 600 mm。
-- 影片：`Db/Record/20261008_Pitcher01/20261008_1130_P05`。檔名實際是 `*_Pitcher02_P05.mp4`，依 CF/CS 前綴尋找。
+- 影片：`Db/Record/NCKU_Bullpen/20261008/UnNamed01/20261008_1130_P05`（`CF_20261008_1130_UnNamed01_P05.mp4`、`CS_…`），依 CF/CS 前綴尋找。
 - 兩影片均為 1920×1084、181 幀、67 fps。
 - 使用者確認的量：**最初站立時的後腳腳跟，到前腳落地時同一隻原支撐後腳的腳跟**。本片預設右腳，HALPE-26 索引 25，左腳索引 24。
 - 60–70 cm 僅在量測後比較，從未用於內參、外參或尺度擬合。
@@ -332,7 +332,7 @@ python Src/calibration/calibrate_wood_frame.py
 
 正面與側面標註的是不同平面上的各自四點，各平面仍可能有姿態歧義，需檢查品質結果與實際相機位置。拍攝時若移動木框，各組世界外參以該組木框座標為準，不能直接平均。上表是名義幾何；載入形狀校正 JSON 後，以該檔保存的實際三維點為準。
 
-正面 ID 0 的安裝方向為標準圖案逆時針 90°，側面 ID 1 為標準方向；[OpenCV 的解碼角點順序](https://docs.opencv.org/4.x/d5/dae/tutorial_aruco_detection.html)依標記本身的方向，不能依畫面左上角排序。對應為 ID 0 → F4/F1/F2/F3、ID 1 → S1/S2/S3/S4。形狀校正視窗匯入照片也會自動辨識八角。舊檔保留舊 target，沒有 ArUco 設定時仍可手動標記；新厚度請建立新工作階段重新校正。
+正面 ID 0 的安裝方向為標準圖案逆時針 90°，側面 ID 1 為標準方向；[OpenCV 的解碼角點順序](https://docs.opencv.org/4.x/d5/dae/tutorial_aruco_detection.html)依標記本身的方向，不能依畫面左上角排序。對應為 ID 0 → F4/F1/F2/F3、ID 1 → S1/S2/S3/S4。形狀校正視窗匯入照片也會自動辨識八角。解碼後程式會沿黑框四邊量明暗交界：黑框外沒有清楚白邊，或角點離交界超過 2 px（沒有白邊、反光、失焦或標記太小時，ID 仍可能解得出來，但角點會偏 5–25 px），就不自動填點，改提示補拍或手動標記；偵測到的角點保留在工作階段的 `rejected_points` 供核對。舊檔保留舊 target，沒有 ArUco 設定時仍可手動標記；新厚度請建立新工作階段重新校正。
 
 需要固定場地座標時，先拍約 15 組不同姿態，再把木框放在已量測且可重現的基準位置，於同一工作階段補拍 **3 組固定基準照片**。指定其中一組為世界座標參考組，再計算與匯出；基準組仍需通過品質檢查。F4 為原點、F4→F3 為 +X、F4→F1 為 +Y；本次 +Y 向上，不能誤寫成 +Z 向上。最後另拍 5 組獨立已知距離照片檢查尺度，步驟見第 9 節。
 
@@ -547,13 +547,13 @@ pip install git+https://github.com/ZhengMo1220/RoMa.git@77f8d68803526dcddfd9b7a4
 
 ```
 conda activate Roma
-python Src/calibration/roma/roma_extrinsic.py Db/Record/20261020_Pitcher01
-python Src/calibration/roma/roma_extrinsic.py Db/Record/20261020_Pitcher01 --save
-python Src/calibration/roma/roma_extrinsic.py Db/Record/20261020_Pitcher01 --save --snapshot
+python Src/calibration/roma/roma_extrinsic.py Db/Record/NCKU_Bullpen/20261008/UnNamed01
+python Src/calibration/roma/roma_extrinsic.py Db/Record/NCKU_Bullpen/20261008/UnNamed01 --save
+python Src/calibration/roma/roma_extrinsic.py Db/Record/NCKU_Bullpen/20261008/UnNamed01 --save --snapshot
 ```
 
 - 不加選項：只計算、印出結果，不寫任何檔案。
-- `--save`：寫入 `Db/Calibration/extrinsic/fundamental.json`（會蓋掉 02 工具算的 F，檔案內記錄 `method: RoMa` 與來源影片）。之後錄影存的校正快照就會使用它。
+- `--save`：寫入 `Db/Calibration/<場地代碼>/extrinsic/fundamental.json`（會蓋掉 02 工具算的 F，檔案內記錄 `method: RoMa` 與來源影片）。之後錄影存的校正快照就會使用它。
 - `--snapshot`：再替每一球寫入 `calibration.json`，讓 3D 分頁讀到這組 F（已有的不覆蓋，加 `--force` 才覆蓋）。
 - `--frames 0,30,60`：每球取哪幾幀；`--pitcher-region`：只用投手附近的匹配點（依 CS 骨架 JSON 的人物框，研究中）。
 
@@ -616,7 +616,7 @@ python Src/calibration/calibration_center.py
 | S3 | 363 | 0 | 338 |
 | S4 | 363 | 0 | 106 |
 
-使用者確認以圖案為準：**DICT_4X4_50，正面 ID 0、側面 ID 1**。上表是 ArUco **黑色外框四角**，每塊黑色標記外框邊長 232 mm，不含外部白邊／紙張。正面 ID 0 按圖相對標準圖案逆時針轉 90°，側面 ID 1 維持標準方向。外圍保留白色留白，避免黑邊與木框或背景連成一片。
+使用者確認以圖案為準：**DICT_4X4_50，正面 ID 0、側面 ID 1**。上表是 ArUco **黑色外框四角**，每塊黑色標記外框邊長 232 mm，不含外部白邊／紙張。正面 ID 0 按圖相對標準圖案逆時針轉 90°，側面 ID 1 維持標準方向。外圍保留至少約 3 cm 的白色留白，避免黑邊與木框或背景連成一片；程式會檢查黑框外是否有清楚的白邊，沒有就不自動填點。
 
 程式以解碼後的固定角點順序對應：ID 0 的標準左上、右上、右下、左下 → **F4、F1、F2、F3**；ID 1 → **S1、S2、S3、S4**。木框整體旋轉不改 ID；不要重新旋轉板子在木框上的安裝方向。請核對角點疊圖，不能改點紙張或木框外角。
 

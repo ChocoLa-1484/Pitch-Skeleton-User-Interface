@@ -34,25 +34,76 @@ class PoseProcessingTests(unittest.TestCase):
         result.keypoint_scores = np.array([points[:, 2]])
         return result
 
-    def test_cpu_smoothing_matches_original_scalar_order_and_keeps_metadata(self):
+    @staticmethod
+    def legacy_step(x, x_prev, dx_prev=0.):
+        """The original per-frame One Euro math (time step 1 frame, 0.15 / 0.3 / 1)."""
+        def factor(cutoff):
+            r = 2 * np.pi * cutoff
+            return r / (r + 1)
+        dx_hat = factor(1.) * (x - x_prev) + (1 - factor(1.)) * dx_prev
+        a = factor(.15 + .3 * abs(dx_hat))
+        return a * x + (1 - a) * x_prev
+
+    def smooth(self, frames, frame_rate=None):
+        """Load {frame: points}, then smooth every frame in order; returns the estimator."""
+        estimator = self.Estimator()
+        estimator.frame_rate = frame_rate
+        estimator.setProcessedData(pd.DataFrame([dict(frame_number=f, person_id=1, keypoints=p.copy())
+                                                 for f, p in frames.items()]))
+        for frame in sorted(frames):
+            estimator.smoothKpt([1], frame)
+        return estimator
+
+    def test_smoothing_keeps_the_original_tuning_per_coordinate_and_metadata(self):
         previous, current = self.points(), self.points(7.)
-        previous[4, 0] = 0  # Zero coordinates retain the original skip rule.
+        previous[4, 0] = 0  # A point at (0, 0) is undetected: neither smoothed nor used.
         current[9, 3] = 1
         self.estimator.setProcessedData(pd.DataFrame([
             dict(frame_number=0, person_id=1, keypoints=previous),
             dict(frame_number=1, person_id=1, keypoints=current)]))
-        # This is the original tensor math, run on CPU for portable regression.
-        reference_filter = self.Filter()
-        expected = self.torch.tensor(current.copy(), dtype=self.torch.float64)
-        for before, after in zip(self.torch.tensor(previous), expected):
-            if all(value.item() != 0 for value in (before[0], before[1], after[0], after[1])):
-                after[0] = reference_filter(after[0].clone(), before[0])
-                after[1] = reference_filter(after[1].clone(), before[1])
+        # Each coordinate is its own signal, so each starts from a zero derivative.
+        expected = current.copy()
+        for before, after in zip(previous, expected):
+            if all(value != 0 for value in (before[0], before[1], after[0], after[1])):
+                after[0] = self.legacy_step(after[0], before[0])
+                after[1] = self.legacy_step(after[1], before[1])
         with patch.object(self.torch, 'tensor', side_effect=AssertionError('no GPU/scalar tensors')):
             self.estimator.smoothKpt([1], 1)
         actual = self.estimator.getPersonDf(1, is_kpt=True)
-        np.testing.assert_allclose(actual, expected.numpy(), rtol=0, atol=1e-10)
+        np.testing.assert_allclose(actual, expected, rtol=0, atol=1e-9)
         np.testing.assert_array_equal(np.asarray(actual)[:, 2:], current[:, 2:])
+
+    def test_a_fast_joint_does_not_change_how_another_joint_is_smoothed(self):
+        def run(wrist_moves):
+            frames = {f: self.points(f * .5) for f in range(4)}
+            if wrist_moves:
+                for f, p in frames.items():
+                    p[10, :2] += f * 80.  # throwing wrist flying through the frame
+            estimator = self.smooth(frames)
+            return np.array([estimator.getPersonDf(f, is_kpt=True) for f in range(4)])
+        still, moving = run(False), run(True)
+        others = [j for j in range(26) if j != 10]
+        np.testing.assert_allclose(moving[:, others], still[:, others], rtol=0, atol=1e-12)
+
+    def test_smoothing_time_is_in_seconds_and_bridges_coarse_frames(self):
+        first, second = self.points(), self.points(9.)
+        at_60 = self.smooth({0: first, 1: second}, 60.).getPersonDf(1, is_kpt=True)
+        # A 180 fps coarse pass infers frames 0 and 3: the same 1/60 s apart.
+        at_180 = self.smooth({0: first, 3: second}, 180.).getPersonDf(3, is_kpt=True)
+        np.testing.assert_allclose(at_180, at_60, rtol=0, atol=1e-9)
+        self.assertFalse(np.allclose(np.asarray(at_180)[:, :2], second[:, :2]))
+        # Frames further apart than SMOOTH_MAX_GAP_S are not smoothed together.
+        far = self.smooth({0: first, 20: second}, 180.).getPersonDf(20, is_kpt=True)
+        np.testing.assert_array_equal(far, second)
+
+    def test_forgotten_frames_drop_their_smoothing_state(self):
+        estimator = self.smooth({f: self.points(f) for f in range(3)})
+        self.assertIn((1, 1), estimator._smooth_state)
+        estimator.forget_frames([1, 2])
+        self.assertNotIn((1, 1), estimator._smooth_state)
+        self.assertIn((0, 1), estimator._smooth_state)
+        estimator.reset()
+        self.assertFalse(estimator._smooth_state)
 
     def test_smoothed_history_survives_the_next_frame_and_exports_agree(self):
         self.estimator.setDetect(True)

@@ -1,12 +1,18 @@
 """校正中心：內參、外參的所有方法集中在一個視窗，點選方法、填好欄位就能執行。
 
+最上方先選這次校正的場地、日期、正面／側面相機序號，所有方法的結果都存到
+Db/Calibration/<場地代碼>/ 底下（內參 Intrinsics/Intrinsic_<日期>/，外參 <方法>/<日期>_CF<序號>_CS<序號>/）。
+這些設定以環境變數傳給另開的校正工具（見 calib_store.ENV_*）。
+
 雙擊專案根目錄的 start_calibrate.bat 開啟（Pitcher 環境）。各方法仍呼叫原本的程式，計算結果與單獨執行相同：
 - 有自己視窗的工具（calibrate.py、calib.py、03_3d.py、木框、雙棒、手動座標）另開視窗
 - 指令型工具（RoMa、棋盤格）在本視窗執行，訊息顯示在下方；RoMa 自動改用 Roma 環境執行
 """
+import json
 import os
 import shutil
 import sys
+from datetime import datetime
 from pathlib import Path
 
 if __package__ in (None, ""):
@@ -20,9 +26,33 @@ from PyQt5.QtWidgets import (QApplication, QCheckBox, QComboBox, QFileDialog, QF
                              QPlainTextEdit, QPushButton, QSplitter, QStackedWidget, QVBoxLayout, QWidget)
 
 from Src.paths import DB_DIR, ROOT_DIR
+from Src.calibration import calib_store
+from Src.common.players import VENUES, VENUE_CODES, DEFAULT_VENUE
 
 CAL = ROOT_DIR / 'Src' / 'calibration'
-CHESSBOARD_OUT = DB_DIR / 'Calibration' / 'chessboard'
+
+
+def known_serials(code):
+    """這個場地（與分場地之前）設定過的相機序號，給序號欄位的下拉選單。"""
+    found = []
+    for folder in (Path(calib_store.CALIB_ROOT) / code, Path(calib_store.CALIB_ROOT)):
+        for name, keys in (('pitch_camera_profiles.json', None), ('camera_roles.json', ('front', 'side'))):
+            try:
+                data = json.loads((folder / name).read_text(encoding='utf-8'))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            profiles = data.get('profiles') if keys is None else {'roles': data}
+            entries = profiles.values() if isinstance(profiles, dict) else []
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                for key in ('front', 'side'):
+                    serial = str(entry.get(key) or '').strip()
+                    if serial and serial not in found:
+                        found.append(serial)
+    return found
 
 STYLE = '''
 QMainWindow, QWidget#root { background: #f3f5f8; }
@@ -39,6 +69,8 @@ QLabel#tag[kind=research] { background: #fef3c7; color: #92400e; }
 QLabel#tag[kind=baseline] { background: #e0e7ff; color: #3730a3; }
 QLabel#tag[kind=classmate] { background: #dcfce7; color: #166534; }
 QLabel#section { font-weight: bold; color: #374151; }
+QFrame#session { background: #ffffff; border: 1px solid #e1e5eb; border-radius: 10px; }
+QLabel#savepath { color: #4b5563; }
 QLineEdit, QComboBox { background: #ffffff; border: 1px solid #cfd6df; border-radius: 6px; padding: 5px 8px; }
 QLineEdit:focus, QComboBox:focus { border-color: #2563eb; }
 QListWidget#folders { background: #ffffff; border: 1px solid #cfd6df; border-radius: 6px; }
@@ -158,6 +190,7 @@ class CalibrationCenter(QMainWindow):
         holder = QWidget()
         hlayout = QVBoxLayout(holder)
         hlayout.setContentsMargins(18, 18, 18, 18)
+        hlayout.addWidget(self._session_bar())
         hlayout.addWidget(right)
         root = QWidget()
         root.setObjectName('root')
@@ -168,6 +201,123 @@ class CalibrationCenter(QMainWindow):
         layout.addWidget(holder, 1)
         self.setCentralWidget(root)
         self.methods.setCurrentRow(1)
+
+    # ---------- 這次校正的場地、日期、相機 ----------
+    def _session_bar(self):
+        bar = QFrame()
+        bar.setObjectName('session')
+        layout = QVBoxLayout(bar)
+        layout.setContentsMargins(16, 12, 16, 12)
+        row = QHBoxLayout()
+        self.venue = QComboBox()
+        for venue in VENUES:
+            self.venue.addItem(f'{venue}（{VENUE_CODES[venue]}）', VENUE_CODES[venue])
+        last = (calib_store.load_active_venue(calib_store.CENTER_VENUE_NAME)
+                or calib_store.load_active_venue())
+        self.venue.setCurrentIndex(max(0, self.venue.findData(last or VENUE_CODES[DEFAULT_VENUE])))
+        self.date = QLineEdit(datetime.now().strftime('%Y%m%d'))
+        self.date.setMaxLength(8)
+        self.date.setFixedWidth(110)
+        self.date.setToolTip('YYYYMMDD；內參存到 Intrinsic_<日期>，外參資料夾也以日期開頭。')
+        self.front, self.side = QComboBox(), QComboBox()
+        for box, hint in ((self.front, '正面 CF 序號'), (self.side, '側面 CS 序號')):
+            box.setEditable(True)
+            box.setMinimumWidth(130)
+            box.lineEdit().setPlaceholderText(hint)
+        for label, widget in (('場地', self.venue), ('日期', self.date),
+                              ('正面 CF', self.front), ('側面 CS', self.side)):
+            text = QLabel(label)
+            text.setObjectName('section')
+            row.addWidget(text)
+            row.addWidget(widget)
+            row.addSpacing(10)
+        row.addStretch()
+        layout.addLayout(row)
+        self.save_path = QLabel()
+        self.save_path.setObjectName('savepath')
+        self.save_path.setWordWrap(True)
+        self.save_path.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        layout.addWidget(self.save_path)
+        self.venue.currentIndexChanged.connect(self._venue_changed)
+        self.date.textChanged.connect(self._update_save_path)
+        for box in (self.front, self.side):
+            box.editTextChanged.connect(self._update_save_path)
+        self._venue_changed()
+        return bar
+
+    def _venue_changed(self):
+        serials = known_serials(self.venue.currentData())
+        for box in (self.front, self.side):
+            text = box.currentText()
+            box.blockSignals(True)
+            box.clear()
+            box.addItems(serials)
+            box.setEditText(text)
+            box.blockSignals(False)
+        self._update_save_path()
+
+    def session(self):
+        """(場地代碼, 日期, 正面序號, 側面序號)；序號可以空白（只做一台的內參時）。"""
+        return (self.venue.currentData(), self.date.text().strip(),
+                self.front.currentText().strip(), self.side.currentText().strip())
+
+    def session_problem(self):
+        code, date, front, side = self.session()
+        try:
+            if len(date) != 8 or not date.isdigit():  # strptime also accepts 2026113
+                raise ValueError
+            datetime.strptime(date, '%Y%m%d')
+        except ValueError:
+            return '日期請填 8 碼，例如 20261201。'
+        for serial in (front, side):
+            if serial and not (serial.isascii() and serial.isalnum()):
+                return f'相機序號只能是英數字：{serial}'
+        if front and front == side:
+            return '正面與側面要是不同的相機序號。'
+        return None
+
+    def session_dir(self):
+        return Path(calib_store.CALIB_ROOT) / self.venue.currentData()
+
+    def session_label(self):
+        """外參資料夾名稱：<日期>_CF<序號>_CS<序號>（與 calib_store.dated_output_dir 相同）。"""
+        _, date, front, side = self.session()
+        return date + (f'_CF{front}' if front else '') + (f'_CS{side}' if side else '')
+
+    def _update_save_path(self):
+        problem = self.session_problem()
+        if problem:
+            self.save_path.setText('⚠ ' + problem)
+            return
+        _, date, _, _ = self.session()
+        base = self.session_dir()
+        self.save_path.setText(f'存檔位置：{base}\n'
+                               f'內參 → Intrinsics/Intrinsic_{date}/　'
+                               f'外參 → chessboard、wood_frame、two_rods/{self.session_label()}/，'
+                               f'F 矩陣 → extrinsic/')
+
+    def session_env(self):
+        """傳給校正工具的環境變數；空白的序號不傳。"""
+        code, date, front, side = self.session()
+        values = {calib_store.ENV_VENUE: code, calib_store.ENV_DATE: date,
+                  calib_store.ENV_FRONT: front, calib_store.ENV_SIDE: side}
+        env = QProcessEnvironment.systemEnvironment()
+        for name, value in values.items():
+            env.remove(name)
+            if value:
+                env.insert(name, value)
+        return env
+
+    def _check_session(self):
+        problem = self.session_problem()
+        if problem:
+            QMessageBox.warning(self, '校正中心', problem)
+            return False
+        try:  # remembered for the center only; the main program keeps its own venue
+            calib_store.save_active_venue(self.venue.currentData(), calib_store.CENTER_VENUE_NAME)
+        except (OSError, ValueError):
+            pass
+        return True
 
     # ---------- 方法清單 ----------
     def _add_header(self, title):
@@ -268,7 +418,8 @@ class CalibrationCenter(QMainWindow):
         page, layout = self._page(
             '棋盤格 PnP／8Points',
             '兩台相機同時拍的棋盤格照片（資料夾內含 cf、cs 兩個子資料夾、同名照片）。先各自算內參，再求雙機外參；'
-            '預設 8×7 個內角點（實體棋盤 9×8 格），每格 100×100 mm。結果寫到 Db/Calibration/chessboard/，3D 分頁選「PnP／8Points」時使用。'
+            '預設 8×7 個內角點（實體棋盤 9×8 格），每格 100×100 mm。結果寫到 Db/Calibration/<場地>/chessboard/<日期>_CF<序號>_CS<序號>/，'
+            '3D 分頁選「PnP／8Points」時會依該手別的相機序號自動找到最新的一份。'
             '注意：只適用拍棋盤那天的相機位置。', tag=('classmate', '同學方法'))
         self.cb_images = FolderField(DB_DIR / 'Record')
         self.cb_method = QComboBox()
@@ -292,10 +443,21 @@ class CalibrationCenter(QMainWindow):
         self.log.moveCursor(self.log.textCursor().End)
 
     def open_window(self, script):
-        ok = QProcess.startDetached(sys.executable, [str(script)], str(ROOT_DIR))
-        self.write(f'\n已開啟：{Path(script).name}\n' if ok else f'\n無法開啟 {script}\n')
+        if not self._check_session():
+            return
+        process = QProcess()
+        process.setProgram(sys.executable)
+        process.setArguments([str(script)])
+        process.setWorkingDirectory(str(ROOT_DIR))
+        process.setProcessEnvironment(self.session_env())
+        result = process.startDetached()
+        ok = result[0] if isinstance(result, tuple) else result
+        venue, date, _, _ = self.session()
+        self.write(f'\n已開啟：{Path(script).name}（{venue}・{date}）\n' if ok else f'\n無法開啟 {script}\n')
 
     def run_roma(self):
+        if not self._check_session():
+            return
         folders = [self.roma_folders.item(i).text() for i in range(self.roma_folders.count())]
         if not folders:
             QMessageBox.warning(self, 'RoMa', '請先加入至少一個錄影資料夾。')
@@ -312,9 +474,12 @@ class CalibrationCenter(QMainWindow):
         if not (Path(images) / 'cf').is_dir() or not (Path(images) / 'cs').is_dir():
             QMessageBox.warning(self, '棋盤格', '照片資料夾內要有 cf 與 cs 兩個子資料夾。')
             return
+        if not self._check_session():
+            return
+        out = self.session_dir() / 'chessboard' / self.session_label()
         py, folder = sys.executable, CAL / 'chessboard_cross'
-        self.start([(py, ['-u', str(folder / 'calibrate_chessboard.py'), '--input', images, '--output', str(CHESSBOARD_OUT)]),
-                    (py, ['-u', str(folder / 'calibrate_chessboard_extrinsic.py'), '--calibration', str(CHESSBOARD_OUT),
+        self.start([(py, ['-u', str(folder / 'calibrate_chessboard.py'), '--input', images, '--output', str(out)]),
+                    (py, ['-u', str(folder / 'calibrate_chessboard_extrinsic.py'), '--calibration', str(out),
                           '--method', self.cb_method.currentData()])])
 
     def start(self, commands):
@@ -333,7 +498,7 @@ class CalibrationCenter(QMainWindow):
             return
         program, args = self.queue.pop(0)
         self.process = QProcess(self)
-        env = QProcessEnvironment.systemEnvironment()
+        env = self.session_env()
         env.insert('PYTHONIOENCODING', 'utf-8')
         env.insert('PYTHONUNBUFFERED', '1')
         self.process.setProcessEnvironment(env)

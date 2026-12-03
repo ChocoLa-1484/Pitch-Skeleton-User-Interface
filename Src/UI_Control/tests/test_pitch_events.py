@@ -57,10 +57,63 @@ class PitchEventTests(unittest.TestCase):
             detector.process(p)
             self.assertEqual(detector.state, 'DELIVERY')
             p[wrist, 1] = 500
-            detector.process(p)
+            self.assertEqual(detector.process(p), 'PITCHED')  # recording is triggered here
             for _ in range(detector.follow_frames - 1):
                 self.assertIsNone(detector.process(p))
             self.assertEqual(detector.process(p), 'STOP')
+
+    def live_pose(self, scale, knee_up=False, arm_up=False, stride=False, arm_down=False):
+        """Right-handed side view; every length is a multiple of `scale` (leg = 2 * scale)."""
+        p = np.full((26, 4), [0., 0., .95, 0.])
+        p[:, :2] = [3 * scale, 3 * scale]
+        p[[11, 12], 1] = 3 * scale              # hips
+        p[13, :2] = [3 * scale, 4 * scale]      # lead knee, one leg-half below the hip
+        p[15, :2] = [3 * scale, 5 * scale]      # lead ankle
+        p[16, :2] = [3 * scale, 5 * scale]      # pivot ankle
+        p[18, 1] = 2 * scale                    # neck
+        p[10, 1] = 4 * scale                    # throwing wrist by the hip
+        if knee_up:
+            p[13, 1] = 3.1 * scale
+        if arm_up:
+            p[10, 1] = 1.5 * scale
+        if stride:
+            p[15, 0] = 4.5 * scale              # ankles 1.5 * scale = 0.75 leg apart
+        if arm_down:
+            p[10, 1] = 3.5 * scale
+        return p
+
+    def run_live(self, scale, poses):
+        detector = PitchingAnalyzer('right')
+        detector.init_frames = 0
+        signals = []
+        for pose in poses:
+            signals.append(detector.process(self.live_pose(scale, **pose)))
+        return detector, signals
+
+    def test_live_trigger_scales_with_the_pitcher_size_in_the_image(self):
+        sequence = [{}, {'knee_up': True}, {'arm_up': True, 'stride': True}, {'arm_down': True}]
+        # A far camera (small pitcher) and a near one trigger the same way; the old
+        # fixed 80 / 300 / 30 px thresholds only matched one camera distance.
+        for scale in (40., 100., 300.):
+            detector, signals = self.run_live(scale, sequence)
+            self.assertEqual(signals, [None, 'START', None, 'PITCHED'], scale)
+
+    def test_live_trigger_needs_arm_up_and_stride_but_not_on_the_same_frame(self):
+        # Sampled at ~30 fps the raised arm and the full stride can land on different frames.
+        _, signals = self.run_live(100., [{}, {'knee_up': True}, {'arm_up': True}, {'stride': True},
+                                          {'arm_down': True}])
+        self.assertEqual(signals, [None, 'START', None, None, 'PITCHED'])
+        detector, signals = self.run_live(100., [{}, {'knee_up': True}, {'arm_up': True}, {'arm_down': True}])
+        self.assertEqual(signals, [None, 'START', None, None])   # no stride: no pitch
+        self.assertEqual(detector.state, 'KNEEUP')
+
+    def test_knee_lift_peak_before_a_given_foot_contact(self):
+        from Src.analysis.pitch_events import knee_lift_peak
+        df = pd.DataFrame(pitch_rows())
+        self.assertEqual(knee_lift_peak(df, 60., 'right', before_frame=10), 2)
+        self.assertEqual(knee_lift_peak(df, 60., 'right', before_frame=2), 1)  # only frames before it
+        self.assertIsNone(knee_lift_peak(df, 60., 'right', before_frame=0))
+        self.assertIsNone(knee_lift_peak(pd.DataFrame(), 60., 'right', before_frame=10))
 
     def test_ground_contact_and_raised_arm_reject_the_early_false_peaks(self):
         event = detect_pitch_events(pd.DataFrame(pitch_rows()))

@@ -12,7 +12,9 @@ import numpy as np
 import sys
 import cv2
 import os
-from Src.paths import CALIB_PHOTO_DIR, MANUAL_RECORD_DIR
+from pathlib import Path
+from Src.paths import MANUAL_RECORD_DIR
+from Src.calibration import calib_store
 from Src.UI_Control.forms.camera_ui import Ui_camera_ui
 from datetime import datetime
 from Src.cameras.video_control import Camera
@@ -37,6 +39,10 @@ class PoseCameraTabControl(QWidget):
         self.ui.settingGroupBox.setMinimumSize(440, 0)
         self.ui.settingGroupBox.setMaximumWidth(480)
         self.ui.displayGroupbox.hide()  # This preview tab has no pose estimator.
+        # The form's "(0, 0) - " placeholder never showed anything useful; the label
+        # only appears while this tab mirrors the 2D tab's cameras.
+        self.ui.ResolutionLabel.clear()
+        self.ui.ResolutionLabel.hide()
         self.ui.CameraSettingGroupBox.setTitle("相機預覽／拍照")
         for view in (self.ui.FrameView, self.ui.FrameView_2):
             view.setMinimumSize(280, 240)
@@ -77,10 +83,12 @@ class PoseCameraTabControl(QWidget):
                 if scene is not None and scene.items():
                     view.fitInView(scene.sceneRect(), Qt.KeepAspectRatio)
             self.ui.ResolutionLabel.setText("目前顯示「2D」使用中的相機；可直接在右側調整設定。")
+            self.ui.ResolutionLabel.show()
         elif self._sharing_pitch_preview:
             self.ui.FrameView.setScene(self.camera_scene)
             self.ui.FrameView_2.setScene(self.camera_scene_2)
-            self.ui.ResolutionLabel.setText("請開啟相機以預覽畫面。")
+            self.ui.ResolutionLabel.clear()
+            self.ui.ResolutionLabel.hide()
         self._sharing_pitch_preview = shared
 
     def initVar(self):
@@ -146,9 +154,9 @@ class PoseCameraTabControl(QWidget):
 
     def analyzeFrame(self):
         """Analyze and process each frame from the camera."""
-        if not self.camera.frame_buffer.empty() and not self.camera.frame_buffer_2.empty():
-            frame = self.camera.frame_buffer.get().copy()
-            frame_2 = self.camera.frame_buffer_2.get().copy()
+        latest = self.camera.take_latest_frames()
+        if latest is not None:
+            frame, frame_2 = latest[0].copy(), latest[1].copy()
             self.last_frame_cf = frame.copy()
             self.last_frame_cs = frame_2.copy()
             # _, _, fps = self.pose_estimater.detectKpt(frame, is_video=False)
@@ -162,7 +170,8 @@ class PoseCameraTabControl(QWidget):
             return
 
         if self.photo_dir is None:
-            self.photo_dir = CALIB_PHOTO_DIR / datetime.now().strftime("%Y%m%d_%H%M")
+            # Photos belong to the current venue's calibration: Calibration/<場地>/photos/<日期_時分>/
+            self.photo_dir = Path(calib_store.CALIB_DIR) / "photos" / datetime.now().strftime("%Y%m%d_%H%M")
         output_dir = str(self.photo_dir)
         cf_dir = os.path.join(output_dir, 'cf')
         cs_dir = os.path.join(output_dir, 'cs')

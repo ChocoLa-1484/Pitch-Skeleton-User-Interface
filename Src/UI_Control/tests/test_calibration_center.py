@@ -20,6 +20,11 @@ class CalibrationCenterTests(unittest.TestCase):
         cls.app = QApplication.instance() or QApplication([])
 
     def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        store = center.calib_store
+        self.addCleanup(store.restore_state, store.state())
+        store.CALIB_ROOT = temp.name  # running a method remembers the venue there
         self.window = center.CalibrationCenter()
         self.sent = []
         self.window.start = lambda commands: self.sent.extend(commands)

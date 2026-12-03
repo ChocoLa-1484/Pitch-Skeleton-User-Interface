@@ -1,5 +1,6 @@
 """2D replay list: one click opens one pitch, whatever folder was clicked before."""
 import os
+import re
 from pathlib import Path
 import sys
 import tempfile
@@ -172,6 +173,99 @@ class VideoTreeTests(unittest.TestCase):
         self.assertEqual(tree.topLevelItem(0).text(0), "P01")  # new recordings come first
         self.click(last.child(0).child(0))
         self.assertEqual(os.path.basename(self.opened[-1][0]), "CS_old.mp4")
+
+    def build_record(self):
+        record = self.root / "Record"
+        for venue, day, pitcher, pitch in (("NCKU_Bullpen", "20261201", "WangHsiaoMing", "20261201_1000_P01"),
+                                           ("NCKU_Bullpen", "20261201", "ChenTa", "20261201_1010_P01"),
+                                           ("NCKU_Bullpen", "20250828", "UnNamed01", "20250828_0903_P01"),
+                                           ("Lab", "20261202", "WangHsiaoMing", "20261202_0900_P01"),
+                                           ("TSG_Bullpen", "20260327", "UnNamed01", "20260327_1404_P01")):
+            folder = record / venue / day / pitcher / pitch
+            folder.mkdir(parents=True)
+            for side in ("CF", "CS"):
+                (folder / f"{side}_{pitch}.mp4").write_bytes(b"")
+        roster = [{"code": "WangHsiaoMing", "name": "王小明", "english_name": "Wang Hsiao-Ming",
+                   "hand": "right", "venue": "成大牛棚"},
+                  {"code": "LabTester", "name": "實驗員", "english_name": "Lab Tester",
+                   "hand": "right", "venue": "實驗室"}]
+        patcher = patch.object(self.module, "load_roster", return_value=roster)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        old = self.root / "Db_old" / "Record" / "Day" / "P09"  # Db_old is old 成大牛棚 data too
+        old.mkdir(parents=True)
+        (old / "CS_old.mp4").write_bytes(b"")
+        self.tab.old_record_dir = self.root / "Db_old" / "Record"
+        self.tab.load_video_list(str(record))
+
+    def menu(self):
+        combo = self.tab.replayPitcherCombo
+        return [combo.itemText(i) for i in range(combo.count())]
+
+    def visible_top(self):
+        root = self.tab.tree.invisibleRootItem()
+        return [root.child(i).text(0) for i in range(root.childCount()) if not root.child(i).isHidden()]
+
+    def visible_pitches(self):
+        found = []
+
+        def walk(item, path):
+            for i in range(item.childCount()):
+                child = item.child(i)
+                if not child.isHidden():
+                    if re.fullmatch(r"\d{8}_\d{4}_P\d\d", child.text(0)):
+                        found.append("/".join(path + [child.text(0)]))
+                    walk(child, path + [child.text(0)])
+        walk(self.tab.tree.invisibleRootItem(), [])
+        return sorted(found)
+
+    def test_replay_lists_one_pitcher_and_follows_the_roster_choice(self):
+        self.build_record()
+        combo = self.tab.replayPitcherCombo
+        self.assertEqual(self.tab.current_venue(), "成大牛棚")
+        # Only this venue's players and recordings; old data belongs to 成大牛棚.
+        self.assertEqual(self.menu(), ["全部選手", "王小明（WangHsiaoMing）", "ChenTa",
+                                       "舊資料（UnNamed、Db_old）"])
+        self.assertEqual(self.visible_top(), ["NCKU_Bullpen", "舊資料（Db_old）"])
+        self.assertEqual(len(self.visible_pitches()), 3)
+        # Choosing the player in the live tab switches the replay list to that player.
+        self.tab.set_current_player({"code": "WangHsiaoMing", "name": "王小明", "hand": "right"})
+        self.assertEqual(combo.currentData(), "WangHsiaoMing")
+        self.assertEqual(self.visible_pitches(), ["NCKU_Bullpen/20261201/WangHsiaoMing/20261201_1000_P01"])
+        self.assertEqual(self.visible_top(), ["NCKU_Bullpen"])
+        # It can still be changed by hand, and a reload keeps the choice.
+        combo.setCurrentIndex(combo.findData(self.module.REPLAY_OTHERS))
+        self.assertEqual(self.visible_pitches(), ["NCKU_Bullpen/20250828/UnNamed01/20250828_0903_P01"])
+        self.assertEqual(self.visible_top(), ["NCKU_Bullpen", "舊資料（Db_old）"])
+        self.tab.load_video_list(str(self.root / "Record"))
+        self.assertEqual(combo.currentData(), self.module.REPLAY_OTHERS)
+        self.tab.set_current_player(None)
+        self.assertEqual(len(self.visible_pitches()), 3)
+
+    def test_lab_shows_its_own_players_and_no_old_data(self):
+        self.build_record()
+        self.tab.set_venue("實驗室")
+        self.assertEqual(self.menu(), ["全部選手", "實驗員（LabTester）", "WangHsiaoMing"])
+        self.assertEqual(self.visible_top(), ["Lab"])
+        self.assertEqual(self.visible_pitches(), ["Lab/20261202/WangHsiaoMing/20261202_0900_P01"])
+        self.tab.set_venue("成大牛棚")
+        self.assertIn("舊資料（UnNamed、Db_old）", self.menu())
+
+    def test_other_bullpen_lists_its_own_old_data_without_db_old(self):
+        self.build_record()
+        self.tab.set_venue("台鋼牛棚")
+        self.assertEqual(self.menu(), ["全部選手", "舊資料（UnNamed）"])
+        combo = self.tab.replayPitcherCombo
+        combo.setCurrentIndex(combo.findData(self.module.REPLAY_OTHERS))
+        self.assertEqual(self.visible_top(), ["TSG_Bullpen"])
+        self.assertEqual(self.visible_pitches(), ["TSG_Bullpen/20260327/UnNamed01/20260327_1404_P01"])
+
+    def test_new_player_without_recordings_shows_an_empty_list(self):
+        self.build_record()
+        self.tab.set_current_player({"code": "NewGuy", "name": "新人", "hand": "left",
+                                     "venue": "成大牛棚"})
+        self.assertEqual(self.tab.replayPitcherCombo.currentText(), "NewGuy（尚無錄影）")
+        self.assertEqual(self.visible_pitches(), [])
 
     def test_single_video_click_opens_that_pitch_side_view(self):
         video = self.dataset.child(0).child(0)

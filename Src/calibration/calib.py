@@ -394,6 +394,7 @@ class CalibWindow(QMainWindow):
         row, self.view_group, self.view_buttons = self._segmented(
             [("CF", "CF 正面"), ("CS", "CS 側面")])
         self.view_buttons["CF"].setChecked(True)
+        self.view_group.buttonClicked.connect(lambda _: self._select_session_camera())
         self.view_group.buttonClicked.connect(lambda _: self._update_paths())
         lay.addLayout(row)
         self.lbl_photo_dir = QLabel()
@@ -653,7 +654,7 @@ class CalibWindow(QMainWindow):
         return self.cmb_camera.currentData()
 
     def _output_date(self):
-        return self._session_date or datetime.now().strftime("%Y%m%d")
+        return self._session_date or calib_store.session_date()
 
     def photo_dir(self):
         return calib_store.intrinsic_photo_dir(self._output_date(), self.hand(), self.view())
@@ -713,6 +714,31 @@ class CalibWindow(QMainWindow):
         for sn, model in cams:
             self.cmb_camera.addItem(f"SN {sn}　{model}", userData=sn)
         self.log(f"偵測到 {len(cams)} 台相機。")
+        self._select_session_camera()
+
+    def _select_session_camera(self):
+        """校正中心指定了正面／側面序號時，依 CF／CS 自動選對應的相機（讀照片時填入序號）。"""
+        front, side = calib_store.session_serials()
+        view = self.view()
+        sn = front if view == "CF" else side
+        if not sn:
+            return
+        if self.camera is not None:
+            if str(self.connected_sn) != sn:
+                self.log(f"⚠ 校正中心指定 {view} 是 SN {sn}，但目前連接的是 SN {self.connected_sn}；"
+                         "請先中斷連接再換相機，否則內參會存成錯的相機。")
+            return
+        if self.method() == "photo":
+            self.txt_photo_sn.setText(sn)
+        if self.cmb_camera.count() == 0:
+            return   # 還沒掃描相機
+        index = self.cmb_camera.findData(sn)
+        if index >= 0:
+            self.cmb_camera.setCurrentIndex(index)
+        else:
+            # 不要留著另一個視角的相機，否則照片會存成錯的序號
+            self.cmb_camera.setCurrentIndex(-1)
+            self.log(f"⚠ 找不到校正中心指定的 {view} 相機 SN {sn}；請確認已接上並重新掃描，或手動選擇相機。")
 
     def connect_camera(self):
         if self.camera is not None:
@@ -913,7 +939,7 @@ class CalibWindow(QMainWindow):
         if self.camera is None:
             return True
         if self._session_date is None:
-            self._session_date = datetime.now().strftime("%Y%m%d")
+            self._session_date = calib_store.session_date()
         if self._capture_dir is None:
             self._capture_dir = calib_store.new_capture_dir(self._session_date, self.hand(), self.view(),
                                                             self.connected_sn)
@@ -1180,7 +1206,7 @@ class CalibWindow(QMainWindow):
             self.hand_buttons[hand].setChecked(True)
             self.view_buttons[view].setChecked(True)
         else:
-            self._session_date = datetime.now().strftime("%Y%m%d")
+            self._session_date = calib_store.session_date()
         self.objpoints = [self._object_points(pattern, square) for _ in points]
         self.imgpoints = points
         self.captured_count = len(points)
@@ -1219,14 +1245,20 @@ class CalibWindow(QMainWindow):
 
     def _calibrate(self):
         """執行校正並計算每組樣本的誤差與傾斜角"""
-        flags = 0
+        flags, camera_matrix = 0, None
         if self.chk_lock_dist.isChecked():
             # 長焦鏡頭視角窄、幾乎沒有畸變，照片裡沒有足夠資訊估畸變，
-            # 放著不鎖會估出不合理的係數（2026-10-08 正面 50 mm 的 k2 = 33.5），去畸變時反而把影像扭曲
+            # 放著不鎖會估出不合理的係數（2026-10-08 正面 50 mm 的 k2 = 33.5），去畸變時反而把影像扭曲。
+            # 同樣的原因，主點與 fx/fy 比例也估不準（2026-11-11 正面 50 mm 的 cy 偏離中心 186 px、
+            # fx 與 fy 差 1.1%），所以主點固定在影像中心、像素固定為正方形（fx = fy）。
             flags = (cv2.CALIB_FIX_K1 | cv2.CALIB_FIX_K2 | cv2.CALIB_FIX_K3
-                     | cv2.CALIB_ZERO_TANGENT_DIST)
+                     | cv2.CALIB_ZERO_TANGENT_DIST | cv2.CALIB_FIX_PRINCIPAL_POINT
+                     | cv2.CALIB_FIX_ASPECT_RATIO)
+            w, h = self.image_size
+            # Without CALIB_USE_INTRINSIC_GUESS only the fx/fy ratio (1) of this matrix is used.
+            camera_matrix = np.array([[1., 0., (w - 1) / 2], [0., 1., (h - 1) / 2], [0., 0., 1.]])
         rms, mtx, dist, rvecs, tvecs = cv2.calibrateCamera(
-            self.objpoints, self.imgpoints, self.image_size, None, None, flags=flags
+            self.objpoints, self.imgpoints, self.image_size, camera_matrix, None, flags=flags
         )
         per_image_rms = []
         tilts = []
@@ -1246,12 +1278,15 @@ class CalibWindow(QMainWindow):
     def _assess(self, rms, per_image_rms, tilts, mtx=None):
         """依門檻判斷品質，回傳 (結論, 問題清單, 異常樣本索引)"""
         problems = []
-        # RMS 小不代表 fx 對：長焦時 fx 與距離可以互相抵消，RMS 照樣很小，所以另外用鏡頭焦距檢查
+        # RMS 小不代表 fx 對：長焦時 fx 與距離可以互相抵消，RMS 照樣很小，所以另外用鏡頭焦距檢查。
+        # fx 錯了 3D 的深度會整個縮放，所以偏差超過容許值就判定不合格（不只是提醒）。
         focal = self.spn_focal.value()
+        fx_off = False
         if mtx is not None and focal > 0:
             expected = focal / self.PIXEL_SIZE_MM
             ratio = mtx[0, 0] / expected
             if abs(ratio - 1) > self.FX_TOLERANCE:
+                fx_off = True
                 problems.append(f"fx={mtx[0, 0]:.0f}，與 {focal:g} mm 鏡頭推算的 {expected:.0f} 相差 "
                                 f"{(ratio - 1) * 100:+.0f}%：請確認鏡頭焦距，並讓板子往上下、左右不同方向傾斜 30° 以上（只朝同一方向轉會讓 fx 算不準）")
         bad = [i for i, e in enumerate(per_image_rms)
@@ -1260,6 +1295,8 @@ class CalibWindow(QMainWindow):
         if rms > self.RMS_MAX:
             verdict = "不合格，建議重拍"
             problems.append(f"整體誤差 {rms:.3f} px 超過 {self.RMS_MAX} px")
+        elif fx_off:
+            verdict = "不合格，fx 與鏡頭焦距不符"
         elif rms > self.RMS_GOOD:
             verdict = "可用，但建議補拍改善"
             problems.append(f"整體誤差 {rms:.3f} px 介於 {self.RMS_GOOD}～{self.RMS_MAX} px")
@@ -1349,14 +1386,15 @@ class CalibWindow(QMainWindow):
             report += "\n  待改善：\n" + "\n".join(f"   - {p}" for p in problems)
         self.log(report)
 
-        # 不合格時先確認，避免蓋掉之前較好的結果
-        if rms > self.RMS_MAX:
+        # 不合格時先確認；存下的不合格結果只供查看，3D 與錄影仍用之前通過的校正（calib_store.intrinsic_source）
+        if verdict.startswith("不合格"):
             reply = QMessageBox.warning(
                 self, "校正不合格",
-                f"重投影誤差 {rms:.3f} px，超過 {self.RMS_MAX} px。\n\n"
+                f"判定：{verdict}（重投影誤差 {rms:.3f} px）。\n\n"
                 + "\n".join(f"・{p}" for p in problems)
-                + "\n\n可能原因：棋盤格規格填錯、板子不平、樣本模糊。\n"
-                "建議「清空樣本」後重拍。\n\n仍要儲存這次結果嗎？（會覆蓋這台相機之前的校正）",
+                + "\n\n可能原因：棋盤格規格或鏡頭焦距填錯、板子不平、樣本模糊、傾斜方向太單一。\n"
+                "建議「清空樣本」後重拍。\n\n仍要儲存這次結果嗎？"
+                "（會存檔備查，但這台相機之前通過的校正仍會優先使用）",
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
             if reply != QMessageBox.Yes:
                 self.log("未儲存本次結果。")
@@ -1372,7 +1410,7 @@ class CalibWindow(QMainWindow):
     def _save_results(self, rms, mtx, dist, per_image_rms, tilts, verdict):
         """寫入當天的 Intrinsics_all.json（不另存 npz；每張照片的誤差與傾斜角也在裡面）。"""
         if self._session_date is None:
-            self._session_date = datetime.now().strftime("%Y%m%d")
+            self._session_date = calib_store.session_date()
         mean_err = float(np.mean(per_image_rms))
         entry = {
             "intrinsic_matrix": mtx.tolist(),

@@ -1,6 +1,6 @@
 """User-supplied physical camera assignments for each pitching hand."""
 from PyQt5.QtCore import pyqtSignal
-from PyQt5.QtWidgets import (QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
+from PyQt5.QtWidgets import (QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout,
     QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton, QTabWidget, QVBoxLayout, QWidget,
     QStackedWidget, QSizePolicy)
 
@@ -32,8 +32,29 @@ class PitchCameraAssignmentsPanel(QWidget):
                 stack.addWidget(edit)
             form.addRow(view, stack)
             self.stacks[role] = stack
+        # 側面相機到投手（投手板與本壘連線）的水平距離：2D 跨步、出手點距離與手腕速度
+        # 用「距離 ÷ 側面內參 fx」換成公分；沒填就不顯示公分
+        self.distances = {}
+        stack = QStackedWidget()
+        stack.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        for hand in ("left", "right"):
+            spin = QDoubleSpinBox()
+            spin.setObjectName(f"{hand}_side_distance")
+            spin.setRange(0.0, 50.0)
+            spin.setDecimals(2)
+            spin.setSingleStep(0.05)
+            spin.setSuffix(" m")
+            spin.setSpecialValueText("未設定")
+            spin.setToolTip("側面相機到投手投球路線的水平距離（量到投手板中線）。\n"
+                            "2D 的跨步距離、出手點距離、手腕速度以「距離 ÷ 側面相機 fx」換算成公分；"
+                            "未設定時這些數值不顯示。")
+            spin.valueChanged.connect(self._mark_unsaved)
+            self.distances[hand] = spin
+            stack.addWidget(spin)
+        form.addRow("側面距離", stack)
+        self.stacks["distance"] = stack
         note = QLabel("尚未設定的手別可留空；同一手別的正面與側面序號須不同。\n"
-                      "儲存前請先關閉相機，下次開啟時套用。")
+                      "側面距離用來把 2D 的距離與速度換成公分。儲存前請先關閉相機，下次開啟時套用。")
         note.setWordWrap(True)
         form.addRow(note)
         self.save_button = QPushButton("儲存相機配置")
@@ -48,7 +69,7 @@ class PitchCameraAssignmentsPanel(QWidget):
     def set_hand(self, hand):
         """Keep edits for both hands, showing only the selected CF/CS pair."""
         for role, stack in self.stacks.items():
-            stack.setCurrentWidget(self.fields[hand, role])
+            stack.setCurrentWidget(self.distances[hand] if role == "distance" else self.fields[hand, role])
 
     def _mark_unsaved(self):
         self.status.setText("尚未儲存")
@@ -61,13 +82,19 @@ class PitchCameraAssignmentsPanel(QWidget):
             return
         for (hand, role), edit in self.fields.items():
             edit.setText(str(profiles[hand].get(role, "")))
+        for hand, spin in self.distances.items():
+            try:
+                spin.setValue(float(profiles[hand].get("side_distance_m") or 0))
+            except (TypeError, ValueError):
+                spin.setValue(0)
         self.status.clear()
 
     def save(self):
         if not self.can_save():
             return
         assignments = {
-            hand: (self.fields[hand, "front"].text(), self.fields[hand, "side"].text())
+            hand: (self.fields[hand, "front"].text(), self.fields[hand, "side"].text(),
+                   self.distances[hand].value() or None)
             for hand in ("left", "right")
         }
         try:

@@ -1,24 +1,37 @@
 """Player selector and roster editor (Db/Players/players.json)."""
 from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout,
-    QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPushButton, QVBoxLayout, QWidget,
+    QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPushButton, QVBoxLayout, QWidget,
     QSizePolicy)
 
-from Src.common.players import (load_roster, save_roster, normalize_player, suggest_code,
-                                player_label, ROSTER_FILE, VENUES)
+from Src.common.players import (load_roster, save_roster, normalize_player, unique_code, name_to_code,
+                                romanize, has_recordings, player_label, ROSTER_FILE, VENUES)
 
 
 class PlayerEditDialog(QDialog):
-    def __init__(self, players, player=None, parent=None):
+    """Chinese name, English name (filled in automatically, editable), hand, venue, note.
+
+    The English name without spaces becomes the recording folder name. It can be changed
+    until the player has recordings; after that the folder name stays.
+    """
+    def __init__(self, players, player=None, parent=None, default_venue=""):
         super().__init__(parent)
         self.setWindowTitle("編輯選手" if player else "新增選手")
         self.players = players
+        self.original = player
         self.original_code = player["code"] if player else None
+        self.code_locked = bool(player) and has_recordings(player["code"])
         form = QFormLayout(self)
         self.name = QLineEdit(player["name"] if player else "")
-        self.number = QLineEdit(player["number"] if player else "")
-        self.code = QLineEdit(player["code"] if player else "")
-        self.code.setPlaceholderText("留空則用背號；只能英數字、- 或 _")
+        self.name.setPlaceholderText("中文姓名")
+        self.english = QLineEdit(player.get("english_name", "") if player else "")
+        self.english.setPlaceholderText("例：Lin Tzu-Wei（輸入中文姓名後自動帶入）")
+        # Follow the Chinese name until the English name is edited by hand.
+        self._auto_english = not (player and player.get("english_name"))
+        self.name.textEdited.connect(self._name_edited)
+        self.english.textEdited.connect(self._english_edited)
+        self.folder = QLabel()
+        self.folder.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.hand = QComboBox()
         self.hand.addItem("右投", "right")
         self.hand.addItem("左投", "left")
@@ -28,21 +41,19 @@ class PlayerEditDialog(QDialog):
         self.venue.addItem("（未指定）", "")
         for venue in VENUES:
             self.venue.addItem(venue, venue)
-        saved = player["venue"] if player else ""
+        saved = player["venue"] if player else (default_venue or "")
         if saved and self.venue.findData(saved) < 0:
             self.venue.addItem(saved, saved)  # keep an older free-text value
         self.venue.setCurrentIndex(max(self.venue.findData(saved), 0))
         self.note = QLineEdit(player["note"] if player else "")
         form.addRow("姓名 *", self.name)
-        form.addRow("背號", self.number)
-        form.addRow("編號（資料夾名）", self.code)
+        form.addRow("英文名字 *", self.english)
+        form.addRow("錄影資料夾", self.folder)
         form.addRow("投球手別", self.hand)
         form.addRow("場地", self.venue)
         form.addRow("備註", self.note)
-        if player:
-            # Renaming the code would split one pitcher's recordings into two folders.
-            self.code.setReadOnly(True)
-            self.code.setToolTip("編號已用於錄影資料夾，建立後不可修改。")
+        if self.code_locked:
+            self.folder.setToolTip("這位選手已有錄影，資料夾名稱不會再改，避免同一人的錄影分成兩個資料夾。")
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         buttons.button(QDialogButtonBox.Ok).setText("確定")
         buttons.button(QDialogButtonBox.Cancel).setText("取消")
@@ -50,11 +61,37 @@ class PlayerEditDialog(QDialog):
         buttons.rejected.connect(self.reject)
         form.addRow(buttons)
         self.result_player = None
+        self._update_folder()
+
+    def _name_edited(self, text):
+        if self._auto_english:
+            self.english.setText(romanize(text))
+        self._update_folder()
+
+    def _english_edited(self, text):
+        self._auto_english = not text.strip()  # cleared: follow the Chinese name again
+        self._update_folder()
+
+    def _others(self):
+        return [p for p in self.players if p["code"] != self.original_code]
+
+    def _code(self):
+        if self.code_locked:
+            return self.original_code
+        if self.original and name_to_code(self.english.text()) == self.original_code:
+            return self.original_code
+        return unique_code(self._others(), self.english.text())
+
+    def _update_folder(self):
+        code = self._code()
+        text = code or "（請填英文名字）"
+        if self.code_locked:
+            text += "（已有錄影，不再變更）"
+        self.folder.setText(text)
 
     def accept(self):
-        others = [p for p in self.players if p["code"] != self.original_code]
-        code = self.code.text().strip() or suggest_code(others, self.number.text())
-        player = {"code": code, "name": self.name.text(), "number": self.number.text(),
+        code = self._code()
+        player = {"code": code, "name": self.name.text(), "english_name": self.english.text(),
                   "hand": self.hand.currentData(), "venue": self.venue.currentData(),
                   "note": self.note.text()}
         try:
@@ -62,17 +99,18 @@ class PlayerEditDialog(QDialog):
         except ValueError as exc:
             QMessageBox.warning(self, "資料不完整", str(exc))
             return
-        if any(p["code"].lower() == code.lower() for p in others):
-            QMessageBox.warning(self, "編號重複", f"編號 {code} 已被其他選手使用。")
+        if any(p["code"].lower() == player["code"].lower() for p in self._others()):
+            QMessageBox.warning(self, "資料夾名稱重複", f"資料夾 {player['code']} 已被其他選手使用。")
             return
         self.result_player = player
         super().accept()
 
 
 class RosterDialog(QDialog):
-    def __init__(self, players, parent=None):
+    def __init__(self, players, parent=None, default_venue=""):
         super().__init__(parent)
         self.setWindowTitle("選手名冊")
+        self.default_venue = default_venue
         self.resize(460, 360)
         self.players = list(players)
         layout = QVBoxLayout(self)
@@ -102,7 +140,7 @@ class RosterDialog(QDialog):
                 self.list.setCurrentItem(item)
 
     def add(self):
-        dialog = PlayerEditDialog(self.players, parent=self)
+        dialog = PlayerEditDialog(self.players, parent=self, default_venue=self.default_venue)
         if dialog.exec_():
             self.players.append(dialog.result_player)
             self.refresh(dialog.result_player["code"])
@@ -137,13 +175,18 @@ class RosterDialog(QDialog):
 
 
 class PlayerSelector(QWidget):
-    """Combo box of registered players; emits the chosen player dict or None."""
+    """Combo box of registered players; emits the chosen player dict or None.
+
+    After set_venue only that venue's players are listed (the roster dialog still edits everyone).
+    """
     playerChanged = pyqtSignal(object)
 
     def __init__(self, can_change=None, parent=None):
         super().__init__(parent)
         self.can_change = can_change or (lambda: True)
         self.players = []
+        self.shown = []
+        self.venue = None
         self._current = None
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -162,6 +205,12 @@ class PlayerSelector(QWidget):
     def current_player(self):
         return self._current
 
+    def set_venue(self, venue):
+        """List only players registered at this venue; a player from elsewhere is deselected."""
+        if venue != self.venue:
+            self.venue = venue
+            self.reload()
+
     def reload(self, select=None):
         try:
             self.players = load_roster()
@@ -172,10 +221,13 @@ class PlayerSelector(QWidget):
         self.combo.blockSignals(True)
         self.combo.clear()
         self.combo.addItem("（未登記）", None)
-        self.combo.setItemData(0, "未登記：錄影使用右側手動輸入的背號", Qt.ToolTipRole)
-        for player in self.players:
-            number = f" #{player['number']}" if player["number"] else ""
-            self.combo.addItem(player["name"] + number, player["code"])
+        self.combo.setItemData(0, "未登記：錄影使用右側手動輸入的英文名字，空白則存到 UnNamed", Qt.ToolTipRole)
+        self.shown = [p for p in self.players if self.venue is None or p.get("venue") == self.venue]
+        if self.venue is not None:
+            self.combo.setToolTip(f"只列出場地為「{self.venue}」的選手（{len(self.shown)} 人）；"
+                                  "其他場地的選手請在「名冊」裡修改場地。")
+        for player in self.shown:
+            self.combo.addItem(player["name"], player["code"])
             self.combo.setItemData(self.combo.count() - 1, player_label(player), Qt.ToolTipRole)
         index = self.combo.findData(select) if select else 0
         self.combo.setCurrentIndex(max(index, 0))
@@ -194,13 +246,13 @@ class PlayerSelector(QWidget):
         self._apply(code)
 
     def _apply(self, code, force=False):
-        player = next((p for p in self.players if p["code"] == code), None)
+        player = next((p for p in self.shown if p["code"] == code), None)
         if not force and player == self._current:
             return
         self._current = player
         self.playerChanged.emit(player)
 
     def edit_roster(self):
-        dialog = RosterDialog(self.players, self)
+        dialog = RosterDialog(self.players, self, default_venue=self.venue or "")
         if dialog.exec_():
             self.reload()

@@ -51,6 +51,31 @@ class PitchCameraProfileTests(unittest.TestCase):
         self.assertEqual(profiles.profile_serials('right'), ('shared-front', 'right-side'))
         self.assertEqual(profiles.calibration_path('left', 'pnp'), path)
 
+    def test_side_distance_gives_cm_per_pixel_from_the_side_intrinsics(self):
+        K = [[1500., 0., 960.], [0., 1500., 540.], [0., 0., 1.]]
+        intrinsic = patch.object(profiles.calib_store, 'get_intrinsic',
+                                 side_effect=lambda sn, hand, view: (K, [0.] * 5) if sn == 'side-r' else None)
+        intrinsic.start()
+        self.addCleanup(intrinsic.stop)
+        profiles.save_camera_assignments({'right': ('front', 'side-r', 3.0), 'left': ('front', 'side-l', 4.0)})
+        # 3 m from a camera with fx 1500: 300 cm / 1500 px = 0.2 cm per pixel.
+        self.assertAlmostEqual(profiles.side_cm_per_px('right'), .2)
+        self.assertIsNone(profiles.side_cm_per_px('left'))   # side camera without intrinsics
+        # Editing serials or calibration files keeps the distance; 0 clears it.
+        profiles.save_profile('right', 'front', 'side-r', {'pnp': str(self.root / 'x.json')})
+        self.assertAlmostEqual(profiles.side_cm_per_px('right'), .2)
+        profiles.save_camera_assignments({'right': ('front', 'side-r')})
+        self.assertAlmostEqual(profiles.side_cm_per_px('right'), .2)
+        profiles.save_camera_assignments({'right': ('front', 'side-r', 0)})
+        self.assertIsNone(profiles.side_cm_per_px('right'))
+        self.assertNotIn('side_distance_m', profiles.get_profile('right'))
+
+    def test_recording_keeps_the_scale_valid_when_it_was_recorded(self):
+        with patch.object(profiles, 'side_cm_per_px', return_value=.25):
+            context = profiles.save_recording_context(self.root, 'right', 'old-front', 'old-side')
+        self.assertEqual(context['side_cm_per_px'], .25)
+        self.assertEqual(profiles.read_recording_context(self.root)['side_cm_per_px'], .25)
+
     def test_invalid_second_hand_does_not_partially_save_first_hand(self):
         profiles.save_profile('left', 'front', 'side')
         before = profiles.profile_file().read_bytes()

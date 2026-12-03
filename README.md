@@ -23,6 +23,27 @@
 
 CUDA Toolkit 不必另外安裝：PyTorch 與 mmcv 使用的是自帶 CUDA 11.8 的預編譯版本。
 
+### 一鍵安裝（`install.bat`）
+
+裝好 Anaconda、Build Tools，並 `git clone` 取得程式碼後：
+
+1. 解壓縮 `Pitcher_筆電安裝包.zip`。
+2. 依第 5 節 a、b，以系統管理員身分安裝 Spinnaker 並**重新開機**。這一步需要管理員權限和重開機，無法自動完成。
+3. 把解壓縮後的安裝包資料夾**拖曳到專案根目錄的 `install.bat` 上**。也可以直接雙擊 `install.bat`：放在專案旁邊、名稱為 `Pitcher_*` 的安裝包資料夾會自動找到。
+
+`install.bat` 會依序：
+
+1. 建立 `Pitcher` 環境。已存在就沿用，所以可以重複執行來修復環境。
+2. 安裝鎖定版本的 pip 套件與 `cython_bbox`。
+3. 安裝三個 OpenMMLab 子專案。
+4. 安裝 `pypinyin`，讓選手名冊能把中文名自動轉成英文名字。
+5. 把模型權重複製到 `Db\pretrain\`（只複製較新的檔案）。
+6. 安裝 PySpin，最後檢查環境是否可用。
+
+全部完成會顯示 `torch 2.0.1+cu118 CUDA True mmcv 2.0.1`；失敗時會停在出錯的步驟。只想檢查環境時，在命令列執行 `install.bat --verify`。
+
+想手動安裝或排查問題時，照下面第 1–6 節逐步執行，內容與 `install.bat` 相同。
+
 ### 1. 取得程式碼與模型權重
 
 ```
@@ -63,7 +84,10 @@ conda activate Pitcher
 ```
 pip install --no-deps -r environment\requirements-lock.txt
 pip install --no-build-isolation cython_bbox==0.1.5
+pip install --no-deps "pypinyin>=0.44"
 ```
+
+`pypinyin` 是選用套件，只用來把名冊的中文名自動轉成英文名字；沒裝時英文名字要自己輸入。
 
 > **一定要加 `--no-deps`**：照清單原樣安裝才會與實驗室環境一致。實驗室環境有兩處刻意保留的版本不一致（刻意不裝 `opencv-python-headless`，因為它會蓋掉有視窗功能的 opencv；`protobuf` 比 onnx 要求的低一版但可正常運作），讓 pip 自動解析依賴會直接報錯中止。
 
@@ -137,11 +161,23 @@ python Src/UI_Control/main.py
 
 雙相機錄影需接 **GPIO 同步線**（正面相機為 primary），且兩台相機需接在**不同的 USB 控制器**上（單台 179 FPS 約佔 3 Gbps）。
 
+### 場地與選手
+
+錄影前在 2D 分頁上方選**場地**（成大牛棚、台鋼牛棚、高雄長庚、實驗室）。場地決定錄影存放的資料夾，也決定使用哪一組相機配置與校正。
+
+再選**選手**。按「名冊」可以新增、編輯選手：
+
+- 輸入中文姓名後，英文名字會依台灣護照拼法自動帶入，例如 林子偉 → `Lin Tzu-Wei`，也可以自己修改。
+- 英文名字去掉空白與連字號後，就是錄影資料夾名稱，例如 `LinTzuWei`。
+- 選手已經有錄影後，資料夾名稱就固定不變，避免同一人的錄影分到兩個資料夾。
+
+沒有登記的選手可以在選手欄右邊直接輸入英文名字；留空則存到 `UnNamed`。舊資料中不知道是誰投的錄影也都放在 `UnNamed`、`UnNamed01`……，回放時在選手選單選「舊資料」即可列出。
+
 ## 相機校正
 
 第一次到場請依 [CALIBRATION.md 第 9 節〈實際校正操作單〉](docs/CALIBRATION.md) 執行：列出內參、各種外參方法、道具、照片數、左右投相機設定，以及最後場地原點／坐標軸與實尺驗證。棋盤格新預設為 **8 × 7 內角點、每格 100 × 100 mm**；木框可先用多張照片校正兩面實際角度，再做外參。
 
-新架設或移動相機後需要重新校正，結果自動存到 `Db\Calibration\`，錄影時會把當下的校正值一起存進該筆錄影資料夾。
+新架設或移動相機後需要重新校正。每個場地的校正分開存，結果自動存到 `Db\Calibration\<場地代碼>\`。校正中心上方可選場地、日期與正面／側面相機序號，與主程式選的場地互不影響。錄影時會把當下的校正值一起存進該筆錄影資料夾。
 
 雙擊專案根目錄的 **`start_calibrate.bat`** 開啟「校正中心」，所有校正方法都在這個視窗裡點選：
 
@@ -156,9 +192,9 @@ python Src/UI_Control/main.py
 **用 RoMa 做外參**（第一次使用前需安裝 `Roma` 環境，見 [docs/CALIBRATION.md 第 8 節](docs/CALIBRATION.md)）：
 
 1. 校正中心選「即時拍攝棋盤格」→「開啟」，勾選「只做內參」，完成兩台內參。
-2. 校正中心選「RoMa」，按「加入錄影資料夾…」選當天的錄影（例如 `Db\Record\<日期>_Pitcher01`），勾選「存成目前的外參」，按「開始計算」。
+2. 校正中心選「RoMa」，按「加入錄影資料夾…」選當天的錄影（例如 `Db\Record\NCKU_Bullpen\<日期>\LinTzuWei`），勾選「存成目前的外參」，按「開始計算」。
 
-**木框 PnP、雙棒八球**：需要先有兩台內參。結果分別存到 `Db\Calibration\wood_frame\stereo.json`、`Db\Calibration\two_rods\stereo.json`，使用時在主程式「3D」分頁的校正方式選「PnP」或「8Points」，按「選擇校正檔」選這個檔案再「套用設定」。這兩種方法尚未用實體相機驗證。
+**木框 PnP、雙棒八球**：需要先有兩台內參。結果分別存到 `Db\Calibration\<場地代碼>\wood_frame\<日期>_CF<序號>_CS<序號>\stereo.json` 與 `two_rods\` 底下的同名資料夾，使用時在主程式「3D」分頁的校正方式選「PnP」或「8Points」，按「選擇校正檔」選這個檔案再「套用設定」。這兩種方法尚未用實體相機驗證。
 
 各方法的操作細節、舊的分步工具，見 [docs/CALIBRATION.md](docs/CALIBRATION.md)。
 
@@ -167,17 +203,25 @@ python Src/UI_Control/main.py
 ```
 Db\                      ← 不在 git 裡
 ├─ pretrain\             模型權重
-├─ Calibration\          相機校正結果
-│   ├─ sessions\         每次校正的照片與紀錄（<日期_時分秒>_<方法>_SN<正面>_SN<側面>）
-│   └─ photos\           「2D 相機」分頁拍的照片（<日期_時分>\cf、cs）
+├─ Players\players.json  選手名冊（中文姓名、英文名字、資料夾名稱、投球手別、場地）
+├─ Calibration\          相機校正結果，每個場地一個資料夾
+│   └─ <場地代碼>\        NCKU_Bullpen、TSG_Bullpen、KCGH、Lab
+│       ├─ Intrinsics\Intrinsic_<日期>\              內參（每天一個資料夾）
+│       ├─ chessboard|wood_frame|two_rods\<日期>_CF<序號>_CS<序號>\   外參
+│       ├─ pitch_camera_profiles.json               左右投的正面／側面相機序號
+│       ├─ sessions\     每次校正的照片與紀錄（<日期_時分秒>_<方法>_SN<正面>_SN<側面>）
+│       └─ photos\       「2D 相機」分頁拍的照片（<日期_時分>\cf、cs）
 ├─ Record\               投球錄影與分析結果（只放投球）
-│   └─ <日期>_Pitcher<編號>\<時間>_P<球數>\
-│       ├─ CF_*.mp4 / CS_*.mp4        正面／側面原始影片
+│   └─ <場地代碼>\<日期>\<選手資料夾>\<日期_時分>_P<球號>\     選手資料夾例：LinTzuWei、UnNamed01
+│       ├─ CF_<日期_時分>_<選手資料夾>_P<球號>.mp4 / CS_….mp4   正面／側面原始影片
 │       ├─ CF_*.json / CS_*.json      骨架偵測結果
 │       ├─ *_BRandRapsodo.json        球離手與 Rapsodo 資料
-│       └─ calibration.json           錄影當下的校正值
+│       ├─ recording_context.json     錄影當下的選手、場地、相機序號
+│       └─ calibration*.json          錄影當下的校正值（有哪種校正就存哪種）
 ├─ ManualRecord\         「2D 相機」分頁手動錄影（<日期_時分>\CF_*.mp4、CS_*.mp4）
 └─ Rapsodo\              Rapsodo 平板擷取與 OCR 輸出
+install.bat              一鍵安裝 Pitcher 環境（見〈安裝〉）
+start*.bat               雙擊啟動主程式、校正中心、FLIR 預覽
 environment\             環境版本鎖定檔
 Src\UI_Control\          主程式視窗
 Src\calibration\         校正工具（校正中心、木框、雙棒；chessboard_cross：棋盤格；roma：RoMa 外參）

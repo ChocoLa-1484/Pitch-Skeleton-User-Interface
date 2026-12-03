@@ -139,7 +139,7 @@ class SimpleKeyframeLogger:
 #        # 呼叫保存方法
 #        self.keyframe_logger.save_keyframe_data(
 #            video_name=self.video_loader.video_name,
-#            pitcher_id="Pitcher01", # 您需要一個方法來設置投手ID
+#            pitcher_id="LinTzuWei", # 選手資料夾名稱（英文名字），未知時為 UnNamed
 #            pitch_no=1,            # 您需要一個方法來設置投球編號
 #            fc_data=fc_data,
 #            mer_data=mer_data,

@@ -16,7 +16,9 @@ class ProjectLayoutTests(unittest.TestCase):
         from Src.calibration import calib_store
         from Src.calibration.chessboard_cross import chessboard_metric
         self.assertEqual(DB_DIR, ROOT / 'Db')
-        self.assertEqual(Path(calib_store.CALIB_DIR), DB_DIR / 'Calibration')
+        self.assertEqual(Path(calib_store.CALIB_ROOT), DB_DIR / 'Calibration')
+        # Calibration lives in the remembered venue's folder (or the shared one when none is remembered).
+        self.assertIn(Path(calib_store.CALIB_DIR).parent, (DB_DIR, DB_DIR / 'Calibration'))
         self.assertEqual(chessboard_metric.DEFAULT_CALIBRATION, DB_DIR / 'Calibration/chessboard')
         for name in ('GH3_camera_config.yaml', 'GH3_camera_config_2.yaml'):
             self.assertTrue((CAMERA_CONFIG_DIR / name).is_file())

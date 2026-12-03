@@ -1,4 +1,16 @@
+"""One Euro filter (Casiez et al., CHI 2012) for keypoint coordinates.
 
+Every coordinate is its own signal: the caller keeps each signal's smoothed
+derivative (``dx``) next to the smoothed value, so the speed of one joint never
+changes how strongly another joint is smoothed. Time is in seconds, so a 180 fps
+clip and a 60 fps clip are smoothed over the same time span, and frames that are
+several video frames apart (coarse pose pass) use their real time gap.
+
+The defaults reproduce the original per-frame tuning (min_cutoff 0.15, beta 0.3,
+d_cutoff 1 with a one-frame time step) exactly at 60 fps: cut-off frequencies
+are those values times 60 Hz, and beta is unchanged because the derivative is
+now in pixels per second instead of pixels per frame.
+"""
 # Support both python -m and direct file execution from any working directory.
 import sys as _sys
 from pathlib import Path as _Path
@@ -7,75 +19,55 @@ if __package__ in (None, ""):
 
 import math
 
+import numpy as np
+
+
 def smoothing_factor(t_e, cutoff):
-    """计算平滑因子"""
+    """Exponential smoothing weight for a time step t_e (s) and cut-off (Hz); arrays allowed."""
     r = 2 * math.pi * cutoff * t_e
     return r / (r + 1)
 
+
 def exponential_smoothing(a, x, x_prev):
-    """执行指数平滑"""
     return a * x + (1 - a) * x_prev
 
-class OneEuroFilter:
-    def __init__(self, dx0=0.0, min_cutoff=0.15, beta=0.3, d_cutoff=1.0):
-        """
-        初始化 One Euro Filter.
 
-        参数:
-            dx0 (float): 初始差分值.
-            min_cutoff (float): 最小截止频率.
-            beta (float): 截止频率的调节系数.
-            d_cutoff (float): 差分的截止频率.
+class OneEuroFilter:
+    def __init__(self, min_cutoff=9.0, beta=0.3, d_cutoff=60.0):
+        """
+        min_cutoff (Hz): smoothing of a still signal; lower is smoother.
+        beta: how fast the cut-off rises with speed (per pixel/second).
+        d_cutoff (Hz): smoothing of the derivative.
         """
         self.min_cutoff = float(min_cutoff)
         self.beta = float(beta)
         self.d_cutoff = float(d_cutoff)
-        self.dx_prev = float(dx0)
 
-    def __call__(self, x, x_prev):
+    def step(self, x, x_prev, dx_prev, t_e):
+        """Filter x given the previous smoothed value and derivative.
+
+        x, x_prev, dx_prev: arrays of the same shape (one entry per signal).
+        t_e: seconds since x_prev. Returns (smoothed x, smoothed derivative).
         """
-        执行滤波操作.
-
-        参数:
-            x (float): 当前值.
-            x_prev (float): 前一个值.
-
-        返回:
-            x_hat (float): 滤波后的值.
-        """
-        if x_prev is None:
-            return x
-
-        # 假设时间步长为1秒，根据实际情况可以调整
-        t_e = 1  
-
-        # 计算差分的平滑因子
+        x = np.asarray(x, dtype=np.float64)
+        x_prev = np.asarray(x_prev, dtype=np.float64)
+        dx_prev = np.asarray(dx_prev, dtype=np.float64)
+        t_e = float(t_e)
+        if not t_e > 0:
+            raise ValueError("t_e must be positive")
         a_d = smoothing_factor(t_e, self.d_cutoff)
-        dx = (x - x_prev) / t_e
-        dx_hat = exponential_smoothing(a_d, dx, self.dx_prev)
-
-        # 计算动态截止频率
-        cutoff = self.min_cutoff + self.beta * abs(dx_hat)
-
-        # 计算值的平滑因子
+        dx_hat = exponential_smoothing(a_d, (x - x_prev) / t_e, dx_prev)
+        cutoff = self.min_cutoff + self.beta * np.abs(dx_hat)
         a = smoothing_factor(t_e, cutoff)
-        x_hat = exponential_smoothing(a, x, x_prev)
+        return exponential_smoothing(a, x, x_prev), dx_hat
 
-        # 更新前一个差分值
-        self.dx_prev = dx_hat
 
-        return x_hat
-
-# 示例使用
 if __name__ == "__main__":
-    filter = OneEuroFilter()
-    values = [1, 2, 3, 2, 1]  # 示例数据
-    filtered_values = []
-
-    prev_value = None
+    flt = OneEuroFilter()
+    values, dx, prev = [1., 2., 3., 2., 1.], np.zeros(1), None
     for value in values:
-        filtered_value = filter(value, prev_value)
-        filtered_values.append(filtered_value)
-        prev_value = value
-
-    print(filtered_values)
+        if prev is None:
+            prev = np.array([value])
+            continue
+        prev, dx = flt.step([value], prev, dx, 1 / 60)
+        print(float(prev[0]))

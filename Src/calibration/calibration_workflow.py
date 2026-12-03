@@ -9,13 +9,14 @@ from datetime import datetime
 import cv2
 import numpy as np
 
-from Src.calibration.calib_store import DATED_INTRINSICS_NAME, INTRINSIC_SUBDIR, rekey_legacy_intrinsics, intrinsic_key
+from Src.calibration.calib_store import (DATED_INTRINSICS_NAME, INTRINSIC_SUBDIR, rekey_legacy_intrinsics,
+                                         intrinsic_key, session_date)
 
 
 def dated_intrinsics_name(calib_dir, date=None):
     """Published intrinsics live only in Intrinsics/Intrinsic_<date>/ (no top-level file);
     returns that JSON path relative to calib_dir, reusing an existing lower-case day folder."""
-    date = date or datetime.now().strftime("%Y%m%d")
+    date = date or session_date()   # 校正中心指定的日期，否則今天
     base = Path(calib_dir) / INTRINSIC_SUBDIR
     folder = "Intrinsic_" + date
     if base.is_dir():

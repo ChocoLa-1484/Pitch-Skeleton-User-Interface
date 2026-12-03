@@ -400,7 +400,7 @@ class TwoRodWindow(WoodFrameWindow):
     def export_result(self):
         if self.result is None: return
         path,_=QFileDialog.getSaveFileName(self,'匯出雙棒 8-point 外參',
-            str(Path(calib_store.CALIB_DIR)/'two_rods'/'stereo.json'),'JSON (*.json)')
+            str(Path(calib_store.dated_output_dir('two_rods'))/'stereo.json'),'JSON (*.json)')
         if path:
             try:
                 save_two_rod_rig(path,self.result)

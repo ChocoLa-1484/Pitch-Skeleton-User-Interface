@@ -378,6 +378,8 @@ class PitchReplayTests(unittest.TestCase):
             row['keypoints'] = p.tolist()
         self.tab.ui.pitchInput_L.setChecked(True)
         self.tab.pose_estimater_2.setProcessedData(self.pd.DataFrame(rows))
+        # 0.25 cm per side pixel: as if the venue's side camera distance / fx said so.
+        self.tab.pose_analyzer_2.cm_per_px = self.tab.image_drawer_2.cm_per_px = .25
         loader = self.tab.video_loader
         loader.total_frames = len(rows)
         loader.video_frames = loader.video_frames_2 = [loader.video_frames[0]] * len(rows)
@@ -388,11 +390,32 @@ class PitchReplayTests(unittest.TestCase):
                           self.tab.max_shoulder_angle_frame, self.tab.wrist_speed_frame), (2, 10, 15, 17))
         data = self.tab._get_frame_analysis_data(17)
         self.assertGreater(data['wrist_speed_2d'], 0)
-        self.assertEqual(self.tab.image_drawer_2.pitch_joints.wrist, 9)
-        self.assertEqual(self.tab.image_drawer_2.pitch_joints.knee, 14)
-        self.assertGreater(self.tab.image_drawer_2._calculate_stride_distance(10), 0)
-        self.assertGreater(self.tab.image_drawer_2._calculate_extension_distance(17), 0)
+        drawer = self.tab.image_drawer_2
+        self.assertEqual(drawer.pitch_joints.wrist, 9)
+        self.assertEqual(drawer.pitch_joints.knee, 14)
+        # Distances run from the pivot ankle at the knee-lift peak (frame 2), in cm.
+        points = {row['frame_number']: self.np.array(row['keypoints']) for row in rows}
+        pivot = points[2][drawer.pitch_joints.rear_ankle, 0]
+        self.assertAlmostEqual(drawer._calculate_stride_distance(10, 2),
+                               abs(points[10][drawer.pitch_joints.ankle, 0] - pivot) * .25)
+        self.assertAlmostEqual(drawer._calculate_extension_distance(17, 2),
+                               abs(points[17][drawer.pitch_joints.wrist, 0] - pivot) * .25)
         self.assertTrue(self.np.isfinite(self.tab.max_shoulder_angle_value))
+
+    def test_distances_need_a_scale_and_not_frame_one(self):
+        from Src.UI_Control.tests.test_pitch_events import pitch_rows
+        # A coarse-to-fine scan of a 180 fps clip never infers frame 1.
+        rows = [row for row in pitch_rows() if row['frame_number'] != 1]
+        self.tab.pose_estimater_2.setProcessedData(self.pd.DataFrame(rows))
+        drawer, analyzer = self.tab.image_drawer_2, self.tab.pose_analyzer_2
+        drawer.cm_per_px = analyzer.cm_per_px = .3
+        self.assertIsNotNone(drawer._calculate_stride_distance(10, 2))
+        self.assertIsNotNone(drawer._calculate_stride_distance(10))  # first inferred frame
+        # Without a venue scale nothing is converted with a made-up constant.
+        drawer.cm_per_px = analyzer.cm_per_px = None
+        self.assertIsNone(drawer._calculate_stride_distance(10, 2))
+        self.assertIsNone(drawer._calculate_extension_distance(17, 2))
+        self.assertTrue(self.np.isnan(analyzer._calculate_2d_joint_velocity(10, 17)))
 
     def test_only_keyframe_headings_pause_and_seek(self):
         from PyQt5.QtCore import Qt
@@ -526,6 +549,59 @@ class PitchReplayTests(unittest.TestCase):
         self.tab.clear_keyframe_labels()
         self.assertFalse(self.label_file().exists())
         self.assertEqual(self.tab.wrist_speed_frame, 10)
+
+    def test_hand_labelled_fc_restarts_the_stride_phase_and_flags_auto_conflicts(self):
+        self.tab.is_video = True
+        self.tab.single_video_mode = True
+        self.set_events()
+        self.tab._auto_preparation = 2
+        self.tab._auto_keyframes = {'fc': 4, 'mer': 7, 'br': 10}
+        with patch.object(self.module, 'knee_lift_peak', return_value=6) as peak:
+            self.tab.ui.frameSlider.setValue(8)
+            self.tab.set_keyframe_label('fc')
+        # The stride phase now starts at a knee lift before the labelled FC.
+        self.assertEqual(peak.call_args.kwargs['before_frame'], 8)
+        self.assertEqual(self.tab.preparation_frame, 6)
+        # The automatic MER (7) is not after the labelled FC (8): say so, draw no band.
+        self.assertIn('注意', self.tab.label_status.text())
+        self.assertIn('FC 第8幀不在 MER 第7幀之前', self.tab.label_status.text())
+        self.tab.window().resize(1600, 900)
+        self.tab.show()
+        overlay = self.tab.overlay
+        overlay.repaint()
+        self.app.processEvents()
+        names = [band[3] for band in overlay.segments if len(band) > 3]
+        self.assertIn('舉臂', names)  # the band exists, but with end < start it is not painted
+        self.assertEqual(len(overlay.label_rects), len([b for b in overlay.segments if b[1] > b[0]]))
+        self.tab.clear_keyframe_labels()
+        self.assertEqual((self.tab.preparation_frame, self.tab.foot_contact_frame), (2, 4))
+
+    def test_follow_through_is_a_time_window_without_a_measured_duration(self):
+        self.set_events()
+        for fps, frames in ((60., 7), (180., 22)):
+            self.tab.video_loader.video_fps = fps
+            self.tab._update_phase_segments()
+            band = self.tab.overlay.segments[-1]
+            self.assertEqual((band[0], band[1], band[3], band[4]), (10, 10 + frames, '跟隨', False))
+        self.tab.window().resize(1600, 900)
+        self.tab.show()
+        self.tab.overlay.repaint()
+        self.app.processEvents()
+        # Only the measured phases carry seconds; the follow-through label is its name.
+        self.assertEqual(len(self.tab.overlay.label_rects), 4)
+
+    def test_side_scale_comes_from_the_recording_then_the_venue(self):
+        with patch.object(self.module, 'side_cm_per_px', return_value=.2):
+            self.assertEqual(self.tab._apply_side_scale({'pitch_hand': 'right', 'side_cm_per_px': .31}), .31)
+            self.assertEqual(self.tab.image_drawer_2.cm_per_px, .31)
+            self.assertEqual(self.tab.pose_analyzer_2.cm_per_px, .31)
+            self.assertIsNone(self.tab.image_drawer.cm_per_px)  # front camera has no scale
+            # Saved for the other hand, or never saved: this venue's setting.
+            self.assertEqual(self.tab._apply_side_scale({'pitch_hand': 'left', 'side_cm_per_px': .31}), .2)
+            self.assertEqual(self.tab._apply_side_scale({'pitch_hand': 'right'}), .2)
+        with patch.object(self.module, 'side_cm_per_px', return_value=None):
+            self.assertIsNone(self.tab._apply_side_scale({}))
+        self.assertIn('側面距離', self.tab.ui.FC_label.toolTip())
 
     def test_old_rule_results_are_redetected(self):
         payload = {'video_name': 'CF_test', 'video_name_2': 'CS_test',

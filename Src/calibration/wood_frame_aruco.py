@@ -8,6 +8,84 @@ import cv2
 import numpy as np
 
 
+# Without a clear white margin the decoded corners can sit 10-40 px off the real
+# black border while the ID still decodes. On simulated NCKU views, rejecting
+# sides that are more than 2 px from the measured border edge caught 40 of 41
+# corners that were > 3 px off, and flagged 2% of the correct ones.
+MAX_EDGE_OFFSET_PX = 2.0
+MIN_EDGE_COVERAGE = 0.6
+_OUTWARD = np.float32([[0, -1], [1, 0], [0, 1], [-1, 0]])   # top, right, bottom, left
+
+
+def _sample(gray, points):
+    points = np.asarray(points, np.float32).reshape(-1, 1, 2)
+    return cv2.remap(gray, points[..., 0], points[..., 1], cv2.INTER_LINEAR,
+                     borderMode=cv2.BORDER_REPLICATE).ravel()
+
+
+def _marker_cells(dictionary, ident):
+    """True for white cells, black border included, one entry per cell."""
+    cells = dictionary.markerSize + 2
+    aruco = cv2.aruco
+    draw = getattr(aruco, "generateImageMarker", None) or aruco.drawMarker
+    return draw(dictionary, ident, cells, borderBits=1) > 127
+
+
+def border_edge_offsets(gray, corners, dictionary, ident):
+    """For each side, how far the real black-border edge is from the detected one.
+
+    Returns [(coverage, offsets_px), ...] for top/right/bottom/left in canonical
+    marker order. Each side is probed with short profiles across it; an offset
+    is NaN where the border has no clear step to something brighter outside
+    (no white margin). Positive offsets mean the real edge lies further out.
+    """
+    corners = np.asarray(corners, np.float32).reshape(4, 2)
+    gray = gray.astype(np.float32)
+    white = _marker_cells(dictionary, ident)
+    cells = white.shape[0]
+    square = np.float32([[0, 0], [cells, 0], [cells, cells], [0, cells]])
+    H = cv2.getPerspectiveTransform(square, corners)
+    centres = np.float32([[c + .5, r + .5] for r in range(cells) for c in range(cells)])
+    values = _sample(gray, cv2.perspectiveTransform(centres[:, None], H))
+    contrast = np.median(values[white.ravel()]) - np.median(values[~white.ravel()])
+    sides = []
+    for side in range(4):
+        start, end = square[side], square[(side + 1) % 4]
+        px_per_cell = float(np.linalg.norm(corners[(side + 1) % 4] - corners[side])) / cells
+        # Reach at least 4 px each way but stay inside the one-cell black border.
+        reach = float(np.clip(4. / max(px_per_cell, 1e-6), .35, .75))
+        steps = np.arange(-reach, reach + 1e-6, .25 / max(px_per_cell, 1e-6))
+        offsets = []
+        for t in np.linspace(.75, cells - .75, 11) / cells:
+            base = start + (end - start) * t
+            profile = np.mean([
+                _sample(gray, cv2.perspectiveTransform(
+                    (base + (end - start) / cells * along + _OUTWARD[side] * steps[:, None])[:, None]
+                    .astype(np.float32), H))
+                for along in (-.12, 0., .12)], axis=0)
+            k = max(2, len(profile) // 5)
+            inside, outside = profile[:k].mean(), profile[-k:].mean()
+            if not contrast > 0 or outside - inside < .2 * contrast:
+                offsets.append(np.nan)
+                continue
+            darkness = np.clip((outside - profile) / (outside - inside), 0., 1.)
+            # An ideal step at e gives a dark run of length reach + e.
+            offsets.append((darkness.sum() * (steps[1] - steps[0]) - reach) * px_per_cell)
+        offsets = np.asarray(offsets)
+        sides.append((float(np.isfinite(offsets).mean()), offsets))
+    return sides
+
+
+def corner_check(gray, corners, dictionary, ident):
+    """("ok" | "no_margin" | "misaligned", worst side offset in px)."""
+    worst = 0.
+    for coverage, offsets in border_edge_offsets(gray, corners, dictionary, ident):
+        if coverage < MIN_EDGE_COVERAGE:
+            return "no_margin", None
+        worst = max(worst, float(np.nanmax(np.abs(offsets))))
+    return ("ok" if worst <= MAX_EDGE_OFFSET_PX else "misaligned"), worst
+
+
 def marker_config(target):
     config = target.get("aruco")
     if not isinstance(config, dict) or config.get("corner_basis") != "marker_black_border":
@@ -44,7 +122,10 @@ def detect_frame_markers(image, target, roles=("cf", "cs")):
 
     Missing, occluded, or duplicate expected IDs produce no points for that
     face. Other visible markers never substitute for an expected marker.
-    Legacy targets without ArUco metadata remain manual-only.
+    A decoded marker whose sides do not sit on its black border (no white
+    margin, glare, too small) is not used either; its corners are kept under
+    "rejected_points" for review. Legacy targets without ArUco metadata remain
+    manual-only.
     """
     config, dictionary = marker_config(target)
     if not roles or any(role not in ("cf", "cs") for role in roles):
@@ -78,7 +159,18 @@ def detect_frame_markers(image, target, roles=("cf", "cs")):
             xy = np.asarray(corners[matches[0]], float).reshape(4, 2)
             size = np.array([gray.shape[1], gray.shape[0]])
             if np.isfinite(xy).all() and np.all(xy >= 0) and np.all(xy < size):
-                result.update(points=dict(zip(entry["point_ids_in_canonical_order"], xy.tolist())),
-                              status="detected", note="已辨識 ID {}；請核對角點疊圖。".format(ident))
+                points = dict(zip(entry["point_ids_in_canonical_order"], xy.tolist()))
+                check, offset = corner_check(gray, xy, dictionary, ident)
+                if check == "ok":
+                    result.update(points=points, status="detected", edge_offset_px=round(offset, 2),
+                                  note="已辨識 ID {}；請核對角點疊圖。".format(ident))
+                elif check == "no_margin":
+                    result.update(rejected_points=points, status="no_margin",
+                                  note="ID {} 的黑框外沒有清楚的白色留白，角點不可靠；"
+                                       "請讓黑框外露出白邊後補拍，或手動標記。".format(ident))
+                else:
+                    result.update(rejected_points=points, status="misaligned", edge_offset_px=round(offset, 2),
+                                  note="ID {} 的角點偏離黑框邊緣 {:.1f} px（反光、模糊或標記太小），"
+                                       "請補拍或手動標記。".format(ident, offset))
         results[role] = result
     return results

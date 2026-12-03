@@ -2,6 +2,7 @@ import os
 import json
 import logging
 import threading
+import time
 from collections import deque
 
 import cv2
@@ -16,6 +17,69 @@ from Src.paths import CAMERA_CONFIG_DIR, UI_DIR
 #   {"front": "25462483", "side": "25462481"}
 # 存在時優先採用，避免為了換相機而修改程式碼。
 CAMERA_SN_CONFIG = str(UI_DIR / "camera_serials.json")
+
+# 自動錄影：一直保留最近 540 幀原始畫面（180 fps 約 3 秒、約 2.2 GB），偵測到投完一球時
+# 往回取這 540 幀，再多錄 60 幀（約 0.33 秒），每球固定 600 幀。
+PRE_TRIGGER_FRAMES = 540
+POST_TRIGGER_FRAMES = 60
+PITCH_CLIP_FRAMES = PRE_TRIGGER_FRAMES + POST_TRIGGER_FRAMES
+# 手動錄影只往回帶 135 幀（約 0.75 秒）
+MANUAL_PRE_FRAMES = 135
+
+
+class RawFrameBuffer:
+    """最近的原始幀（含擷取時間）；錄影時先複製尾端幾幀，之後每一幀都接上去。
+
+    擷取執行緒呼叫 add，介面執行緒呼叫 start／stop，以鎖保護。時間用 perf_counter，
+    wall_time 換算成電腦時間（time.time 在 Windows 上解析度不夠算幀率）。
+    """
+
+    def __init__(self, size=PRE_TRIGGER_FRAMES, clock=time.perf_counter):
+        self._lock = threading.Lock()
+        self._clock = clock
+        self._wall_offset = time.time() - clock()
+        self.recent = deque(maxlen=size)
+        self.record = None
+        self.limit = None
+
+    def add(self, pair):
+        stamped = (self._clock(), pair)
+        with self._lock:
+            self.recent.append(stamped)
+            if self.record is not None and (self.limit is None or len(self.record) < self.limit):
+                self.record.append(stamped)
+
+    def start(self, pre_frames, limit=None):
+        """開始錄：帶入最近 pre_frames 幀；limit 為總幀數上限（到了就不再加）。"""
+        with self._lock:
+            self.record = list(self.recent)[-pre_frames:] if pre_frames > 0 else []
+            self.limit = limit
+
+    def __len__(self):
+        with self._lock:
+            return len(self.record) if self.record is not None else 0
+
+    def is_full(self):
+        with self._lock:
+            return self.record is not None and self.limit is not None and len(self.record) >= self.limit
+
+    def first_wall_time(self):
+        """錄影第一幀的電腦時間（time.time 格式）；沒有幀時回傳現在。"""
+        with self._lock:
+            first = self.record[0][0] if self.record else self._clock()
+        return first + self._wall_offset
+
+    def stop(self):
+        """停止錄影，回傳 (幀 list, 擷取時間 list)。"""
+        with self._lock:
+            record, self.record, self.limit = self.record or [], None, None
+        return [pair for _, pair in record], [t for t, _ in record]
+
+    def clear(self):
+        with self._lock:
+            self.recent.clear()
+            self.record, self.limit = None, None
+
 
 # 設定檔不存在且自動偵測失敗時的最後備援（原本寫死的值）
 FALLBACK_SN1 = "25462483"
@@ -166,10 +230,9 @@ class VideoCaptureThread(QThread):
         self.serial_side = SN2
 
         # 錄影一律全幀率：每一幀都複製原始 Bayer（約 2 MB/幀）保留下來；顯示仍每 3 幀送一次。
-        # 預錄長度 135 幀，約 0.75 秒。
+        # 保留最近 PRE_TRIGGER_FRAMES 幀，自動錄影往回取、手動錄影帶入其中的 MANUAL_PRE_FRAMES。
         self.keep_raw = True
-        self.raw_pre_frames = deque(maxlen=135)
-        self.raw_record = None
+        self.raw = RawFrameBuffer(PRE_TRIGGER_FRAMES)
         self._raw_lock = threading.Lock()
         print(f"[VideoCaptureThread] front={SN1}  side={SN2}")
 
@@ -210,20 +273,7 @@ class VideoCaptureThread(QThread):
         with self._raw_lock:
             self.keep_raw = enabled
             if not enabled:
-                self.raw_pre_frames.clear()
-                self.raw_record = None
-
-    def start_raw_record(self):
-        """以目前的預錄幀開始錄影，之後每一幀都會加進回傳的 list"""
-        with self._raw_lock:
-            self.raw_record = list(self.raw_pre_frames)
-            return self.raw_record
-
-    def stop_raw_record(self):
-        """停止加入新幀，回傳已錄下的 list"""
-        with self._raw_lock:
-            record, self.raw_record = self.raw_record, None
-            return record
+                self.raw.clear()
 
     def run(self):
         # import gc
@@ -234,11 +284,7 @@ class VideoCaptureThread(QThread):
                 count += 1  # 先遞增計數
                 if self.keep_raw:
                     # GetNDArray 指向 SDK 的記憶體，必須複製才能保留
-                    pair = (frame1.copy(), frame2.copy())
-                    with self._raw_lock:
-                        self.raw_pre_frames.append(pair)
-                        if self.raw_record is not None:
-                            self.raw_record.append(pair)
+                    self.raw.add((frame1.copy(), frame2.copy()))
                 if count % 3 == 0:
                     # 只在發送時轉換為 BGR，不影響骨架偵測用的原始幀
                     rgb_frame1 = cv2.cvtColor(frame1, cv2.COLOR_BayerBG2BGR)

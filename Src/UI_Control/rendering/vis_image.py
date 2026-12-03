@@ -44,6 +44,8 @@ class ImageDrawer():
         self.region = [(100, 250), (450, 600)]
         self.extension_distance = None  # 儲存出手點距離
         self.stride_distance = None  # 儲存跨步距離
+        # 側面影像每像素在投手平面上的公分數（2D 分頁依場地與左右投設定）；None 時不顯示公分
+        self.cm_per_px = None
 
         self.timer = None
         
@@ -419,8 +421,8 @@ class ImageDrawer():
             
             # 獲取跨步距離
             try:
-                base_x = self._get_baseline_right_ankle_x()
-                stride_distance = self._calculate_stride_distance(frame_num)
+                base_x = self._get_baseline_right_ankle_x(start_frame)
+                stride_distance = self._calculate_stride_distance(frame_num, start_frame)
                 self.stride_distance = stride_distance  # 儲存跨步距離
                 if stride_distance is not None and keypoints is not None:
                     left_ankle = keypoints[self.pitch_joints.ankle]
@@ -511,10 +513,13 @@ class ImageDrawer():
             
             # 獲取手腕速度
             try:
-                row = self.pose_analyzer.analyze_df[self.pose_analyzer.analyze_df['frame_number'] == frame_num]
-                wrist_speed = float(row['wrist_speed_2d'].iloc[0]) if not pd.isna(row['wrist_speed_2d'].iloc[0]) else 0.0                
+                table = self.pose_analyzer.analyze_df
+                row = table[table['frame_number'] == frame_num] if 'frame_number' in table else table
+                value = row['wrist_speed_2d'].iloc[0] if not row.empty else None
+                wrist_speed = float(value) if value is not None and not pd.isna(value) else float('nan')
 
-                if wrist_speed is not None and keypoints is not None:
+                # NaN: no cm/px scale or no previous frame, so no speed to show.
+                if np.isfinite(wrist_speed) and keypoints is not None:
                     # 確保轉換為數字
                     if isinstance(wrist_speed, (list, tuple, np.ndarray)):
                         wrist_speed = float(wrist_speed[0])
@@ -526,10 +531,10 @@ class ImageDrawer():
 
             # 獲取出手點距離
             try:
-                extension_distance = self._calculate_extension_distance(frame_num)
+                extension_distance = self._calculate_extension_distance(frame_num, start_frame)
                 self.extension_distance = extension_distance  # 儲存為實例變數
                 if extension_distance is not None and keypoints is not None:
-                    base_x = self._get_baseline_right_ankle_x()
+                    base_x = self._get_baseline_right_ankle_x(start_frame)
                     if base_x is not None:
                         pts = np.array([
                             (int(base_x), int(keypoints[self.pitch_joints.ankle][1]) - 800),
@@ -617,93 +622,65 @@ class ImageDrawer():
             print(f"Error in _draw_keypoint_trajectory: {e}")
             return img
 
-    def _get_baseline_right_ankle_x(self) -> float:
-        """
-        獲取第1幀右腳踝的x位置作為基準點
-        
-        Returns:
-            float: x位置（像素），若無法計算則返回 None
+    BASELINE_MIN_CONFIDENCE = 0.5
+
+    def _get_baseline_right_ankle_x(self, start_frame=None):
+        """Rear (pivot) ankle x while the pitcher is still on the rubber; None if unknown.
+
+        Taken at the inferred frame nearest to start_frame, the knee-lift peak
+        (preparation frame) that the 2D tab passes in, when the pivot foot stands on
+        the rubber; without it, at the first inferred frame. Frame 1 is not used: the
+        coarse pass of a 180 fps recording never infers it, and a 3 s pre-trigger clip
+        can start before the pitcher is set.
         """
         try:
-            keypoints = self.pose_estimater.getPersonDf(frame_num=1, is_select=True, is_kpt=True)
-            if keypoints is None or len(keypoints) < 17:
+            rows = self.pose_estimater.getPersonDf(is_select=True)
+            if rows is None or rows.empty:
                 return None
-            
-            # 右腳踝索引 16
-            right_ankle = keypoints[self.pitch_joints.rear_ankle][:2]  # 取 (x, y)
-            if right_ankle is None:
+            joint = self.pitch_joints.rear_ankle
+            candidates = []
+            for frame, keypoints in zip(rows['frame_number'], rows['keypoints']):
+                point = np.asarray(keypoints[joint], dtype=float)
+                if (len(point) >= 3 and np.isfinite(point[:3]).all() and point[0] != 0
+                        and point[2] >= self.BASELINE_MIN_CONFIDENCE):
+                    candidates.append((int(frame), float(point[0])))
+            if not candidates:
                 return None
-            
-            return float(right_ankle[0])  # 返回x座標
+            target = min(f for f, _ in candidates) if start_frame is None else int(start_frame)
+            return min(candidates, key=lambda c: (abs(c[0] - target), c[0]))[1]
         except Exception as e:
             print(f"Error getting baseline right ankle x: {e}")
             return None
 
-    def _calculate_stride_distance(self, frame_num: int) -> float:
+    def _distance_from_baseline(self, frame_num, joint, start_frame=None):
+        """Horizontal distance (cm) of a joint at frame_num from the pivot ankle baseline.
+
+        Needs cm_per_px (side camera distance / fx, set by the 2D tab); None without it.
         """
-        計算跨步距離（當前幀左腳踝x位置 - 第1幀右腳踝x位置）
-        
-        Returns:
-            float: 距離（單位：像素），若無法計算則返回 None
-        """
+        if not self.cm_per_px:
+            return None
         try:
-            # 獲取基準點（第1幀右腳踝x位置）
-            baseline_x = self._get_baseline_right_ankle_x()
+            baseline_x = self._get_baseline_right_ankle_x(start_frame)
             if baseline_x is None:
                 return None
-            
-            # 獲取當前幀左腳踝
             keypoints = self.pose_estimater.getPersonDf(frame_num=frame_num, is_select=True, is_kpt=True)
             if keypoints is None or len(keypoints) < 17:
                 return None
-            
-            # 左腳踝索引 15
-            left_ankle = keypoints[self.pitch_joints.ankle][:2]  # 取 (x, y)
-            
-            if left_ankle is None:
+            x = float(keypoints[joint][0])
+            if not np.isfinite(x):
                 return None
-            
-            # 計算跨步距離 = 當前幀左腳踝x - 基準點x
-            distance = abs(left_ankle[0] - baseline_x)
-            # return float(distance * 0.278) # 6mm 鏡頭
-            # return float(distance * 0.36) # 8mm 鏡頭
-            return float(distance * 0.224) # 8mm 鏡頭
+            return abs(x - baseline_x) * float(self.cm_per_px)
         except Exception as e:
-            print(f"Error calculating stride distance: {e}")
+            print(f"Error calculating distance from the pivot ankle: {e}")
             return None
-        
-    def _calculate_extension_distance(self, frame_num: int) -> float:
-        """
-        計算出手點距離（當前幀右手腕x位置 - 第1幀右腳踝x位置）
-        
-        Returns:
-            float: 距離（單位：像素），若無法計算則返回 None
-        """
-        try:
-            # 獲取基準點（第1幀右腳踝x位置）
-            baseline_x = self._get_baseline_right_ankle_x()
-            if baseline_x is None:
-                return None
-            
-            # 獲取當前幀右手腕
-            keypoints = self.pose_estimater.getPersonDf(frame_num=frame_num, is_select=True, is_kpt=True)
-            if keypoints is None or len(keypoints) < 17:
-                return None
-            
-            # 右手腕索引 10
-            right_wrist = keypoints[self.pitch_joints.wrist][:2]  # 取 (x, y)
-            
-            if right_wrist is None:
-                return None
-            
-            # 計算出手點距離 = 當前幀右手腕x - 基準點x
-            distance = abs(right_wrist[0] - baseline_x)
-            # return float(distance * 0.278) # 6mm 鏡頭
-            # return float(distance * 0.36) # 8mm 鏡頭
-            return float(distance * 0.224) # 8mm 鏡頭
-        except Exception as e:
-            print(f"Error calculating extension distance: {e}")
-            return None
+
+    def _calculate_stride_distance(self, frame_num: int, start_frame=None):
+        """跨步距離（公分）：前導腳踝與軸心腳踝基準點的水平距離。"""
+        return self._distance_from_baseline(frame_num, self.pitch_joints.ankle, start_frame)
+
+    def _calculate_extension_distance(self, frame_num: int, start_frame=None):
+        """出手點距離（公分）：投球手腕與軸心腳踝基準點的水平距離。"""
+        return self._distance_from_baseline(frame_num, self.pitch_joints.wrist, start_frame)
 
     def drawCountdown(self, img:np.ndarray,countdown_time:int):
         height, width, _ = img.shape

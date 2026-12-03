@@ -134,32 +134,69 @@ def detect_pitch_events(person_df, fps=60., throwing_hand='right', through_frame
     return _detect_arrays(frames, points, fps, throwing_hand)
 
 
+def _clean_fps(fps):
+    try:
+        fps = float(fps or 60)
+    except (ValueError, TypeError):
+        return 60.
+    return max(fps, 1.) if np.isfinite(fps) else 60.
+
+
+def _leg_length(p, valid, joints):
+    """Median lead-leg length (hip-knee + knee-ankle) in pixels; None without one."""
+    hip, knee, ankle = joints.hip, joints.knee, joints.ankle
+    leg_ok = valid[:, [hip, knee, ankle]].all(axis=1)
+    lengths = np.linalg.norm(p[:, hip, :2] - p[:, knee, :2], axis=1) + np.linalg.norm(p[:, knee, :2] - p[:, ankle, :2], axis=1)
+    lengths = lengths[leg_ok & (lengths > 1)]
+    return float(np.median(lengths)) if len(lengths) else None
+
+
+def _knee_lift_peak(frames, p, valid, joints, leg, limit, reach):
+    """Highest lead-knee lift in [limit - reach, limit), or anywhere when limit is None."""
+    lift = p[:, joints.hip, 1] - p[:, joints.knee, 1]
+    raised = valid[:, [joints.hip, joints.knee]].all(axis=1) & (lift > -.2 * leg)
+    scope = raised & ((frames < limit) & (frames >= limit - reach) if limit is not None else True)
+    if scope.any():
+        return int(frames[int(np.argmax(np.where(scope, lift, -np.inf)))])
+    return None
+
+
+def knee_lift_peak(person_df, fps=60., throwing_hand='right', before_frame=None, person_id=None):
+    """Preparation frame for a given FC: the highest knee lift within 2 s before it.
+
+    The 2D tab uses this when FC is labelled by hand, so the stride phase starts
+    from a knee lift before that FC rather than before the automatic one.
+    """
+    frames, p, _ = _PoseSequence(person_df, person_id).prefix(None)
+    if not len(frames):
+        return None
+    fps = _clean_fps(fps)
+    joints = pitch_joints(throwing_hand)
+    valid = np.isfinite(p).all(axis=2) & (p[:, :, 2] >= .6)
+    leg = _leg_length(p, valid, joints)
+    if leg is None:
+        return None
+    return _knee_lift_peak(frames, p, valid, joints, leg, before_frame,
+                           max(1, int(round(2.0 * fps))))
+
+
 def _detect_arrays(frames, p, fps, throwing_hand):
     result = PitchEvents()
     if not len(frames):
         return result
-    try:
-        fps = float(fps or 60)
-    except (ValueError, TypeError):
-        fps = 60.
-    fps = max(fps, 1.) if np.isfinite(fps) else 60.
+    fps = _clean_fps(fps)
 
     def span(seconds):
         return max(1, int(round(seconds * fps)))
 
     joints = pitch_joints(throwing_hand)
-    hip, knee, ankle, rear = joints.hip, joints.knee, joints.ankle, joints.rear_ankle
+    ankle, rear = joints.ankle, joints.rear_ankle
     shoulder, elbow, wrist = joints.shoulder, joints.elbow, joints.wrist
     foot = list(joints.foot)
     valid = np.isfinite(p).all(axis=2) & (p[:, :, 2] >= .6)
-    leg_ok = valid[:, [hip, knee, ankle]].all(axis=1)
-    lengths = np.linalg.norm(p[:, hip, :2] - p[:, knee, :2], axis=1) + np.linalg.norm(p[:, knee, :2] - p[:, ankle, :2], axis=1)
-    lengths = lengths[leg_ok & (lengths > 1)]
-    if not len(lengths):
+    leg = _leg_length(p, valid, joints)
+    if leg is None:
         return result
-    leg = float(np.median(lengths))
-    lift = p[:, hip, 1] - p[:, knee, 1]
-    raised = valid[:, [hip, knee]].all(axis=1) & (lift > -.2 * leg)
 
     # 1) Release: wrist speed peak with the hand high and the feet in a stride.
     speeds = np.full(len(frames), np.nan)
@@ -240,7 +277,5 @@ def _detect_arrays(frames, p, fps, throwing_hand):
     # global maximum, which a later step or follow-through can win.
     limit = result.fc if result.fc is not None else result.br
     reach = span(2.0) if result.fc is not None else span(2.5)
-    scope = raised & ((frames < limit) & (frames >= limit - reach) if limit is not None else True)
-    if scope.any():
-        result.preparation = int(frames[int(np.argmax(np.where(scope, lift, -np.inf)))])
+    result.preparation = _knee_lift_peak(frames, p, valid, joints, leg, limit, reach)
     return result
