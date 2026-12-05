@@ -135,7 +135,8 @@ if errorlevel 1 (
 python -c "import torch, mmcv, mmdet, mmpose, mmyolo, mmpretrain; print('torch', torch.__version__, 'CUDA', torch.cuda.is_available(), 'mmcv', mmcv.__version__)" || goto :fail
 python -c "import PySpin; print('PySpin OK')" || echo [WARNING] PySpin cannot be imported: install Spinnaker 4.0.0.116 (README step 5).
 python -c "import pypinyin; print('pypinyin OK')" || echo [WARNING] pypinyin missing: English names must be typed by hand.
-for %%f in (epoch_210.pth yolo26m.pt) do (
+REM The pose model and the default person detector (YOLOv8-s, see Src\pose\person_detector.py).
+for %%f in (epoch_210.pth yolov8_s_syncbn_fast_8xb16-500e_coco_20230117_180101-5aa5f0f1.pth) do (
     if not exist "Db\pretrain\%%f" echo [WARNING] Missing model weight Db\pretrain\%%f
 )
 if "%MODE%"=="verify" goto :done
