@@ -18,6 +18,9 @@ REM A successful install writes environment\install_state.txt: the environment f
 REM MD5 of this file and of the two package lists in environment\. When one of them changes
 REM (for example after git pull) or the environment folder is gone, --ensure installs again.
 REM
+REM Db\pretrain\yolo26m.pt, the default person detector, is downloaded when it is missing (also
+REM without the install package); the other model weights come from the package.
+REM
 REM Still done by hand (needs administrator rights and a reboot): the Spinnaker 4.0.0.116
 REM installers in 01_Spinnaker_4.0.0.116 (README step 5a-b).
 setlocal
@@ -120,6 +123,7 @@ for %%w in ("%PKG%\01_Spinnaker_4.0.0.116\spinnaker_python-4.0.0.116-cp38-*.whl"
 if not defined FOUND_WHEEL echo [WARNING] spinnaker_python-4.0.0.116 cp38 wheel not found in the package.
 
 :verify_step
+if not exist "Db\pretrain\yolo26m.pt" call :download_detector
 echo.
 echo === 6/6 check ===
 goto :test_env
@@ -135,8 +139,8 @@ if errorlevel 1 (
 python -c "import torch, mmcv, mmdet, mmpose, mmyolo, mmpretrain; print('torch', torch.__version__, 'CUDA', torch.cuda.is_available(), 'mmcv', mmcv.__version__)" || goto :fail
 python -c "import PySpin; print('PySpin OK')" || echo [WARNING] PySpin cannot be imported: install Spinnaker 4.0.0.116 (README step 5).
 python -c "import pypinyin; print('pypinyin OK')" || echo [WARNING] pypinyin missing: English names must be typed by hand.
-REM The pose model and the default person detector (YOLOv8-s, see Src\pose\person_detector.py).
-for %%f in (epoch_210.pth yolov8_s_syncbn_fast_8xb16-500e_coco_20230117_180101-5aa5f0f1.pth) do (
+REM The pose model and the default person detector (YOLO26m, see Src\pose\person_detector.py).
+for %%f in (epoch_210.pth yolo26m.pt) do (
     if not exist "Db\pretrain\%%f" echo [WARNING] Missing model weight Db\pretrain\%%f
 )
 if "%MODE%"=="verify" goto :done
@@ -163,6 +167,15 @@ echo [FAILED] Installation stopped. See the messages above, and docs\DEVELOPMENT
 echo          "known environment problems".
 if not "%MODE%"=="verify" pause
 exit /b 1
+
+:download_detector
+REM yolo26m.pt is not in every install package; ultralytics fetches it from its GitHub release.
+echo.
+echo Downloading the default person detector Db\pretrain\yolo26m.pt ...
+if not exist "Db\pretrain" mkdir "Db\pretrain"
+python -c "from ultralytics.utils.downloads import attempt_download_asset as get; get('Db/pretrain/yolo26m.pt')"
+if not exist "Db\pretrain\yolo26m.pt" echo [WARNING] Download failed. Until Db\pretrain\yolo26m.pt exists the program uses YOLOv8-s.
+exit /b 0
 
 :state
 REM Sets STATE to the MD5 of this file and of the two package lists.

@@ -13,7 +13,16 @@
 
 **更新時間**：2026-11-15
 
-> 以下兩段是同學 ChocoLa-1484 在 update 分支寫的交接（2026-12-03～12-05），在 PR #7 合併之後。
+> 以下三段是同學 ChocoLa-1484 在 update 分支寫的交接（2026-12-03～12-05），在 PR #7 合併之後。
+
+**人物偵測器預設改回 YOLO26m（2026-12-05，使用者決定）**
+- 使用者要求預設改回 YOLO26m，上游也一起使用，取代 PR #7 合併時「維持 YOLOv8s」的決定。
+- 改了這些地方：
+  - `person_detector.DEFAULT_DETECTOR = 'yolo26m'`。
+  - 鎖定檔加回 `ultralytics==8.4.202`、`ultralytics-thop==2.2.5`。
+  - install.bat 在 `Db\pretrain\yolo26m.pt` 不存在時，用 ultralytics 從 GitHub release v8.4.0 下載。實測下載的檔案與本機原有的 MD5 相同。install.bat 的權重檢查也改成 yolo26m.pt。
+- 沒指定偵測器、但缺 yolo26m.pt 或 ultralytics 時，程式改用 YOLOv8s 並印出提示，避免沒網路的電腦開不了分析。有用參數或 `PITCH_DETECTOR` 指定時不會改用。
+- 仍未在實驗室主機比較 YOLO26m 與 YOLOv8s 的骨架與關鍵幀差異。
 
 **start.bat 自動安裝（2026-12-05）**
 - 使用者要求雙擊 start.bat 時自動安裝套件。三個啟動檔隱藏視窗前先跑 `install.bat --ensure`：比對 `environment/install_state.txt`（不進 git）記下的 install.bat、requirements-lock.txt、conda_explicit.txt 的 MD5 與環境資料夾，沒變就直接啟動（約 0.2 s），否則在同一視窗完整安裝，成功才寫狀態檔。另有 `--check`（只回報）。
@@ -26,7 +35,7 @@
 - 同學 ChocoLa-1484 的 PR #7（12 個 commit，基於當時 main，無舊歷史、無衝突）：FLIR 1–5 台獨立預覽、左右投相機設定、木框 ArUco 與形狀校正、棋盤預設 8×7／100 mm、骨架效能與 UI 主題、YOLO26 偵測器選項、bat 隱藏視窗並寫 `Db\Logs`、GH3 YAML 高度 1084→1080。
 - 合併時調整：(1) 不收 45 MB 簡報 `docs/Proj_Sports_Bullpen_..._楊乃諺.pptx`（公開 repo，原檔仍在 PR 分支）；(2) 新文件併入既有文件：`FIRST_SITE_CALIBRATION.md` → CALIBRATION.md 第 9 節，`FLIR_PREVIEW.md`、`PERFORMANCE_UI_20261030.md` → DEVELOPMENT.md 最後兩節；(3) 本區塊順序還原，PR 刪掉的 PR #6 紀錄補回；(4) **人物偵測器預設維持 YOLOv8s**（使用者選擇），YOLO26 為選用，`ultralytics` 不放進鎖定檔（維持與實驗室環境一致），README 寫明另外安裝方式。
 - 驗證（2026-11-15，使用者筆電）：此機沒有 Pitcher 環境與 Db，改用版本相近的 `Skeleton` 環境（Python 3.8.20、torch 2.0.1+cu118、mmpose 1.3.1；無 mmyolo），PySpin 用只供測試的假模組（此機 SDK 為 4.2，沒有 cp38 wheel）。逐檔獨立程序：main 基準 24 檔 218 項全過；合併後 30 檔 293 項全過（`test_video_3d_replay` 跳過 1 項，main 相同）。`test_pitch_hand_ui` 當時需要 `Db\Record` 存在（暫建空資料夾測完已刪除），已由 P1-013 修正；修正後不建 Db，30 檔 294 項全過。
-- **待辦**：實驗室主機（Pitcher 環境、真 PySpin）再跑一次全部測試並開主程式；YAML 1080 之後的新錄影與 1080 內參尺寸一致，舊 1084 錄影仍需對應舊內參；YOLO26 與 YOLOv8s 實機比較後再決定是否換預設。
+- **待辦**：實驗室主機（Pitcher 環境、真 PySpin）再跑一次全部測試並開主程式；YAML 1080 之後的新錄影與 1080 內參尺寸一致，舊 1084 錄影仍需對應舊內參；YOLO26 與 YOLOv8s 實機比較後再決定是否換預設（2026-12-05 使用者已決定改回 YOLO26m，見上方）。
 
 > 以下到 PR #6 紀錄之前，是同學在 PR #7 中寫的交接原文（2026-10-28～11-05），文件連結已改為合併後的位置。
 

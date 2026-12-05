@@ -41,7 +41,7 @@ CUDA Toolkit 不必另外安裝：PyTorch 與 mmcv 使用的是自帶 CUDA 11.8 
 2. 安裝鎖定版本的 pip 套件與 `cython_bbox`。
 3. 安裝三個 OpenMMLab 子專案。
 4. 安裝 `pypinyin`，讓選手名冊能把中文名自動轉成英文名字。
-5. 把模型權重複製到 `Db\pretrain\`（只複製較新的檔案）。
+5. 把模型權重複製到 `Db\pretrain\`（只複製較新的檔案）。沒有預設人物偵測器 `yolo26m.pt` 時，會自動下載。
 6. 安裝 PySpin，最後檢查環境是否可用。
 
 全部完成會顯示 `torch 2.0.1+cu118 CUDA True mmcv 2.0.1`，並把這次安裝的環境位置和套件清單的雜湊值記在 `environment\install_state.txt`（不進 git），啟動時就是比對這個檔案。缺 PySpin 或模型權重只會顯示警告，不會擋住啟動；之後把安裝包拖到 `install.bat` 上補裝即可。
@@ -62,25 +62,24 @@ CUDA Toolkit 不必另外安裝：PyTorch 與 mmcv 使用的是自帶 CUDA 11.8 
 git clone https://github.com/ZhengMo1220/Pitch-Skeleton-User-Interface.git
 ```
 
-把安裝包 `02_模型權重_Db_pretrain\` 裡的 `.pth` 檔全部複製到 `Db\pretrain\`：
+把安裝包 `02_模型權重_Db_pretrain\` 裡的權重檔全部複製到 `Db\pretrain\`：
 
 ```
 Db\pretrain\
 ├─ epoch_210.pth                                                   ← 骨架模型（程式預設使用）
-├─ yolov8_s_syncbn_fast_8xb16-500e_coco_20230117_180101-5aa5f0f1.pth ← 人物偵測（程式預設使用）
+├─ yolo26m.pt                                                      ← 人物偵測（程式預設使用）
+├─ yolov8_s_syncbn_fast_8xb16-500e_coco_20230117_180101-5aa5f0f1.pth ← 人物偵測（舊預設，備用）
 └─ 其他 .pth（備用模型）
 ```
 
-人物偵測器預設為 YOLOv8s。另可試用 YOLO26（`yolo26m`／`yolo26l`／`yolo26x`），尚未與 YOLOv8s 實機比較，**不在安裝包與鎖定檔中**，需要時另外安裝：
+人物偵測器預設為 YOLO26m，所需的 `ultralytics` 套件已在鎖定檔中。安裝包裡沒有 `yolo26m.pt` 時，`install.bat` 會自動下載。手動安裝的話，等第 3 節裝好套件後，在專案資料夾執行：
 
 ```
 conda activate Pitcher
-pip install --no-deps ultralytics==8.4.202 ultralytics-thop==2.2.5
-cd Db\pretrain
-python -c "from ultralytics import YOLO; YOLO('yolo26m.pt')"
+python -c "from ultralytics.utils.downloads import attempt_download_asset as get; get('Db/pretrain/yolo26m.pt')"
 ```
 
-再於啟動前設定環境變數，例如 `set PITCH_DETECTOR=yolo26m`；對照表在 `Src/pose/person_detector.py`。
+缺 `yolo26m.pt` 或 `ultralytics` 時，程式會改用 YOLOv8s，並在記錄裡提示。要固定使用某個偵測器，在啟動前設定環境變數，例如 `set PITCH_DETECTOR=yolov8s`。也可以設成 `yolo26l` 或 `yolo26x`，但權重要自己放進 `Db\pretrain\`。對照表在 `Src/pose/person_detector.py`。
 
 ### 2. 建立 conda 環境
 

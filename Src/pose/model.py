@@ -21,7 +21,7 @@ except (ImportError, ModuleNotFoundError):
 
 class Model(object):
     def __init__(self, detector=None):
-        """detector: key of person_detector.DETECTORS (default yolov8s, or $PITCH_DETECTOR)."""
+        """detector: key of person_detector.DETECTORS (default yolo26m, or $PITCH_DETECTOR)."""
         self.detect_args = self.setDetectParser()
         self.pose_args = self.setPoseParser()
         self.tracker_args = self.setTrackerParser()

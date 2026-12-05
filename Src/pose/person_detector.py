@@ -3,19 +3,24 @@
 Two backends produce the same output, ``(bboxes_xyxy, scores)`` for class
 person, so the pitcher selector and ViTPose stay unchanged:
 
-* ``ultralytics``: YOLO26 ``.pt`` weights (optional; needs the ultralytics package).
-* ``mmdet``: the original mmyolo YOLOv8-s config + checkpoint (default).
+* ``ultralytics``: YOLO26 ``.pt`` weights (default ``yolo26m``; install.bat
+  downloads ``Db/pretrain/yolo26m.pt`` when it is missing).
+* ``mmdet``: the original mmyolo YOLOv8-s config + checkpoint.
 
 Choose with ``Model(detector=...)`` or the ``PITCH_DETECTOR`` environment
-variable; values are the keys of ``DETECTORS``.
+variable; values are the keys of ``DETECTORS``. When neither is given and the
+default cannot run here (no weights or no ultralytics package), YOLOv8-s is
+used instead and a warning is printed.
 """
+import importlib.util
 import os
 
 import numpy as np
 
 from Src.paths import DB_DIR, SRC_DIR
 
-DEFAULT_DETECTOR = 'yolov8s'
+DEFAULT_DETECTOR = 'yolo26m'
+FALLBACK_DETECTOR = 'yolov8s'
 DETECTORS = {
     'yolo26m': {'backend': 'ultralytics', 'weights': DB_DIR / 'pretrain/yolo26m.pt'},
     'yolo26l': {'backend': 'ultralytics', 'weights': DB_DIR / 'pretrain/yolo26l.pt'},
@@ -26,13 +31,28 @@ DETECTORS = {
 }
 
 
+def runnable(spec):
+    """Weights present and, for YOLO26, the ultralytics package installed."""
+    if spec['backend'] == 'ultralytics' and importlib.util.find_spec('ultralytics') is None:
+        return False
+    return os.path.isfile(spec['weights'])
+
+
 def resolve_detector(name=None):
-    name = (name or os.environ.get('PITCH_DETECTOR') or DEFAULT_DETECTOR).strip().lower()
+    requested = name or os.environ.get('PITCH_DETECTOR')
+    name = (requested or DEFAULT_DETECTOR).strip().lower()
     if name not in DETECTORS:
         raise ValueError('未知的人物偵測器 {!r}，可用：{}'.format(name, ', '.join(DETECTORS)))
     spec = DETECTORS[name]
+    if not requested and not runnable(spec) and runnable(DETECTORS[FALLBACK_DETECTOR]):
+        print('[person_detector] 預設偵測器 {} 無法使用（缺 {} 或 ultralytics 套件），改用 {}；'
+              '執行 install.bat 會安裝套件並下載權重。'.format(name, spec['weights'], FALLBACK_DETECTOR),
+              flush=True)
+        name = FALLBACK_DETECTOR
+        spec = DETECTORS[name]
     if not os.path.isfile(spec['weights']):
-        raise FileNotFoundError('找不到偵測器權重：{}（請放到 Db\\pretrain\\）'.format(spec['weights']))
+        raise FileNotFoundError('找不到偵測器權重：{}（請放到 Db\\pretrain\\；yolo26m.pt 可執行 install.bat '
+                                '自動下載）'.format(spec['weights']))
     return name, spec
 
 
