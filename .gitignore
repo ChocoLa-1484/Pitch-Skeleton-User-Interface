@@ -189,3 +189,4 @@ Src/UI_Control/forms/video_ui_compare_ui.py
 docs/**
 !docs/**/
 !docs/**/*.md
+environment/install_state.txt

@@ -13,6 +13,15 @@
 
 **更新時間**：2026-11-15
 
+> 以下兩段是同學 ChocoLa-1484 在 update 分支寫的交接（2026-12-03～12-05），在 PR #7 合併之後。
+
+**start.bat 自動安裝（2026-12-05）**
+- 使用者要求雙擊 start.bat 時自動安裝套件。三個啟動檔隱藏視窗前先跑 `install.bat --ensure`：比對 `environment/install_state.txt`（不進 git）記下的 install.bat、requirements-lock.txt、conda_explicit.txt 的 MD5 與環境資料夾，沒變就直接啟動（約 0.2 s），否則在同一視窗完整安裝，成功才寫狀態檔。另有 `--check`（只回報）。
+- 順便修正既有問題：專案路徑含括號且旁邊有 Pitcher_* 安裝包時，install.bat 的括號區塊會語法錯誤。
+- 以假的 conda／python.exe 沙盒驗證 24 項（首次建立、未變跳過、鎖定檔或 install.bat 變更重裝、匯入失敗不寫狀態、環境刪除重建、start.bat 先裝再隱藏啟動），一般路徑與含空白括號路徑都通過。未在使用者的 Pitcher 環境實跑：本機 kwarray、ninja、protobuf、timm、tzdata、wcwidth 比鎖定檔新一個小版號，第一次 start.bat 會照鎖定檔降版。
+
+**木框 ArUco 角點檢查（2026-12-03）**
+- 自動偵測原本就有（拍照、匯入、重新偵測按鈕、幾何視窗）。以 NCKU 內參合成影像模擬發現：黑框外沒有白邊時 ID 仍能解碼，但角點偏 7–25 px 並被當成已辨識。`wood_frame_aruco.corner_check` 沿四邊量明暗交界，沒有白邊（no_margin）或偏離 > 2 px（misaligned）就不填點、提示補拍或手動標記，角點存 `rejected_points`。模擬中擋下 40/41 個偏差 > 3 px 的角點，誤擋約 2%。尚無實拍木框照片可驗證。
 **【PR #7 合併（2026-11-15，使用者同意）】**
 - 同學 ChocoLa-1484 的 PR #7（12 個 commit，基於當時 main，無舊歷史、無衝突）：FLIR 1–5 台獨立預覽、左右投相機設定、木框 ArUco 與形狀校正、棋盤預設 8×7／100 mm、骨架效能與 UI 主題、YOLO26 偵測器選項、bat 隱藏視窗並寫 `Db\Logs`、GH3 YAML 高度 1084→1080。
 - 合併時調整：(1) 不收 45 MB 簡報 `docs/Proj_Sports_Bullpen_..._楊乃諺.pptx`（公開 repo，原檔仍在 PR 分支）；(2) 新文件併入既有文件：`FIRST_SITE_CALIBRATION.md` → CALIBRATION.md 第 9 節，`FLIR_PREVIEW.md`、`PERFORMANCE_UI_20261030.md` → DEVELOPMENT.md 最後兩節；(3) 本區塊順序還原，PR 刪掉的 PR #6 紀錄補回；(4) **人物偵測器預設維持 YOLOv8s**（使用者選擇），YOLO26 為選用，`ultralytics` 不放進鎖定檔（維持與實驗室環境一致），README 寫明另外安裝方式。

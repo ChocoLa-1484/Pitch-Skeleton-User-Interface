@@ -7,12 +7,47 @@ REM   install.bat "<package folder>"   also copy model weights to Db\pretrain an
 REM                                    (the unzipped Pitcher install package; you can also drag
 REM                                    the folder onto this file). A package folder named
 REM                                    Pitcher_* next to this project is found automatically.
+REM   install.bat --ensure             install only when needed, and do not pause when it worked.
+REM                                    start.bat, start_calibrate.bat and start_flir_preview.bat
+REM                                    run this before every start.
+REM   install.bat --check              exit code 0 if the environment is installed from the
+REM                                    current package lists, 1 if not; installs nothing
 REM   install.bat --verify             only check that the environment works
+REM
+REM A successful install writes environment\install_state.txt: the environment folder and the
+REM MD5 of this file and of the two package lists in environment\. When one of them changes
+REM (for example after git pull) or the environment folder is gone, --ensure installs again.
 REM
 REM Still done by hand (needs administrator rights and a reboot): the Spinnaker 4.0.0.116
 REM installers in 01_Spinnaker_4.0.0.116 (README step 5a-b).
 setlocal
 cd /d "%~dp0"
+set "STATE_FILE=environment\install_state.txt"
+
+set "MODE=install"
+set "PKG=%~1"
+for %%m in (verify ensure check) do if /i "%~1"=="--%%m" (
+    set "MODE=%%m"
+    set "PKG="
+)
+
+if "%MODE%"=="check" (
+    call :up_to_date
+    if errorlevel 1 (
+        echo The Pitcher environment needs installing.
+        exit /b 1
+    )
+    echo The Pitcher environment is up to date.
+    exit /b 0
+)
+if "%MODE%"=="ensure" (
+    call :up_to_date
+    if not errorlevel 1 exit /b 0
+    echo.
+    echo The Pitcher packages are not installed yet, or the package lists changed since the last
+    echo install. Installing them first; the program starts by itself when this is done.
+    set "MODE=auto"
+)
 
 set "CONDA_ACTIVATE="
 for %%p in ("%USERPROFILE%\anaconda3" "%USERPROFILE%\miniconda3" "%ProgramData%\anaconda3" "%ProgramData%\miniconda3" "%LOCALAPPDATA%\anaconda3") do (
@@ -23,16 +58,13 @@ if not defined CONDA_ACTIVATE (
     goto :fail
 )
 
-if /i "%~1"=="--verify" goto :verify
+if "%MODE%"=="verify" goto :verify
 
-set "PKG=%~1"
 if not defined PKG for /d %%d in ("%~dp0..\Pitcher_*") do (
     if exist "%%~d\01_Spinnaker_4.0.0.116" set "PKG=%%~fd"
 )
-if defined PKG if not exist "%PKG%\" (
-    echo [ERROR] Install package folder not found: %PKG%
-    goto :fail
-)
+REM Paths may contain parentheses: never expand them inside a parenthesised block.
+if defined PKG if not exist "%PKG%\" goto :no_package
 
 echo.
 echo === 1/6 conda environment "Pitcher" ===
@@ -66,8 +98,9 @@ python -m pip install --no-deps "pypinyin>=0.44" || echo [WARNING] pypinyin not 
 echo.
 echo === 5/6 install package: model weights and PySpin ===
 if not defined PKG (
-    echo [SKIP] No install package given. Drag the unzipped Pitcher install package onto
-    echo        install.bat to copy the model weights and install PySpin.
+    echo [SKIP] No install package found. Put the unzipped Pitcher_* install package next to
+    echo        this project, or drag it onto install.bat, to copy the model weights and
+    echo        install PySpin.
     goto :verify_step
 )
 echo Package: %PKG%
@@ -89,7 +122,7 @@ if not defined FOUND_WHEEL echo [WARNING] spinnaker_python-4.0.0.116 cp38 wheel 
 :verify_step
 echo.
 echo === 6/6 check ===
-goto :check
+goto :test_env
 
 :verify
 call "%CONDA_ACTIVATE%" Pitcher >nul 2>&1
@@ -98,22 +131,61 @@ if errorlevel 1 (
     goto :fail
 )
 
-:check
+:test_env
 python -c "import torch, mmcv, mmdet, mmpose, mmyolo, mmpretrain; print('torch', torch.__version__, 'CUDA', torch.cuda.is_available(), 'mmcv', mmcv.__version__)" || goto :fail
 python -c "import PySpin; print('PySpin OK')" || echo [WARNING] PySpin cannot be imported: install Spinnaker 4.0.0.116 (README step 5).
 python -c "import pypinyin; print('pypinyin OK')" || echo [WARNING] pypinyin missing: English names must be typed by hand.
 for %%f in (epoch_210.pth yolo26m.pt) do (
     if not exist "Db\pretrain\%%f" echo [WARNING] Missing model weight Db\pretrain\%%f
 )
+if "%MODE%"=="verify" goto :done
+REM Remember what was installed, so the launchers skip the install until something changes.
+call :state
+> "%STATE_FILE%" echo state=%STATE%
+>> "%STATE_FILE%" echo prefix=%CONDA_PREFIX%
+
+:done
 echo.
 echo Done. Expected: torch 2.0.1+cu118 CUDA True mmcv 2.0.1
-echo Start the program with start.bat.
-if /i not "%~1"=="--verify" pause
+if "%MODE%"=="install" (
+    echo Start the program with start.bat.
+    pause
+)
 exit /b 0
+
+:no_package
+echo [ERROR] Install package folder not found: %PKG%
 
 :fail
 echo.
 echo [FAILED] Installation stopped. See the messages above, and docs\DEVELOPMENT.md
 echo          "known environment problems".
-if /i not "%~1"=="--verify" pause
+if not "%MODE%"=="verify" pause
 exit /b 1
+
+:state
+REM Sets STATE to the MD5 of this file and of the two package lists.
+setlocal EnableDelayedExpansion
+set "S="
+for %%f in (install.bat environment\requirements-lock.txt environment\conda_explicit.txt) do (
+    set "H=missing"
+    if exist "%%f" for /f "delims=" %%h in ('certutil -hashfile "%%f" MD5 ^| findstr /r /x /c:"[0-9a-fA-F ]*"') do set "H=%%h"
+    set "S=!S!!H: =!-"
+)
+endlocal & set "STATE=%S%"
+exit /b 0
+
+:up_to_date
+REM Exit code 0 when the last successful install used the current files and its
+REM environment folder still exists.
+call :state
+set "OLD_STATE="
+set "OLD_PREFIX="
+if not exist "%STATE_FILE%" exit /b 1
+for /f "usebackq tokens=1,* delims==" %%a in ("%STATE_FILE%") do (
+    if "%%a"=="state" set "OLD_STATE=%%b"
+    if "%%a"=="prefix" set "OLD_PREFIX=%%b"
+)
+if not "%OLD_STATE%"=="%STATE%" exit /b 1
+if not exist "%OLD_PREFIX%\python.exe" exit /b 1
+exit /b 0

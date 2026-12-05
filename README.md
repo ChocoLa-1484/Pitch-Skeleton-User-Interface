@@ -23,15 +23,19 @@
 
 CUDA Toolkit 不必另外安裝：PyTorch 與 mmcv 使用的是自帶 CUDA 11.8 的預編譯版本。
 
-### 一鍵安裝（`install.bat`）
+### 自動安裝：雙擊 `start.bat`
 
 裝好 Anaconda、Build Tools，並 `git clone` 取得程式碼後：
 
-1. 解壓縮 `Pitcher_筆電安裝包.zip`。
+1. 把 `Pitcher_筆電安裝包.zip` 解壓縮到**專案資料夾旁邊**，保留 `Pitcher_` 開頭的資料夾名稱，例如 `C:\Workspace\Pitch-Skeleton-User-Interface` 旁邊放 `C:\Workspace\Pitcher_筆電安裝包`。
 2. 依第 5 節 a、b，以系統管理員身分安裝 Spinnaker 並**重新開機**。這一步需要管理員權限和重開機，無法自動完成。
-3. 把解壓縮後的安裝包資料夾**拖曳到專案根目錄的 `install.bat` 上**。也可以直接雙擊 `install.bat`：放在專案旁邊、名稱為 `Pitcher_*` 的安裝包資料夾會自動找到。
+3. 雙擊專案根目錄的 `start.bat`。第一次啟動時，命令視窗會先自動安裝全部套件，裝完直接開啟主程式。建立環境要下載數 GB，可能需要數十分鐘；安裝失敗時視窗會停在出錯的步驟。
 
-`install.bat` 會依序：
+之後每次啟動只會花不到一秒，檢查環境是否已照目前的套件清單裝好；已裝好就直接開程式。`git pull` 後如果 `install.bat` 或 `environment\` 裡的套件清單有變，或 Pitcher 環境被刪掉，下次啟動會自動重裝。`start_calibrate.bat`、`start_flir_preview.bat` 也一樣。
+
+安裝包放在別的地方時，把安裝包資料夾**拖曳到 `install.bat` 上**手動安裝一次即可，之後再用 `start.bat` 啟動。
+
+安裝流程（`install.bat`）會依序：
 
 1. 建立 `Pitcher` 環境。已存在就沿用，所以可以重複執行來修復環境。
 2. 安裝鎖定版本的 pip 套件與 `cython_bbox`。
@@ -40,7 +44,15 @@ CUDA Toolkit 不必另外安裝：PyTorch 與 mmcv 使用的是自帶 CUDA 11.8 
 5. 把模型權重複製到 `Db\pretrain\`（只複製較新的檔案）。
 6. 安裝 PySpin，最後檢查環境是否可用。
 
-全部完成會顯示 `torch 2.0.1+cu118 CUDA True mmcv 2.0.1`；失敗時會停在出錯的步驟。只想檢查環境時，在命令列執行 `install.bat --verify`。
+全部完成會顯示 `torch 2.0.1+cu118 CUDA True mmcv 2.0.1`，並把這次安裝的環境位置和套件清單的雜湊值記在 `environment\install_state.txt`（不進 git），啟動時就是比對這個檔案。缺 PySpin 或模型權重只會顯示警告，不會擋住啟動；之後把安裝包拖到 `install.bat` 上補裝即可。
+
+| 指令 | 用途 |
+|---|---|
+| `install.bat` | 安裝或修復環境，完成後停住讓你看結果 |
+| `install.bat "<安裝包資料夾>"` | 同上，並從指定的安裝包複製模型權重、安裝 PySpin |
+| `install.bat --ensure` | 啟動檔使用：需要時才安裝，成功不停住 |
+| `install.bat --check` | 只檢查是否需要安裝（結束碼 0＝已是最新、1＝需要安裝），不安裝任何東西 |
+| `install.bat --verify` | 只測試環境能否匯入 torch、mmcv、mmpose 等套件 |
 
 想手動安裝或排查問題時，照下面第 1–6 節逐步執行，內容與 `install.bat` 相同。
 
@@ -150,7 +162,7 @@ conda activate Pitcher
 python Src/UI_Control/main.py
 ```
 
-也可以直接雙擊專案根目錄的 `start.bat`，它會自動啟動 Pitcher 環境並切換到正確目錄。`start.bat`、`start_calibrate.bat`、`start_flir_preview.bat` 雙擊後黑色命令視窗只閃一下就隱藏；程式輸出寫到 `Db\Logs\<bat 名稱>.log`（每次啟動覆蓋），程式無法啟動或異常結束時會跳出訊息視窗，告知 log 位置。
+也可以直接雙擊專案根目錄的 `start.bat`，它會自動啟動 Pitcher 環境並切換到正確目錄；環境還沒裝或套件清單有變時，會先自動安裝（見〈安裝〉）。`start.bat`、`start_calibrate.bat`、`start_flir_preview.bat` 不需要安裝時，雙擊後黑色命令視窗只閃一下就隱藏；程式輸出寫到 `Db\Logs\<bat 名稱>.log`（每次啟動覆蓋），程式無法啟動或異常結束時會跳出訊息視窗，告知 log 位置。
 
 | 分頁 | 用途 |
 |---|---|
@@ -220,9 +232,9 @@ Db\                      ← 不在 git 裡
 │       └─ calibration*.json          錄影當下的校正值（有哪種校正就存哪種）
 ├─ ManualRecord\         「2D 相機」分頁手動錄影（<日期_時分>\CF_*.mp4、CS_*.mp4）
 └─ Rapsodo\              Rapsodo 平板擷取與 OCR 輸出
-install.bat              一鍵安裝 Pitcher 環境（見〈安裝〉）
+install.bat              安裝 Pitcher 環境；start*.bat 啟動時會自動呼叫（見〈安裝〉）
 start*.bat               雙擊啟動主程式、校正中心、FLIR 預覽
-environment\             環境版本鎖定檔
+environment\             環境版本鎖定檔；install_state.txt 記錄上次安裝（不進 git）
 Src\UI_Control\          主程式視窗
 Src\calibration\         校正工具（校正中心、木框、雙棒；chessboard_cross：棋盤格；roma：RoMa 外參）
 docs\                    開發文件

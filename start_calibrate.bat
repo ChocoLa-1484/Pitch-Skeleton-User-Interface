@@ -5,6 +5,10 @@ REM The console window hides itself: output goes to Db\Logs\start_calibrate.log,
 REM message box appears if the program cannot start or exits with an error.
 
 if /i not "%~1"=="--hidden" (
+    REM First start, or install.bat / environment\ changed, e.g. after git pull: install the
+    REM packages in this window first. When nothing changed this takes well under a second.
+    call "%~dp0install.bat" --ensure
+    if errorlevel 1 exit /b 1
     powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -Command "Start-Process -FilePath '%~f0' -ArgumentList '--hidden' -WindowStyle Hidden"
     exit /b
 )

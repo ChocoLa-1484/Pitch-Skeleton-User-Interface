@@ -273,6 +273,8 @@ python Src/tools/measure_stride_pnp.py
 python Src/tools/measure_stride_8point.py
 ```
 
+三個啟動檔（`start.bat`、`start_calibrate.bat`、`start_flir_preview.bat`）隱藏視窗前都會先執行 `install.bat --ensure`：比對 `environment\install_state.txt` 記下的 `install.bat`、`requirements-lock.txt`、`conda_explicit.txt` 的 MD5（用 `certutil` 計算）與環境資料夾。三者都沒變、環境還在就直接啟動，約 0.2 秒；否則在同一個視窗跑完整安裝，成功後才寫入新的狀態檔。改了任何一個檔案，所有電腦下次啟動都會重裝，所以改套件請直接改鎖定檔，不要只在自己的環境 `pip install`。安裝只在匯入 torch／mmcv／mmdet／mmpose／mmyolo／mmpretrain 失敗時算失敗；缺 PySpin、pypinyin 或模型權重只警告。批次檔裡的路徑可能含括號，展開路徑的 `echo` 不要放在 `( … )` 區塊內，否則專案放在像 `D:\Pitch (copy)` 的資料夾會語法錯誤。
+
 也支援 `python -m Src.UI_Control.main` 等模組入口。舊棋盤 CLI 路徑已搬移，請更新 IDE 的啟動設定；倉庫內的 imports、命令提示與文件已改用新位置。內部使用 `Src.*` 完整匯入，避免與第三方的 `utils`、`models` 混用。`main.py` 保持先載入 Qt／vispy 與模型，再載入攝影機 SDK 的順序，避免 Windows DLL 衝突。
 
 ### 曝光、焦距與顏色
@@ -316,7 +318,7 @@ conda run -n Pitcher --no-capture-output python -m unittest Src.UI_Control.tests
 
 > 原為 `FLIR_PREVIEW.md`（PR #7，作者 ChocoLa-1484），合併時併入本文件，內容未改寫。
 
-雙擊專案根目錄的 `start_flir_preview.bat`，或在專案根目錄執行：
+雙擊專案根目錄的 `start_flir_preview.bat`（還沒裝 Pitcher 環境或套件清單有變時，會先自動安裝，見 [README〈安裝〉](../README.md)），或在專案根目錄執行：
 
 ```bat
 conda activate Pitcher
