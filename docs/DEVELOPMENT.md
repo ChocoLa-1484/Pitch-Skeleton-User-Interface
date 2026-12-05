@@ -273,7 +273,13 @@ python Src/tools/measure_stride_pnp.py
 python Src/tools/measure_stride_8point.py
 ```
 
-三個啟動檔（`start.bat`、`start_calibrate.bat`、`start_flir_preview.bat`）隱藏視窗前都會先執行 `install.bat --ensure`：比對 `environment\install_state.txt` 記下的 `install.bat`、`requirements-lock.txt`、`conda_explicit.txt` 的 MD5（用 `certutil` 計算）與環境資料夾。三者都沒變、環境還在就直接啟動，約 0.2 秒；否則在同一個視窗跑完整安裝，成功後才寫入新的狀態檔。改了任何一個檔案，所有電腦下次啟動都會重裝，所以改套件請直接改鎖定檔，不要只在自己的環境 `pip install`。安裝只在匯入 torch／mmcv／mmdet／mmpose／mmyolo／mmpretrain 失敗時算失敗；缺 PySpin、pypinyin 或模型權重只警告。批次檔裡的路徑可能含括號，展開路徑的 `echo` 不要放在 `( … )` 區塊內，否則專案放在像 `D:\Pitch (copy)` 的資料夾會語法錯誤。
+三個啟動檔（`start.bat`、`start_calibrate.bat`、`start_flir_preview.bat`）隱藏視窗前都會先執行 `install.bat --ensure`：比對 `environment\install_state.txt` 記下的 `install.bat`、`requirements-lock.txt`、`conda_explicit.txt` 的 MD5（用 `certutil` 計算）與環境資料夾。三者都沒變、環境還在就直接啟動，約 0.2 秒；否則在同一個視窗跑完整安裝，成功後才寫入新的狀態檔。改了任何一個檔案，所有電腦下次啟動都會重裝，所以改套件請直接改鎖定檔，不要只在自己的環境 `pip install`。安裝只在匯入 torch／mmcv／mmdet／mmpose／mmyolo／mmpretrain 失敗時算失敗；缺 PySpin、pypinyin 或模型權重只警告。
+
+專案旁邊沒有解壓縮的 `Pitcher_*` 安裝包、又缺 `Db\pretrain\epoch_210.pth` 或 PySpin 時，`install.bat` 會執行 `Src\tools\fetch_install_package.py`：依 `environment\install_package.txt` 的雲端連結用 gdown 下載安裝包，比對大小與 SHA-256，解壓縮到專案旁邊、以 zip 檔名命名的資料夾，之後就和手動解壓縮的安裝包一樣處理。下載中斷時，下次會從 `.part` 檔接續。下載失敗而仍缺骨架模型時，不寫入狀態檔，下次啟動會再試；連結還沒設定時直接略過。
+
+換新的安裝包時：zip 裡的檔案放在最上層，至少要有 `01_Spinnaker_4.0.0.116\`。上傳到雲端硬碟並設成「知道連結的任何人」可檢視，再把該檔案的分享連結、zip 檔名、大小（位元組）與 SHA-256 寫進 `environment\install_package.txt`。`epoch_210.pth` 放訓練存下的原檔（1.18 GB，含 optimizer 狀態，可接續訓練）。推論只需要 `state_dict` 與 `meta`（344 MB），但使用者決定保留原檔。
+
+批次檔裡的路徑可能含括號，展開路徑的 `echo` 不要放在 `( … )` 區塊內，否則專案放在像 `D:\Pitch (copy)` 的資料夾會語法錯誤。
 
 也支援 `python -m Src.UI_Control.main` 等模組入口。舊棋盤 CLI 路徑已搬移，請更新 IDE 的啟動設定；倉庫內的 imports、命令提示與文件已改用新位置。內部使用 `Src.*` 完整匯入，避免與第三方的 `utils`、`models` 混用。`main.py` 保持先載入 Qt／vispy 與模型，再載入攝影機 SDK 的順序，避免 Windows DLL 衝突。
 

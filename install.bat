@@ -18,8 +18,11 @@ REM A successful install writes environment\install_state.txt: the environment f
 REM MD5 of this file and of the two package lists in environment\. When one of them changes
 REM (for example after git pull) or the environment folder is gone, --ensure installs again.
 REM
-REM Db\pretrain\yolo26m.pt, the default person detector, is downloaded when it is missing (also
-REM without the install package); the other model weights come from the package.
+REM Without an unzipped Pitcher_* package next to the project, the package itself (model weights
+REM and the Spinnaker installers) is downloaded from the Google Drive link in
+REM environment\install_package.txt when Db\pretrain\epoch_210.pth or PySpin is missing, and
+REM unzipped next to the project. Db\pretrain\yolo26m.pt, the default person detector, is also
+REM downloaded on its own when it is still missing.
 REM
 REM Still done by hand (needs administrator rights and a reboot): the Spinnaker 4.0.0.116
 REM installers in 01_Spinnaker_4.0.0.116 (README step 5a-b).
@@ -100,6 +103,11 @@ python -m pip install --no-deps "pypinyin>=0.44" || echo [WARNING] pypinyin not 
 
 echo.
 echo === 5/6 install package: model weights and PySpin ===
+if not defined PKG call :fetch_package
+if not defined PKG if not defined NEED_PACKAGE (
+    echo The model weights and PySpin are already installed: no install package needed.
+    goto :verify_step
+)
 if not defined PKG (
     echo [SKIP] No install package found. Put the unzipped Pitcher_* install package next to
     echo        this project, or drag it onto install.bat, to copy the model weights and
@@ -144,6 +152,11 @@ for %%f in (epoch_210.pth yolo26m.pt) do (
     if not exist "Db\pretrain\%%f" echo [WARNING] Missing model weight Db\pretrain\%%f
 )
 if "%MODE%"=="verify" goto :done
+if defined RETRY_NEXT_START (
+    echo [WARNING] The pose model Db\pretrain\epoch_210.pth is still missing: the next start
+    echo           runs the install again and retries the download.
+    goto :done
+)
 REM Remember what was installed, so the launchers skip the install until something changes.
 call :state
 > "%STATE_FILE%" echo state=%STATE%
@@ -167,6 +180,26 @@ echo [FAILED] Installation stopped. See the messages above, and docs\DEVELOPMENT
 echo          "known environment problems".
 if not "%MODE%"=="verify" pause
 exit /b 1
+
+:fetch_package
+REM No unzipped Pitcher_* folder next to the project. When the pose model or PySpin is missing,
+REM download the install package from the link in environment\install_package.txt and unzip it
+REM next to the project, then look for the Pitcher_* folder again.
+set "NEED_PACKAGE="
+if not exist "Db\pretrain\epoch_210.pth" set "NEED_PACKAGE=1"
+python -m pip show spinnaker-python >nul 2>&1 || set "NEED_PACKAGE=1"
+if not defined NEED_PACKAGE exit /b 0
+python Src\tools\fetch_install_package.py
+REM Exit code 2: no link configured yet, nothing to retry.
+if errorlevel 2 exit /b 0
+if errorlevel 1 (
+    if not exist "Db\pretrain\epoch_210.pth" set "RETRY_NEXT_START=1"
+    exit /b 0
+)
+for /d %%d in ("..\Pitcher_*") do (
+    if exist "%%~d\01_Spinnaker_4.0.0.116" set "PKG=%%~fd"
+)
+exit /b 0
 
 :download_detector
 REM yolo26m.pt is not in every install package; ultralytics fetches it from its GitHub release.

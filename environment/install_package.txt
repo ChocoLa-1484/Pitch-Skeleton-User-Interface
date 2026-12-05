@@ -1,0 +1,9 @@
+# Install package on Google Drive: model weights and the Spinnaker SDK 4.0.0.116 installers.
+# install.bat downloads it (Src\tools\fetch_install_package.py) when Db\pretrain\epoch_210.pth or
+# PySpin is missing and no unzipped Pitcher_* folder is next to the project, and unzips it there.
+# The file must be shared as "Anyone with the link". After uploading a new package, update all
+# four values: the file's share link, the zip name, its size in bytes and its SHA-256.
+url=https://drive.google.com/file/d/1GrrHSHjA5Kr_JK4-HoRQ3q5z9PkIpPyB/view?usp=sharing
+name=Pitcher_安裝包_20261205.zip
+size=1266674588
+sha256=d8adf55db79253e973939e4c4b6785d9bbeba0f16da7078b89ebee70247c2fa5

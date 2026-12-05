@@ -13,7 +13,29 @@
 
 **更新時間**：2026-11-15
 
-> 以下三段是同學 ChocoLa-1484 在 update 分支寫的交接（2026-12-03～12-05），在 PR #7 合併之後。
+> 以下四段是同學 ChocoLa-1484 在 update 分支寫的交接（2026-12-03～12-05），在 PR #7 合併之後。
+
+**新安裝包與自動下載（2026-12-05，使用者決定）**
+- 使用者決定：所有電腦仍下載含 Spinnaker 的完整安裝包，不拆成兩份；雲端改成「知道連結的任何人」可下載。
+- 新安裝包 `Pitcher_安裝包_20261205.zip`，1.27 GB，SHA-256 `d8adf55d…2fa5`。檔案放在 zip 最上層，共三部分：
+  - `安裝順序.txt`。
+  - `01_Spinnaker_4.0.0.116\`：學姊整理的 5 個安裝檔加 cp38 wheel，來源是 `D:\學姊東東\Spinnaker_4.0.0.116_Install`，wheel 的 SHA-256 與本機已安裝的相同。
+  - `02_模型權重_Db_pretrain\`：
+    - `epoch_210.pth`：使用者決定放 1.18 GB 原檔（含 688 MB AdamW optimizer 狀態，可接續訓練）。只留 `state_dict` 與 `meta` 可縮到 344 MB，mmpose 載入後 151 個張量逐位元相同，但不採用。
+    - `yolo26m.pt`。
+    - `yolov8_s`。
+- 用 Windows 檔案總管的 zip 處理（等同「解壓縮全部」）解開，中文檔名正確，9 個檔案與來源逐一比對 SHA-256 相同。
+- 拿掉的權重：yolov7_x、yolov8_x、mot17_sbs_S50（ReID 沒啟用，程式也不從 `Db\pretrain` 讀它）。拿掉的 Spinnaker 檔案：VCRedist、說明文件、範例、GigE。
+- `install.bat` 第 5 步：專案旁沒有 `Pitcher_*` 資料夾、又缺 `epoch_210.pth` 或 PySpin 時，執行 `Src/tools/fetch_install_package.py`。
+  - 它依 `environment/install_package.txt` 用 gdown 下載，比對大小與 SHA-256，解壓縮到專案旁。
+  - 下載失敗且缺骨架模型時不寫狀態檔，下次啟動重試；連結未設定（exit 2）時略過。
+- 驗證：
+  - 單元測試 8 項。
+  - 真實 zip 走完下載後流程（下載以複製代替）。
+  - 假 conda/python 沙盒 37 項，含中文資料夾名，以及含空白與括號的路徑。
+- **待辦**：
+  - 已完成：使用者上傳並設定分享，連結已填進 `install_package.txt`，README 的雲端連結也改指向該檔案；實際用 gdown 下載 1.27 GB、比對 SHA-256、解壓縮成功（2026-12-05）。
+  - 雲端資料夾裡的舊 3 GB 安裝包是否移除，由使用者決定；新安裝包已含同一個 1.18 GB `epoch_210.pth`。
 
 **人物偵測器預設改回 YOLO26m（2026-12-05，使用者決定）**
 - 使用者要求預設改回 YOLO26m，上游也一起使用，取代 PR #7 合併時「維持 YOLOv8s」的決定。

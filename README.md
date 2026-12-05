@@ -19,7 +19,7 @@
 | 作業系統 | Windows 10/11 64-bit |
 | 顯示卡 | NVIDIA，驅動版本 **≥ 520**（需支援 CUDA 11.8）。實驗室為 RTX 4090／驅動 560.94。**RTX 50 系列不支援**此環境 |
 | 軟體 | [Anaconda](https://www.anaconda.com/download)、[Git](https://git-scm.com/)、[Visual Studio 2022 Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/)（勾選「使用 C++ 的桌面開發」，部分套件需現場編譯） |
-| 不在 git 裡的檔案 | **模型權重**與 **Spinnaker SDK** 打包為 `Pitcher_筆電安裝包.zip`（約 3 GB），從[雲端硬碟](https://drive.google.com/drive/folders/118_mVMTLW6fZl6LcJljtjAKD-0s6X4_6?usp=sharing)下載（需維護者授權）。解壓縮後內含 `安裝順序.txt`、`01_Spinnaker_4.0.0.116\`、`02_模型權重_Db_pretrain\` |
+| 不在 git 裡的檔案 | **模型權重**與 **Spinnaker SDK** 打包為 `Pitcher_安裝包_20261205.zip`（約 1.3 GB），放在[雲端硬碟](https://drive.google.com/file/d/1GrrHSHjA5Kr_JK4-HoRQ3q5z9PkIpPyB/view?usp=sharing)，知道連結的人都能下載。解壓縮後內含 `安裝順序.txt`、`01_Spinnaker_4.0.0.116\`、`02_模型權重_Db_pretrain\`。`start.bat` 第一次啟動時會自動下載 |
 
 CUDA Toolkit 不必另外安裝：PyTorch 與 mmcv 使用的是自帶 CUDA 11.8 的預編譯版本。
 
@@ -27,9 +27,10 @@ CUDA Toolkit 不必另外安裝：PyTorch 與 mmcv 使用的是自帶 CUDA 11.8 
 
 裝好 Anaconda、Build Tools，並 `git clone` 取得程式碼後：
 
-1. 把 `Pitcher_筆電安裝包.zip` 解壓縮到**專案資料夾旁邊**，保留 `Pitcher_` 開頭的資料夾名稱，例如 `C:\Workspace\Pitch-Skeleton-User-Interface` 旁邊放 `C:\Workspace\Pitcher_筆電安裝包`。
-2. 依第 5 節 a、b，以系統管理員身分安裝 Spinnaker 並**重新開機**。這一步需要管理員權限和重開機，無法自動完成。
-3. 雙擊專案根目錄的 `start.bat`。第一次啟動時，命令視窗會先自動安裝全部套件，裝完直接開啟主程式。建立環境要下載數 GB，可能需要數十分鐘；安裝失敗時視窗會停在出錯的步驟。
+1. 雙擊專案根目錄的 `start.bat`。第一次啟動時，命令視窗會先自動安裝全部套件。專案旁邊沒有安裝包時，會從雲端下載 `Pitcher_安裝包_20261205.zip`，解壓縮到**專案資料夾旁邊**（例如 `C:\Workspace\Pitch-Skeleton-User-Interface` 旁邊的 `C:\Workspace\Pitcher_安裝包_20261205`），再複製模型權重、安裝 PySpin。裝完直接開啟主程式。建立環境要下載數 GB，可能需要數十分鐘；安裝失敗時視窗會停在出錯的步驟。
+2. 依第 5 節 a、b，以系統管理員身分安裝安裝包裡的 Spinnaker，並**重新開機**。這一步需要管理員權限和重開機，無法自動完成；裝好之前程式可以開，但不能用相機。
+
+也可以先自己從雲端下載安裝包，解壓縮到專案資料夾旁邊並保留 `Pitcher_` 開頭的資料夾名稱，先裝 Spinnaker 再雙擊 `start.bat`，就不會再下載一次。下載失敗（例如沒有網路）而缺骨架模型時，下次啟動會再試。安裝包的雲端連結、大小與 SHA-256 記在 `environment\install_package.txt`，換新安裝包時要一起更新。
 
 之後每次啟動只會花不到一秒，檢查環境是否已照目前的套件清單裝好；已裝好就直接開程式。`git pull` 後如果 `install.bat` 或 `environment\` 裡的套件清單有變，或 Pitcher 環境被刪掉，下次啟動會自動重裝。`start_calibrate.bat`、`start_flir_preview.bat` 也一樣。
 
@@ -41,10 +42,10 @@ CUDA Toolkit 不必另外安裝：PyTorch 與 mmcv 使用的是自帶 CUDA 11.8 
 2. 安裝鎖定版本的 pip 套件與 `cython_bbox`。
 3. 安裝三個 OpenMMLab 子專案。
 4. 安裝 `pypinyin`，讓選手名冊能把中文名自動轉成英文名字。
-5. 把模型權重複製到 `Db\pretrain\`（只複製較新的檔案）。沒有預設人物偵測器 `yolo26m.pt` 時，會自動下載。
+5. 專案旁邊沒有安裝包、又缺骨架模型或 PySpin 時，從雲端下載安裝包並解壓縮到專案旁邊。接著把模型權重複製到 `Db\pretrain\`（只複製較新的檔案）；仍沒有預設人物偵測器 `yolo26m.pt` 時，會另外下載。
 6. 安裝 PySpin，最後檢查環境是否可用。
 
-全部完成會顯示 `torch 2.0.1+cu118 CUDA True mmcv 2.0.1`，並把這次安裝的環境位置和套件清單的雜湊值記在 `environment\install_state.txt`（不進 git），啟動時就是比對這個檔案。缺 PySpin 或模型權重只會顯示警告，不會擋住啟動；之後把安裝包拖到 `install.bat` 上補裝即可。
+全部完成會顯示 `torch 2.0.1+cu118 CUDA True mmcv 2.0.1`，並把這次安裝的環境位置和套件清單的雜湊值記在 `environment\install_state.txt`（不進 git），啟動時就是比對這個檔案。缺 PySpin 或模型權重只會顯示警告，不會擋住啟動；之後再執行一次 `install.bat`（會重新下載），或把安裝包拖到 `install.bat` 上補裝即可。
 
 | 指令 | 用途 |
 |---|---|
@@ -62,17 +63,18 @@ CUDA Toolkit 不必另外安裝：PyTorch 與 mmcv 使用的是自帶 CUDA 11.8 
 git clone https://github.com/ZhengMo1220/Pitch-Skeleton-User-Interface.git
 ```
 
-把安裝包 `02_模型權重_Db_pretrain\` 裡的權重檔全部複製到 `Db\pretrain\`：
+從[雲端硬碟](https://drive.google.com/file/d/1GrrHSHjA5Kr_JK4-HoRQ3q5z9PkIpPyB/view?usp=sharing)下載安裝包，把 `02_模型權重_Db_pretrain\` 裡的三個權重檔複製到 `Db\pretrain\`：
 
 ```
 Db\pretrain\
 ├─ epoch_210.pth                                                   ← 骨架模型（程式預設使用）
 ├─ yolo26m.pt                                                      ← 人物偵測（程式預設使用）
-├─ yolov8_s_syncbn_fast_8xb16-500e_coco_20230117_180101-5aa5f0f1.pth ← 人物偵測（舊預設，備用）
-└─ 其他 .pth（備用模型）
+└─ yolov8_s_syncbn_fast_8xb16-500e_coco_20230117_180101-5aa5f0f1.pth ← 人物偵測（備用）
 ```
 
-人物偵測器預設為 YOLO26m，所需的 `ultralytics` 套件已在鎖定檔中。安裝包裡沒有 `yolo26m.pt` 時，`install.bat` 會自動下載。手動安裝的話，等第 3 節裝好套件後，在專案資料夾執行：
+安裝包裡的 `epoch_210.pth`（1.18 GB）是訓練存下的原檔，含 optimizer 狀態，可以接續訓練。舊安裝包另外附的 `yolov7_x`、`yolov8_x`、`mot17_sbs_S50` 等權重，程式都沒有用到。
+
+人物偵測器預設為 YOLO26m，所需的 `ultralytics` 套件已在鎖定檔中。舊安裝包裡沒有 `yolo26m.pt`，`install.bat` 會自動下載。手動安裝的話，等第 3 節裝好套件後，在專案資料夾執行：
 
 ```
 conda activate Pitcher
@@ -120,11 +122,11 @@ cd ..\..
 
 a. 關閉所有相機程式、拔除相機，以系統管理員身分**依序**安裝安裝包 `01_Spinnaker_4.0.0.116\` 內的檔案：
 
-`TeledyneCommonComponentsSetup.exe` → `VCRedist_v140_x64.msi` → `Spinnaker_GenICam_v140_x64.msi` → `Spinnaker_Binaries_v140_x64.msi` → `Spinnaker_GenTL_v140_x64.msi` → `Spinnaker_Drivers_x64.msi`
+`TeledyneCommonComponentsSetup.exe` → `Spinnaker_GenICam_v140_x64.msi` → `Spinnaker_Binaries_v140_x64.msi` → `Spinnaker_GenTL_v140_x64.msi` → `Spinnaker_Drivers_x64.msi`
 
-（若顯示已安裝，選 `Repair` 或略過；詢問是否安裝驅動程式時選允許。安裝包內另有選用的說明文件、Python 範例，以及 GigE 網路相機才需要的 `GigeVisionInterface.exe`，本專案用 USB3 相機不必安裝）
+（若顯示已安裝，選 `Repair` 或略過；詢問是否安裝驅動程式時選允許。舊安裝包另有 `VCRedist_v140_x64.msi`、說明文件、Python 範例和 GigE 網路相機用的 `GigeVisionInterface.exe`，本專案用 USB3 相機都不必安裝；VC++ 執行階段通常已隨 Build Tools 裝好）
 
-b. **重新啟動 Windows**
+b. **重新啟動 Windows**。之後匯入 PySpin 仍出現 `DLL load failed` 時，再安裝 [Microsoft Visual C++ 可轉散發套件](https://aka.ms/vs/17/release/vc_redist.x64.exe)。
 
 c. 安裝 Python 版 SDK：
 

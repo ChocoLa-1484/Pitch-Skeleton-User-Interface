@@ -50,6 +50,7 @@ class ProjectLayoutTests(unittest.TestCase):
             ['Src/tools/measure_stride_pnp.py', '--help'],
             ['Src/tools/measure_stride_8point.py', '--help'],
             ['Src/tools/extract_frame.py', '--help'],
+            ['Src/tools/fetch_install_package.py', '--help'],
             ['Src/UI_Control/main_metric.py', '--help'],
             ['Src/calibration/calibrate_wood_frame.py', '--help'],
             ['Src/calibration/calibrate_two_rods.py', '--help'],
