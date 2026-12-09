@@ -16,8 +16,9 @@ os.environ.setdefault("CONDA_PREFIX", conda_prefix)
 qt_plugin_path = os.path.join(conda_prefix, "Library", "plugins", "platforms")
 if os.path.isdir(qt_plugin_path):
     os.environ["QT_QPA_PLATFORM_PLUGIN_PATH"] = qt_plugin_path
-from PyQt5.QtWidgets import (QApplication, QMainWindow, QComboBox, QGroupBox,
-    QFormLayout, QPushButton, QMessageBox, QLabel)
+from PyQt5.QtCore import QDate, QEvent
+from PyQt5.QtWidgets import (QApplication, QMainWindow, QComboBox, QDateEdit, QGroupBox,
+    QFormLayout, QMessageBox, QLabel)
 
 # vispy 必須在 PySpin 等第三方 DLL 被載入前鎖定 Qt 後端，
 # 否則 PySpin 附帶的 DLL 會與 Qt 的 QtOpenGL 衝突，導致載入失敗。
@@ -34,10 +35,12 @@ from Src.UI_Control.forms.main_window import Ui_MainWindow
 from Src.cameras.pitch_profiles import profile_serials, get_profile
 from Src.calibration import calib_store
 from Src.common.players import VENUES, VENUE_CODES, DEFAULT_VENUE
-from Src.UI_Control.widgets.pitch_camera_settings import (PitchCameraSettingsDialog,
-                                                         PitchCameraAssignmentsPanel)
+from Src.common.error_hook import install_error_hook
+from Src.UI_Control.widgets.pitch_camera_settings import PitchCameraAssignmentsPanel
 from Src.UI_Control.widgets.appearance import configure_high_dpi, style_main_window
 from Src.UI_Control.widgets.player_roster import PlayerSelector
+from Src.UI_Control.widgets.camera_tuning import CameraTuningPage
+from Src.cameras.video_threads import detect_connected_serials
 
 class Main(QMainWindow):
     def __init__(self):
@@ -50,13 +53,39 @@ class Main(QMainWindow):
         self.venue = self._initial_venue()
         calib_store.set_venue(VENUE_CODES[self.venue])
         self.init_tabs()
-        self.camera_tab.configure_settings(self.pitch_tab, self.camera_sources)
+        self.camera_tab.configure_settings(self.pitch_tab)
+        self.configure_camera_tuning()
         self.configure_pitch_hand()
         self.configure_venue()
         self.configure_player()
         style_main_window(self)
         # Sizes depend on the stylesheet's fonts and padding, so align after styling.
         self._align_pitch_camera_rows(self._pitch_hand_form)
+        self._shown_tab = self.ui.Two_d_Tab.currentIndex()
+        self.ui.Two_d_Tab.currentChanged.connect(self._tab_changed)
+
+    def _tab_page(self, index):
+        widget = self.ui.Two_d_Tab.widget(index)
+        return getattr(widget, "page", widget)
+
+    def _tab_changed(self, index):
+        """Leaving a tab closes the cameras it opened, so only the tab in view holds them.
+        A recording is never cut short: the switch is undone with a warning instead."""
+        if getattr(self, "_closing", False):
+            return
+        page = self._tab_page(index)
+        leaving = [tab for tab in (self.camera_tab, self.pitch_tab)
+                   if tab is not page and tab.camera.is_opened]
+        if leaving and self._capture_busy():
+            tabs = self.ui.Two_d_Tab
+            tabs.blockSignals(True)
+            tabs.setCurrentIndex(self._shown_tab)
+            tabs.blockSignals(False)
+            QMessageBox.warning(self, "錄影中", "錄影中請先停止錄影，再切換分頁。")
+            return
+        for tab in leaving:
+            tab.ui.cameraCheckBox.setChecked(False)
+        self._shown_tab = index
 
     def configure_player(self):
         """Player roster selector on the 2D tab, beside the typed English name."""
@@ -94,18 +123,16 @@ class Main(QMainWindow):
         self.pitch_hand_combo.addItem("左投", "left")
         self.pitch_hand_combo.setCurrentIndex(self.pitch_hand_combo.findData(self.pitch_hand))
         form.addRow("投球手別", self.pitch_hand_combo)
-        self.pitch_camera_assignments = PitchCameraAssignmentsPanel(self.can_edit_pitch_profiles)
+        self.pitch_camera_assignments = PitchCameraAssignmentsPanel(
+            self.can_edit_pitch_profiles, detect=detect_connected_serials, can_scan=self._scan_blocked)
         self.pitch_camera_assignments.saved.connect(self._pitch_profiles_saved)
         form.addRow(self.pitch_camera_assignments)
         self._pitch_hand_form = form
-        edit = QPushButton("左右投相機設定（含外參）")
-        form.addRow(edit)
         self.camera_tab.ui.verticalLayout_7.insertWidget(1, group)
         self.pitch_tab.pitch_hand_handler = self.set_pitch_hand
         self.video_tab.pitch_hand_handler = self.set_pitch_hand
         self.pitch_hand_combo.currentIndexChanged.connect(
             lambda: self.set_pitch_hand(self.pitch_hand_combo.currentData()))
-        edit.clicked.connect(self.edit_pitch_profiles)
         self._sync_pitch_hand_controls()
 
     @staticmethod
@@ -126,10 +153,58 @@ class Main(QMainWindow):
         form = self._pitch_hand_form
         form.insertRow(0, "場地", self.venue_combo)
         form.insertRow(1, self.venue_status)
+        # The calibration date: 校正中心 saves intrinsics and extrinsics under it.
+        self.calib_date = QDateEdit()
+        self.calib_date.setCalendarPopup(True)
+        self.calib_date.setDisplayFormat("yyyy/MM/dd")
+        self.calib_date.setDate(QDate.fromString(calib_store.load_main_session()["date"], "yyyyMMdd"))
+        self.calib_date.setToolTip("校正日期：校正中心的內參、外參存到這一天的資料夾。")
+        self.calib_date.dateChanged.connect(self._calib_date_changed)
+        form.insertRow(2, "日期", self.calib_date)
         self.venue_combo.currentIndexChanged.connect(
             lambda: self.set_venue(self.venue_combo.currentData()))
         self.pitch_tab.venue_handler = self.set_venue
         self._sync_venue_controls()
+
+    def _calib_date_changed(self, date):
+        try:
+            calib_store.save_main_session(date=date.toString("yyyyMMdd"))
+        except (OSError, ValueError) as exc:
+            print(f"[Calibration] 無法記住日期：{exc}")
+
+    def changeEvent(self, event):
+        # Back from the calibration center: it shares the venue and date with this window.
+        if event.type() == QEvent.ActivationChange and self.isActiveWindow():
+            self.sync_shared_calibration_settings()
+        super().changeEvent(event)
+
+    def sync_shared_calibration_settings(self):
+        """Follow a venue or date chosen in the calibration center. While recording the venue
+        stays as it is (the next time this window comes to the front it is tried again)."""
+        if getattr(self, "_closing", False) or not hasattr(self, "calib_date"):
+            return
+        try:
+            code = calib_store.load_active_venue()
+            date = calib_store.load_main_session()["date"]
+        except (OSError, ValueError) as exc:
+            print(f"[Calibration] 無法讀取校正中心的設定：{exc}")
+            return
+        names = {c: n for n, c in VENUE_CODES.items()}
+        venue = names.get(code)
+        if venue and venue != self.venue and not self._capture_busy():
+            self.set_venue(venue)
+        shown = QDate.fromString(date, "yyyyMMdd")
+        if shown.isValid() and shown != self.calib_date.date():
+            self.calib_date.blockSignals(True)
+            self.calib_date.setDate(shown)
+            self.calib_date.blockSignals(False)
+
+    def _remember_pitch_hand(self):
+        """校正中心用主程式目前的手別決定 CF／CS 序號。"""
+        try:
+            calib_store.save_main_session(hand=self.pitch_hand)
+        except (OSError, ValueError) as exc:
+            print(f"[Calibration] 無法記住投球手別：{exc}")
 
     def _sync_venue_controls(self):
         self.venue_combo.blockSignals(True)
@@ -201,12 +276,13 @@ class Main(QMainWindow):
         return True
 
     def _align_pitch_camera_rows(self, form):
-        """Give 場地, 投球手別 and the nested CF/CS rows one label column and one box height."""
+        """Give 場地, 日期, 投球手別 and the nested rows one label column and one box height."""
         panel = self.pitch_camera_assignments
-        rows = [(form, self.venue_combo), (form, self.pitch_hand_combo)] + [
+        rows = [(form, self.venue_combo), (form, self.calib_date), (form, self.pitch_hand_combo),
+                (panel.form, panel.hand_status)] + [
             (panel.form, panel.stacks[role]) for role in ("front", "side")]
         labels = [layout.labelForField(field) for layout, field in rows]
-        combos = (self.venue_combo, self.pitch_hand_combo)
+        combos = (self.venue_combo, self.calib_date, self.pitch_hand_combo)
         for widget in [*labels, *combos, *panel.fields.values()]:
             widget.ensurePolished()
         width = max(label.sizeHint().width() for label in labels)
@@ -271,11 +347,18 @@ class Main(QMainWindow):
                 tab.ui.cameraCheckBox.setChecked(False)
             self.pitch_hand = hand
             self._sync_pitch_hand_controls()
+            self._remember_pitch_hand()
             for tab in opened:
                 tab.ui.cameraCheckBox.setChecked(True)
         finally:
             self._changing_pitch_hand = False
         return True
+
+    def _scan_blocked(self):
+        """Listing cameras while they stream could disturb capture; their serials are known anyway."""
+        if any(camera.is_opened for _, camera in self.camera_sources()):
+            return "相機開啟中，關閉相機後再按「偵測相機」。"
+        return ""
 
     def can_edit_pitch_profiles(self):
         if self._capture_busy() or any(camera.is_opened for _, camera in self.camera_sources()):
@@ -287,15 +370,44 @@ class Main(QMainWindow):
         self.video_tab.set_pitch_hand(self.pitch_hand, force=True)
         self._update_venue_status()
 
-    def edit_pitch_profiles(self):
-        if not self.can_edit_pitch_profiles():
-            return
-        if PitchCameraSettingsDialog(self).exec_():
-            self.pitch_camera_assignments.reload()
-            self._pitch_profiles_saved()
-
     def camera_sources(self):
         return [("2D 相機", self.camera_tab.camera), ("2D", self.pitch_tab.camera)]
+
+    def configure_camera_tuning(self):
+        """Camera parameters inside 「相機設定」, the same page as calibrate.py's 「相機參數」 tab:
+        front image left, side image right, settings below each, applied while they change.
+        Leaving a tab closes its cameras, so the page only ever follows this tab's own."""
+        self.tuning_tab = CameraTuningPage(
+            self._tuning_cameras, self._tuning_frames, self._tuning_lock, fps=self._tuning_fps,
+            idle_text="")
+        self.camera_tab.attach_tuning(self.tuning_tab)
+
+    def _live_camera(self):
+        camera = self.camera_tab.camera
+        thread = getattr(camera, "video_thread", None)
+        if camera.is_opened and thread is not None and getattr(thread, "running", False):
+            return camera
+        return None
+
+    def _tuning_cameras(self):
+        camera = self._live_camera()
+        if camera is None:
+            return None, None
+        return (getattr(camera.video_thread, "camera1", None), getattr(camera.video_thread, "camera2", None))
+
+    def _tuning_frames(self):
+        if self._live_camera() is None:
+            return None
+        frames = (self.camera_tab.last_frame_cf, self.camera_tab.last_frame_cs)
+        return frames if all(frame is not None for frame in frames) else None
+
+    def _tuning_fps(self):
+        camera = self._live_camera()
+        rate = getattr(camera.video_thread, "rate", None) if camera is not None else None
+        return rate.value if rate is not None else None
+
+    def _tuning_lock(self):
+        return "錄影中暫停調整，停止錄影後即可使用。" if self._capture_busy() else ""
 
     def closeEvent(self, event):
         # Destroying a combo box removes its items, which moves the current item and emits
@@ -304,8 +416,8 @@ class Main(QMainWindow):
         self.pitch_tab.venue_handler = None
         self.venue_combo.blockSignals(True)
         self.pitch_tab.single_video_scan_running = False
-        self.camera_tab.settings_panel.timer.stop()
-        self.camera_tab.preview_timer.stop()
+        self.tuning_tab.stop()
+        self.pitch_camera_assignments.stop_scan()
         self.camera_tab.timer.stop()
         self.pitch_tab.timer.stop()
         self.video_tab._set_analysis_running(False)
@@ -333,6 +445,7 @@ if __name__ == '__main__':
     # Support launching `python Src/UI_Control/main.py` from the project root.
     os.chdir(os.path.dirname(os.path.abspath(__file__)))
     configure_high_dpi()
+    install_error_hook()
     app = QApplication(sys.argv)
     main_window = Main()
     main_window.show()

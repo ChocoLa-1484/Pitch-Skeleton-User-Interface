@@ -10,6 +10,7 @@ import math
 import os
 from pathlib import Path
 import tempfile
+import time
 
 import yaml
 
@@ -23,6 +24,19 @@ def choose_frame_rate(requested, maximum, fallback=FALLBACK_FPS):
         if rate <= maximum:
             return rate
     return float(math.floor(maximum))
+
+
+def replace_with_retry(source, target, attempts=5, delay_s=0.02):
+    """os.replace that waits out a brief lock: on Windows an antivirus or indexer reading the
+    YAML makes the replace fail for a moment, which would otherwise undo a slider move."""
+    for attempt in range(attempts):
+        try:
+            os.replace(source, target)
+            return
+        except PermissionError:
+            if attempt == attempts - 1:
+                raise
+            time.sleep(delay_s * (attempt + 1))
 
 
 @dataclass
@@ -195,7 +209,7 @@ class CameraSettings:
                                              prefix=path.stem + "_", suffix=".tmp", delete=False) as stream:
                 filename = stream.name
                 yaml.safe_dump(config, stream, allow_unicode=True, sort_keys=False)
-            os.replace(filename, path)
+            replace_with_retry(filename, path)
         finally:
             if filename and os.path.exists(filename):
                 os.unlink(filename)

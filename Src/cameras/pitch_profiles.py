@@ -132,7 +132,7 @@ def profile_serials(hand):
     if profile:
         return profile["front"], profile["side"]
     if hand == "left":
-        raise ValueError("尚未設定左投相機；請到「2D 相機 → 左右投相機設定」填入 CF／CS 序號。")
+        raise ValueError("尚未設定左投相機；請到主程式「相機設定 → 場地與左右投相機」填入 CF／CS 序號。")
     return None
 
 

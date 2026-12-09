@@ -6,6 +6,7 @@ if __package__ in (None, ""):
     _sys.path.insert(0, str(_Path(__file__).resolve().parents[3]))
 
 from PyQt5.QtWidgets import *
+from Src.UI_Control.widgets.toggle_button import replace_checkbox
 from PyQt5.QtGui import QImage, QPixmap
 from PyQt5.QtCore import Qt, QTimer
 import numpy as np
@@ -19,41 +20,31 @@ from Src.UI_Control.forms.camera_ui import Ui_camera_ui
 from datetime import datetime
 from Src.cameras.video_control import Camera
 from Src.cameras.pitch_profiles import save_recording_context
-from Src.UI_Control.widgets.camera_settings import CameraSettingsPanel
 
 class PoseCameraTabControl(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.ui = Ui_camera_ui()
         self.ui.setupUi(self)
+        # 「開啟相機」 is a button: 連接相機, and 中斷相機 while connected.
+        self.ui.cameraCheckBox = replace_checkbox(self.ui.cameraCheckBox)
         # self.model = model
         # self.init_pose_estimater()
         self.initVar()
         self.bindUI()
 
-    def configure_settings(self, pitch_tab, sources):
+    def configure_settings(self, pitch_tab):
         """Keep the live camera controls in one place."""
         self.pitch_tab = pitch_tab
-        self._sharing_pitch_preview = False
         self.ui.settingGroupBox.setTitle("相機與 2D 設定")
         self.ui.settingGroupBox.setMinimumSize(440, 0)
         self.ui.settingGroupBox.setMaximumWidth(480)
         self.ui.displayGroupbox.hide()  # This preview tab has no pose estimator.
-        # The form's "(0, 0) - " placeholder never showed anything useful; the label
-        # only appears while this tab mirrors the 2D tab's cameras.
+        # The form's "(0, 0) - " placeholder never showed anything useful.
         self.ui.ResolutionLabel.clear()
         self.ui.ResolutionLabel.hide()
-        self.ui.CameraSettingGroupBox.setTitle("相機預覽／拍照")
-        for view in (self.ui.FrameView, self.ui.FrameView_2):
-            view.setMinimumSize(280, 240)
-        self.ui.horizontalLayout_2.setStretch(0, 1)
-        self.ui.horizontalLayout_2.setStretch(1, 1)
-
-        # 2D playback speed lives beside the replay list on the 2D tab.
-        hardware = QGroupBox("曝光、調色與鏡頭")
-        self.settings_panel = CameraSettingsPanel(sources, hardware)
-        QVBoxLayout(hardware).addWidget(self.settings_panel)
-        self.ui.verticalLayout_7.insertWidget(1, hardware)
+        self.ui.CameraSettingGroupBox.setTitle("相機開關／拍照／錄影")
+        self._arrange_camera_controls()
 
         # The controls remain usable on laptops without forcing a tall window.
         self.ui.horizontalLayout_4.removeWidget(self.ui.settingGroupBox)
@@ -62,34 +53,54 @@ class PoseCameraTabControl(QWidget):
         scroll.setFrameShape(QFrame.NoFrame)
         scroll.setMinimumWidth(465)
         scroll.setMaximumWidth(505)
+        # A scroll bar that came and went (with the status lines) would shift every field sideways.
+        scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOn)
         scroll.setWidget(self.ui.settingGroupBox)
         self.ui.horizontalLayout_4.addWidget(scroll)
-        self.preview_timer = QTimer(self)
-        self.preview_timer.timeout.connect(self._sync_pitch_preview)
-        self.preview_timer.start(250)
 
-    def _sync_pitch_preview(self):
-        # Reuse the displayed scenes, without consuming the analysis camera's
-        # frame queues. Settings remain visible beside the active live preview.
-        shared = self.pitch_tab.camera.is_opened and not self.camera.is_opened
-        self.ui.cameraCheckBox.setEnabled(not shared)
-        self.ui.recordCheckBox.setEnabled(not shared)
-        self.ui.pictureButton.setEnabled(not shared)
-        if shared:
-            for view, source in ((self.ui.FrameView, self.pitch_tab.ui.FrameView),
-                                 (self.ui.FrameView_2, self.pitch_tab.ui.FrameView_2)):
-                scene = source.scene()
-                view.setScene(scene)
-                if scene is not None and scene.items():
-                    view.fitInView(scene.sceneRect(), Qt.KeepAspectRatio)
-            self.ui.ResolutionLabel.setText("目前顯示「2D」使用中的相機；可直接在右側調整設定。")
-            self.ui.ResolutionLabel.show()
-        elif self._sharing_pitch_preview:
-            self.ui.FrameView.setScene(self.camera_scene)
-            self.ui.FrameView_2.setScene(self.camera_scene_2)
-            self.ui.ResolutionLabel.clear()
-            self.ui.ResolutionLabel.hide()
-        self._sharing_pitch_preview = shared
+    def _arrange_camera_controls(self):
+        """連接相機 and 輔助線 on top, 拍照 and 錄影 below as two equal buttons. The camera is chosen
+        by the serials of the venue and pitching hand, so there is no camera ID; the measured
+        FPS is shown in the preview titles."""
+        ui = self.ui
+        for widget in (ui.CameraIdLabel, ui.CameraIdInput, ui.FPSLabel, ui.FPSInfoLabel):
+            widget.hide()
+        grid = ui.gridLayout
+        for widget in (ui.cameraCheckBox, ui.recordCheckBox, ui.pictureButton):
+            grid.removeWidget(widget)
+        # The check box stays the recording state (its handler starts and stops the recording);
+        # the button shows and changes it.
+        ui.recordCheckBox.hide()
+        self.recordButton = QPushButton("開始錄影", ui.CameraSettingGroupBox)
+        self.recordButton.setObjectName("recordButton")
+        self.recordButton.setCheckable(True)
+        self.recordButton.toggled.connect(ui.recordCheckBox.setChecked)
+        ui.recordCheckBox.toggled.connect(self._show_record_state)
+        for button in (ui.pictureButton, self.recordButton):
+            button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.guidesCheckBox = QCheckBox("輔助線", ui.CameraSettingGroupBox)
+        self.guidesCheckBox.setToolTip("在正面、側面畫面上顯示三等分線與中心十字")
+        grid.addWidget(ui.cameraCheckBox, 0, 0)
+        grid.addWidget(self.guidesCheckBox, 0, 1)
+        grid.addWidget(ui.pictureButton, 1, 0)
+        grid.addWidget(self.recordButton, 1, 1)
+        grid.setColumnStretch(0, 1)
+        grid.setColumnStretch(1, 1)
+
+    def _show_record_state(self, recording):
+        self.recordButton.blockSignals(True)
+        self.recordButton.setChecked(recording)
+        self.recordButton.blockSignals(False)
+        self.recordButton.setText("停止錄影" if recording else "開始錄影")
+
+    def attach_tuning(self, page):
+        """The shared camera-parameter page (front and side images with their settings below)
+        takes the place of this tab's own two previews."""
+        for view in (self.ui.FrameView, self.ui.FrameView_2):
+            view.hide()
+        self.ui.verticalLayout.addWidget(page, 1)
+        self.tuning_page = page
+        self.guidesCheckBox.toggled.connect(page.set_guides)
 
     def initVar(self):
         """Initialize variables and timer."""
@@ -106,13 +117,19 @@ class PoseCameraTabControl(QWidget):
         """Bind UI elements to their corresponding functions."""
         self.ui.cameraCheckBox.stateChanged.connect(self.toggleCamera)
         self.ui.recordCheckBox.stateChanged.connect(self.toggleRecord)
-        self.ui.CameraIdInput.valueChanged.connect(self.changeCamera)
         self.ui.pictureButton.clicked.connect(self.savePicture)
 
     def toggleCamera(self, state:int):
         """Toggle the camera on/off based on checkbox state."""
         if state == 2:
-            # frame_width, frame_height, fps = 
+            # Leaving a tab closes its cameras, so this only guards against a missed switch.
+            pitch_tab = getattr(self, "pitch_tab", None)
+            if pitch_tab is not None and pitch_tab.camera.is_opened:
+                self.ui.cameraCheckBox.blockSignals(True)
+                self.ui.cameraCheckBox.setChecked(False)
+                self.ui.cameraCheckBox.blockSignals(False)
+                QMessageBox.warning(self, "無法開啟相機", "「2D 投球分析」分頁正在使用相機，請先關閉。")
+                return
             try:
                 self.camera.toggleCamera(True)
             except Exception as exc:
@@ -121,7 +138,7 @@ class PoseCameraTabControl(QWidget):
                 return
             # self.ui.ResolutionLabel.setText(f"(0, 0) - ({frame_width} x {frame_height}), FPS: {fps}")
             self.photo_dir = None  # 重新開相機視為新的機位，照片放新資料夾
-            self.timer.start(1)
+            self.timer.start(10)
         else:
             self.camera.toggleCamera(False)
             self.timer.stop()
@@ -148,33 +165,31 @@ class PoseCameraTabControl(QWidget):
         self.ui.showSkeletonCheckBox.setChecked(False)
         self.camera.startRecording(video_filename, video_filename_2)
 
-    def changeCamera(self):
-        """Change the camera based on input value."""
-        self.camera.setCameraId(self.ui.CameraIdInput.value())
-
     def analyzeFrame(self):
         """Analyze and process each frame from the camera."""
         latest = self.camera.take_latest_frames()
         if latest is not None:
-            frame, frame_2 = latest[0].copy(), latest[1].copy()
-            self.last_frame_cf = frame.copy()
-            self.last_frame_cs = frame_2.copy()
-            # _, _, fps = self.pose_estimater.detectKpt(frame, is_video=False)
-            # self.ui.FPSInfoLabel.setText(f"{fps:02d}")
-            self.update_frame(frame, frame_2)
+            # The parameter page draws these; this tab keeps them for 「拍照」. Each take is a
+            # new array that the capture thread never writes again, so no copy is needed.
+            self.last_frame_cf, self.last_frame_cs = latest[0], latest[1]
+            if getattr(self, "tuning_page", None) is None:
+                self.update_frame(self.last_frame_cf, self.last_frame_cs)
 
     def savePicture(self):
         """Save current CF/CS snapshots from latest buffered frames."""
         if self.last_frame_cf is None or self.last_frame_cs is None:
-            QMessageBox.warning(self, "無法儲存照片", "目前沒有可儲存的影像，請先開啟相機。")
+            QMessageBox.warning(self, "無法儲存照片", "目前沒有可儲存的影像，請先連接相機。")
             return
 
         if self.photo_dir is None:
             # Photos belong to the current venue's calibration: Calibration/<場地>/photos/<日期_時分>/
             self.photo_dir = Path(calib_store.CALIB_DIR) / "photos" / datetime.now().strftime("%Y%m%d_%H%M")
         output_dir = str(self.photo_dir)
-        cf_dir = os.path.join(output_dir, 'cf')
-        cs_dir = os.path.join(output_dir, 'cs')
+        # Each camera is identified by its serial: cf_<序號>/、cs_<序號>/.
+        thread = self.camera.video_thread
+        serials = (getattr(thread, "serial_front", None), getattr(thread, "serial_side", None))
+        cf_dir, cs_dir = (os.path.join(output_dir, f"{view}_{serial}" if serial else view)
+                          for view, serial in zip(("cf", "cs"), serials))
         os.makedirs(cf_dir, exist_ok=True)
         os.makedirs(cs_dir, exist_ok=True)
 
@@ -219,24 +234,6 @@ class PoseCameraTabControl(QWidget):
         GraphicsView.setScene(scene)
         GraphicsView.setAlignment(Qt.AlignLeft)
         GraphicsView.fitInView(scene.sceneRect(), Qt.KeepAspectRatio)
-
-    def mousePressEvent(self, event):
-        """Handle mouse events for person and keypoint selection."""
-        if not self.ui.FrameView.rect().contains(event.pos()):
-            return
-        
-        scene_pos = self.ui.FrameView.mapToScene(event.pos())
-        x, y = scene_pos.x(), scene_pos.y()
-        search_person_df = self.pose_estimater.pre_person_df
-
-        if self.ui.selectCheckBox.isChecked() and event.button() == Qt.LeftButton:
-            print(search_person_df)
-            self.person_selector.select(x, y, search_person_df)
-            self.pose_estimater.setPersonId(self.person_selector.selected_id)
-
-        if self.ui.selectKptCheckBox.isChecked() and event.button() == Qt.LeftButton:
-            self.kpt_selector.select(x, y, search_person_df)
-            self.pose_estimater.setKptId(self.kpt_selector.selected_id)
 
 if __name__ == "__main__":
     app = QApplication(sys.argv)

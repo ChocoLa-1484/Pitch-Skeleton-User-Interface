@@ -1,43 +1,37 @@
 @echo off
 REM Independent FLIR preview, without pose models.
-REM The console window hides itself: output goes to Db\Logs\start_flir_preview.log, and a
-REM message box appears if the program cannot start or exits with an error.
+REM Runs in this cmd window, so program output stays visible here.
 
-if /i not "%~1"=="--hidden" (
-    REM First start, or install.bat / environment\ changed, e.g. after git pull: install the
-    REM packages in this window first. When nothing changed this takes well under a second.
-    call "%~dp0install.bat" --ensure
-    if errorlevel 1 exit /b 1
-    powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -Command "Start-Process -FilePath '%~f0' -ArgumentList '--hidden' -WindowStyle Hidden"
-    exit /b
+REM First start, or install.bat / environment\ changed, e.g. after git pull: install the
+REM packages in this window first. When nothing changed this takes well under a second.
+call "%~dp0install.bat" --ensure
+if errorlevel 1 (
+    pause
+    exit /b 1
 )
-
-set "LOG_DIR=%~dp0Db\Logs"
-if not exist "%LOG_DIR%" mkdir "%LOG_DIR%"
-set "LOG=%LOG_DIR%\start_flir_preview.log"
-REM Redirected output is not a console; force UTF-8 so Chinese/symbol prints cannot crash Python.
-set "PYTHONIOENCODING=utf-8"
-set "PYTHONUNBUFFERED=1"
 
 set "CONDA_ACTIVATE="
 for %%p in ("%USERPROFILE%\anaconda3" "%USERPROFILE%\miniconda3" "%ProgramData%\anaconda3" "%ProgramData%\miniconda3" "%LOCALAPPDATA%\anaconda3") do (
     if not defined CONDA_ACTIVATE if exist "%%~p\Scripts\activate.bat" set "CONDA_ACTIVATE=%%~p\Scripts\activate.bat"
 )
 if not defined CONDA_ACTIVATE (
-    call :fail "Anaconda not found. Run in your camera Python environment:`n    python -m Src.UI_Control.main_flir_preview"
+    echo Anaconda not found. Run in your camera Python environment:
+    echo     python -m Src.UI_Control.main_flir_preview
+    pause
     exit /b 1
 )
 
-call "%CONDA_ACTIVATE%" Pitcher > "%LOG%" 2>&1
+call "%CONDA_ACTIVATE%" Pitcher
 if errorlevel 1 (
-    call :fail "Cannot activate the Pitcher conda environment.`nSee %LOG%"
+    echo Cannot activate the Pitcher conda environment.
+    pause
     exit /b 1
 )
 cd /d "%~dp0"
-python -m Src.UI_Control.main_flir_preview >> "%LOG%" 2>&1
-if errorlevel 1 call :fail "The FLIR preview exited with an error.`nSee %LOG%"
-exit /b
-
-:fail
-powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -Command "Add-Type -AssemblyName PresentationFramework; [System.Windows.MessageBox]::Show(\"%~1\", 'Pitcher', 'OK', 'Error') | Out-Null"
-exit /b 1
+python -m Src.UI_Control.main_flir_preview
+if errorlevel 1 (
+    echo.
+    echo The FLIR preview exited with an error. See the messages above.
+    pause
+    exit /b 1
+)

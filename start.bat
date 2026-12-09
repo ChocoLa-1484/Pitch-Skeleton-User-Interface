@@ -1,45 +1,41 @@
 @echo off
 REM Double-click to launch the Pitcher main program.
 REM Requires Anaconda/Miniconda and the "Pitcher" environment (see README).
-REM The console window hides itself: output goes to Db\Logs\start.log, and a
-REM message box appears if the program cannot start or exits with an error.
+REM Runs in this cmd window, so program output stays visible here.
 
-if /i not "%~1"=="--hidden" (
-    REM First start, or install.bat / environment\ changed, e.g. after git pull: install the
-    REM packages in this window first. When nothing changed this takes well under a second.
-    call "%~dp0install.bat" --ensure
-    if errorlevel 1 exit /b 1
-    powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -Command "Start-Process -FilePath '%~f0' -ArgumentList '--hidden' -WindowStyle Hidden"
-    exit /b
+REM First start, or install.bat / environment\ changed, e.g. after git pull: install the
+REM packages in this window first. When nothing changed this takes well under a second.
+call "%~dp0install.bat" --ensure
+if errorlevel 1 (
+    pause
+    exit /b 1
 )
-
-set "LOG_DIR=%~dp0Db\Logs"
-if not exist "%LOG_DIR%" mkdir "%LOG_DIR%"
-set "LOG=%LOG_DIR%\start.log"
-REM Redirected output is not a console; force UTF-8 so Chinese/symbol prints cannot crash Python.
-set "PYTHONIOENCODING=utf-8"
-set "PYTHONUNBUFFERED=1"
 
 set "CONDA_ACTIVATE="
 for %%p in ("%USERPROFILE%\anaconda3" "%USERPROFILE%\miniconda3" "%ProgramData%\anaconda3" "%ProgramData%\miniconda3" "%LOCALAPPDATA%\anaconda3") do (
     if not defined CONDA_ACTIVATE if exist "%%~p\Scripts\activate.bat" set "CONDA_ACTIVATE=%%~p\Scripts\activate.bat"
 )
 if not defined CONDA_ACTIVATE (
-    call :fail "Anaconda not found. Open Anaconda Prompt and run:`n    conda activate Pitcher`n    cd Src\UI_Control`n    python main.py"
+    echo Anaconda not found. Open "Anaconda Prompt" and run:
+    echo     conda activate Pitcher
+    echo     cd Src\UI_Control
+    echo     python main.py
+    pause
     exit /b 1
 )
 
-call "%CONDA_ACTIVATE%" Pitcher > "%LOG%" 2>&1
+call "%CONDA_ACTIVATE%" Pitcher
 if errorlevel 1 (
-    call :fail "Cannot activate the Pitcher conda environment.`nSee %LOG%"
+    echo Cannot activate the Pitcher conda environment.
+    pause
     exit /b 1
 )
 REM The program loads configs and models by relative path, so it must run from Src\UI_Control.
 cd /d "%~dp0Src\UI_Control"
-python main.py >> "%LOG%" 2>&1
-if errorlevel 1 call :fail "The main program exited with an error.`nSee %LOG%"
-exit /b
-
-:fail
-powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -Command "Add-Type -AssemblyName PresentationFramework; [System.Windows.MessageBox]::Show(\"%~1\", 'Pitcher', 'OK', 'Error') | Out-Null"
-exit /b 1
+python main.py
+if errorlevel 1 (
+    echo.
+    echo The main program exited with an error. See the messages above.
+    pause
+    exit /b 1
+)

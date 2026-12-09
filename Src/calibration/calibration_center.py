@@ -1,7 +1,7 @@
 """校正中心：內參、外參的所有方法集中在一個視窗，點選方法、填好欄位就能執行。
 
-最上方先選這次校正的場地、日期、正面／側面相機序號，所有方法的結果都存到
-Db/Calibration/<場地代碼>/ 底下（內參 Intrinsics/Intrinsic_<日期>/，外參 <方法>/<日期>_CF<序號>_CS<序號>/）。
+場地、日期與正面／側面相機序號沿用主程式「相機設定 → 場地與左右投相機」的設定（最上方只顯示，
+要改請到主程式），所有方法的結果都存到 Db/Calibration/<場地代碼>/ 底下（內參 Intrinsics/Intrinsic_<日期>/，外參 <方法>/<日期>_CF<序號>_CS<序號>/）。
 這些設定以環境變數傳給另開的校正工具（見 calib_store.ENV_*）。
 
 雙擊專案根目錄的 start_calibrate.bat 開啟（Pitcher 環境）。各方法仍呼叫原本的程式，計算結果與單獨執行相同：
@@ -18,41 +18,21 @@ from pathlib import Path
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from PyQt5.QtCore import QProcess, QProcessEnvironment, Qt
+from PyQt5.QtCore import QDate, QEvent, QProcess, QProcessEnvironment, Qt
 from PyQt5.QtCore import QSize
 from PyQt5.QtGui import QColor, QFont
-from PyQt5.QtWidgets import (QApplication, QCheckBox, QComboBox, QFileDialog, QFormLayout, QFrame, QHBoxLayout,
-                             QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMessageBox,
-                             QPlainTextEdit, QPushButton, QSplitter, QStackedWidget, QVBoxLayout, QWidget)
+from PyQt5.QtWidgets import (QApplication, QCheckBox, QComboBox, QDateEdit, QFileDialog, QFormLayout, QFrame,
+                             QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow,
+                             QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSplitter, QStackedWidget,
+                             QVBoxLayout, QWidget)
 
 from Src.paths import DB_DIR, ROOT_DIR
 from Src.calibration import calib_store
-from Src.common.players import VENUES, VENUE_CODES, DEFAULT_VENUE
+from Src.common.players import VENUE_CODES, DEFAULT_VENUE
+from Src.cameras import pitch_profiles
 
 CAL = ROOT_DIR / 'Src' / 'calibration'
 
-
-def known_serials(code):
-    """這個場地（與分場地之前）設定過的相機序號，給序號欄位的下拉選單。"""
-    found = []
-    for folder in (Path(calib_store.CALIB_ROOT) / code, Path(calib_store.CALIB_ROOT)):
-        for name, keys in (('pitch_camera_profiles.json', None), ('camera_roles.json', ('front', 'side'))):
-            try:
-                data = json.loads((folder / name).read_text(encoding='utf-8'))
-            except (OSError, ValueError):
-                continue
-            if not isinstance(data, dict):
-                continue
-            profiles = data.get('profiles') if keys is None else {'roles': data}
-            entries = profiles.values() if isinstance(profiles, dict) else []
-            for entry in entries:
-                if not isinstance(entry, dict):
-                    continue
-                for key in ('front', 'side'):
-                    serial = str(entry.get(key) or '').strip()
-                    if serial and serial not in found:
-                        found.append(serial)
-    return found
 
 STYLE = '''
 QMainWindow, QWidget#root { background: #f3f5f8; }
@@ -71,8 +51,9 @@ QLabel#tag[kind=classmate] { background: #dcfce7; color: #166534; }
 QLabel#section { font-weight: bold; color: #374151; }
 QFrame#session { background: #ffffff; border: 1px solid #e1e5eb; border-radius: 10px; }
 QLabel#savepath { color: #4b5563; }
-QLineEdit, QComboBox { background: #ffffff; border: 1px solid #cfd6df; border-radius: 6px; padding: 5px 8px; }
-QLineEdit:focus, QComboBox:focus { border-color: #2563eb; }
+QScrollArea#pageScroll, QScrollArea#pageScroll > QWidget#qt_scrollarea_viewport { background: transparent; }
+QLineEdit, QComboBox, QDateEdit { background: #ffffff; border: 1px solid #cfd6df; border-radius: 6px; padding: 5px 8px; }
+QLineEdit:focus, QComboBox:focus, QDateEdit:focus { border-color: #2563eb; }
 QListWidget#folders { background: #ffffff; border: 1px solid #cfd6df; border-radius: 6px; }
 QPushButton { background: #ffffff; border: 1px solid #cfd6df; border-radius: 6px; padding: 6px 14px; }
 QPushButton:hover { background: #f0f4fa; }
@@ -84,6 +65,10 @@ QCheckBox { spacing: 8px; }
 QPlainTextEdit#log { background: #111827; color: #d1fae5; border: none; border-radius: 8px; padding: 8px;
                     font-family: Consolas, 'Microsoft JhengHei UI'; font-size: 9.5pt; }
 QSplitter::handle { background: transparent; }
+QScrollBar:vertical { background: transparent; width: 10px; margin: 0; }
+QScrollBar::handle:vertical { background: #cbd5e1; border-radius: 5px; min-height: 30px; }
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }
 '''
 
 
@@ -129,7 +114,7 @@ class CalibrationCenter(QMainWindow):
         self.setStyleSheet(STYLE)
         self.methods = QListWidget()
         self.methods.setObjectName('nav')
-        self.methods.setFixedWidth(290)
+        self.methods.setFixedWidth(230)
         self.pages = QStackedWidget()
         self._add_header('內參（每台相機各做一次）')
         self._add_window_method('即時拍攝棋盤格', CAL / 'calibrate.py',
@@ -186,10 +171,13 @@ class CalibrationCenter(QMainWindow):
         right = QSplitter(Qt.Vertical)
         right.addWidget(self.pages)
         right.addWidget(bottom)
-        right.setSizes([470, 230])
+        right.setSizes([470, 200])
+        right.setChildrenCollapsible(False)
+        self.log.setMinimumHeight(70)
         holder = QWidget()
         hlayout = QVBoxLayout(holder)
-        hlayout.setContentsMargins(18, 18, 18, 18)
+        hlayout.setContentsMargins(14, 12, 14, 12)
+        hlayout.setSpacing(10)
         hlayout.addWidget(self._session_bar())
         hlayout.addWidget(right)
         root = QWidget()
@@ -202,64 +190,99 @@ class CalibrationCenter(QMainWindow):
         self.setCentralWidget(root)
         self.methods.setCurrentRow(1)
 
-    # ---------- 這次校正的場地、日期、相機 ----------
+    # ---------- 這次校正的場地與日期（與主程式共用，任一邊改都會同步） ----------
     def _session_bar(self):
         bar = QFrame()
         bar.setObjectName('session')
         layout = QVBoxLayout(bar)
-        layout.setContentsMargins(16, 12, 16, 12)
+        layout.setContentsMargins(16, 10, 16, 10)
+        layout.setSpacing(6)
         row = QHBoxLayout()
-        self.venue = QComboBox()
-        for venue in VENUES:
-            self.venue.addItem(f'{venue}（{VENUE_CODES[venue]}）', VENUE_CODES[venue])
-        last = (calib_store.load_active_venue(calib_store.CENTER_VENUE_NAME)
-                or calib_store.load_active_venue())
-        self.venue.setCurrentIndex(max(0, self.venue.findData(last or VENUE_CODES[DEFAULT_VENUE])))
-        self.date = QLineEdit(datetime.now().strftime('%Y%m%d'))
-        self.date.setMaxLength(8)
-        self.date.setFixedWidth(110)
-        self.date.setToolTip('YYYYMMDD；內參存到 Intrinsic_<日期>，外參資料夾也以日期開頭。')
-        self.front, self.side = QComboBox(), QComboBox()
-        for box, hint in ((self.front, '正面 CF 序號'), (self.side, '側面 CS 序號')):
-            box.setEditable(True)
-            box.setMinimumWidth(130)
-            box.lineEdit().setPlaceholderText(hint)
-        for label, widget in (('場地', self.venue), ('日期', self.date),
-                              ('正面 CF', self.front), ('側面 CS', self.side)):
-            text = QLabel(label)
-            text.setObjectName('section')
-            row.addWidget(text)
-            row.addWidget(widget)
-            row.addSpacing(10)
-        row.addStretch()
+        row.setSpacing(10)
+        self.venue_combo = QComboBox()
+        for name, code in VENUE_CODES.items():
+            self.venue_combo.addItem(f'{name}（{code}）', code)
+        self.date_edit = QDateEdit()
+        self.date_edit.setCalendarPopup(True)
+        self.date_edit.setDisplayFormat('yyyy/MM/dd')
+        for label, widget in (('場地', self.venue_combo), ('日期', self.date_edit)):
+            name = QLabel(label)
+            name.setObjectName('section')
+            row.addWidget(name)
+            row.addWidget(widget, 1)
         layout.addLayout(row)
+        # Shared with the main program (active_venue.json, calibration_session.json).
+        self.venue_combo.currentIndexChanged.connect(self._choice_changed)
+        self.date_edit.dateChanged.connect(self._choice_changed)
+        hint = QLabel('場地與日期和主程式「相機設定 → 場地與左右投相機」共用，任一邊修改都會同步。'
+                      '正面 CF／側面 CS 序號依主程式目前的手別。')
+        hint.setObjectName('savepath')
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
         self.save_path = QLabel()
         self.save_path.setObjectName('savepath')
         self.save_path.setWordWrap(True)
         self.save_path.setTextInteractionFlags(Qt.TextSelectableByMouse)
         layout.addWidget(self.save_path)
-        self.venue.currentIndexChanged.connect(self._venue_changed)
-        self.date.textChanged.connect(self._update_save_path)
-        for box in (self.front, self.side):
-            box.editTextChanged.connect(self._update_save_path)
-        self._venue_changed()
+        self.reload_session()
         return bar
 
-    def _venue_changed(self):
-        serials = known_serials(self.venue.currentData())
-        for box in (self.front, self.side):
-            text = box.currentText()
-            box.blockSignals(True)
-            box.clear()
-            box.addItems(serials)
-            box.setEditText(text)
-            box.blockSignals(False)
+    def _choice_changed(self, *_):
+        """Save the choice for the main program too (it picks it up when it is next in front)."""
+        code = self.venue_combo.currentData()
+        date = self.date_edit.date().toString('yyyyMMdd')
+        problem = ''
+        try:
+            calib_store.save_active_venue(code)
+            calib_store.save_main_session(date=date)
+        except (OSError, ValueError) as exc:
+            problem = f'無法儲存場地或日期：{exc}'
+        self.reload_session()
+        if problem:
+            self._session_note = problem
+            self._update_save_path()
+
+    def _show_main_choice(self, main):
+        code = calib_store.load_active_venue() or VENUE_CODES[DEFAULT_VENUE]
+        index = self.venue_combo.findData(code)
+        for widget in (self.venue_combo, self.date_edit):
+            widget.blockSignals(True)
+        if index < 0:  # a venue folder not in the list
+            self.venue_combo.addItem(code, code)
+            index = self.venue_combo.count() - 1
+        self.venue_combo.setCurrentIndex(index)
+        self.date_edit.setDate(QDate.fromString(main['date'], 'yyyyMMdd'))
+        for widget in (self.venue_combo, self.date_edit):
+            widget.blockSignals(False)
+
+    def reload_session(self):
+        """The chosen venue and date, and the CF/CS serials of the main program's pitching hand."""
+        main = calib_store.load_main_session()
+        self._show_main_choice(main)
+        code = self.venue_combo.currentData()
+        date = self.date_edit.date().toString('yyyyMMdd')
+        front = side = ''
+        problem = ''
+        try:
+            calib_store.set_venue(code)
+            profile = pitch_profiles.get_profile(main['hand'])
+            if profile:
+                front, side = str(profile['front']), str(profile['side'])
+        except (ValueError, OSError) as exc:
+            problem = f'相機配置讀取失敗：{exc}'
+        self._session = (code, date, front, side)
+        self._session_note = problem
         self._update_save_path()
+
+    def changeEvent(self, event):
+        # Back from the main program: pick up what was changed there.
+        if event.type() == QEvent.ActivationChange and self.isActiveWindow() and hasattr(self, '_session'):
+            self.reload_session()
+        super().changeEvent(event)
 
     def session(self):
         """(場地代碼, 日期, 正面序號, 側面序號)；序號可以空白（只做一台的內參時）。"""
-        return (self.venue.currentData(), self.date.text().strip(),
-                self.front.currentText().strip(), self.side.currentText().strip())
+        return self._session
 
     def session_problem(self):
         code, date, front, side = self.session()
@@ -277,7 +300,7 @@ class CalibrationCenter(QMainWindow):
         return None
 
     def session_dir(self):
-        return Path(calib_store.CALIB_ROOT) / self.venue.currentData()
+        return Path(calib_store.CALIB_ROOT) / self._session[0]
 
     def session_label(self):
         """外參資料夾名稱：<日期>_CF<序號>_CS<序號>（與 calib_store.dated_output_dir 相同）。"""
@@ -285,7 +308,7 @@ class CalibrationCenter(QMainWindow):
         return date + (f'_CF{front}' if front else '') + (f'_CS{side}' if side else '')
 
     def _update_save_path(self):
-        problem = self.session_problem()
+        problem = self._session_note or self.session_problem()
         if problem:
             self.save_path.setText('⚠ ' + problem)
             return
@@ -309,14 +332,11 @@ class CalibrationCenter(QMainWindow):
         return env
 
     def _check_session(self):
-        problem = self.session_problem()
+        self.reload_session()  # the main program may have changed it meanwhile
+        problem = self._session_note or self.session_problem()
         if problem:
             QMessageBox.warning(self, '校正中心', problem)
             return False
-        try:  # remembered for the center only; the main program keeps its own venue
-            calib_store.save_active_venue(self.venue.currentData(), calib_store.CENTER_VENUE_NAME)
-        except (OSError, ValueError):
-            pass
         return True
 
     # ---------- 方法清單 ----------
@@ -334,14 +354,16 @@ class CalibrationCenter(QMainWindow):
 
     def _page(self, title, description, tag=None):
         """右側的白色卡片：標題（＋標籤）、灰底說明，回傳卡片內的版面供各方法加欄位"""
-        page = QWidget()
-        outer = QVBoxLayout(page)
-        outer.setContentsMargins(0, 0, 0, 0)
+        # Each card scrolls on its own, so short laptop screens never push the log off the window.
+        page = QScrollArea()
+        page.setObjectName('pageScroll')
+        page.setWidgetResizable(True)
+        page.setFrameShape(QFrame.NoFrame)
         card = QFrame()
         card.setObjectName('card')
         layout = QVBoxLayout(card)
-        layout.setContentsMargins(24, 20, 24, 20)
-        layout.setSpacing(12)
+        layout.setContentsMargins(22, 16, 22, 16)
+        layout.setSpacing(10)
         head = QHBoxLayout()
         name = QLabel(title)
         name.setObjectName('title')
@@ -357,7 +379,7 @@ class CalibrationCenter(QMainWindow):
         text.setObjectName('desc')
         text.setWordWrap(True)
         layout.addWidget(text)
-        outer.addWidget(card)
+        page.setWidget(card)
         return page, layout
 
     def _add_method(self, title, page):
@@ -530,8 +552,17 @@ class CalibrationCenter(QMainWindow):
 
 
 def main():
+    from Src.UI_Control.widgets.appearance import configure_high_dpi
+    configure_high_dpi()  # follow Windows' 125% / 150% display scale, as main.py does
+    from Src.common.error_hook import install_error_hook
+    install_error_hook()
     app = QApplication(sys.argv)
     window = CalibrationCenter()
+    screen = app.primaryScreen()
+    if screen is not None:  # never open larger than the screen's free area
+        area = screen.availableGeometry()
+        window.resize(min(1100, int(area.width() * 0.95)), min(760, int(area.height() * 0.92)))
+        window.move(area.center() - window.rect().center())
     window.show()
     sys.exit(app.exec_())
 

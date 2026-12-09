@@ -24,8 +24,9 @@ class CalibrationCenterTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         store = center.calib_store
         self.addCleanup(store.restore_state, store.state())
-        store.CALIB_ROOT = temp.name  # running a method remembers the venue there
+        store.CALIB_ROOT = temp.name  # the session comes from the main program's files there
         self.window = center.CalibrationCenter()
+        self.addCleanup(self.window.close)
         self.sent = []
         self.window.start = lambda commands: self.sent.extend(commands)
 

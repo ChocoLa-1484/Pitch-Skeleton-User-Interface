@@ -13,7 +13,7 @@
     ├─ chessboard|wood_frame|two_rods/<日期>_CF<序號>_CS<序號>/   外參（校正中心指定日期與序號）
     ├─ camera_roles.json            哪台是正面、哪台是側面（校正精靈產生）
     ├─ sessions/<日期_時分秒>_<方法>_SN<正面>_SN<側面>/   每次校正的照片與紀錄（new_session_dir）
-    ├─ photos/<日期_時分>/cf、cs/    「2D 相機」分頁拍的照片
+    ├─ photos/<日期_時分>/cf_<序號>、cs_<序號>/    「相機設定」分頁拍的照片
     ├─ Intrinsics/                  只放日期資料夾，沒有總表；讀取時合併所有日期，同一台取最新
     │   └─ Intrinsic_<日期>/         每天一個資料夾（Windows 不分大小寫，舊的 intrinsic_<日期> 也讀得到）
     │       ├─ Right_CF|Right_CS|Left_CF|Left_CS/<序號>_<日期>_<隨機碼>/   calib.py 每次拍攝一個資料夾
@@ -42,6 +42,7 @@ ENV_VENUE, ENV_DATE, ENV_FRONT, ENV_SIDE = ("PITCH_CALIB_VENUE", "PITCH_CALIB_DA
                                             "PITCH_CALIB_FRONT", "PITCH_CALIB_SIDE")
 ACTIVE_VENUE_NAME = "active_venue.json"   # 主程式上次選的場地；直接執行校正工具時也用它
 CENTER_VENUE_NAME = "center_venue.json"   # 校正中心上次選的場地（不影響主程式）
+MAIN_SESSION_NAME = "calibration_session.json"  # 主程式「場地與左右投相機」的校正日期與投球手別
 INTRINSIC_SUBDIR = "Intrinsics"   # 2026-11-11 由 intrinsic 改名
 VENUE = None
 CALIB_DIR = INTRINSIC_DIR = EXTRINSIC_DIR = ROLES_JSON = FUNDAMENTAL_JSON = OLD_RIG_DIR = None
@@ -112,6 +113,44 @@ def load_active_venue(name=None):
 def save_active_venue(code, name=None):
     write_json(os.path.join(CALIB_ROOT, name or ACTIVE_VENUE_NAME),
                {"venue": _check_code(code), "updated_at": datetime.now().isoformat(timespec="seconds")})
+
+
+def _valid_date(text):
+    text = str(text or "").strip()
+    if len(text) != 8 or not text.isdigit():
+        return None
+    try:
+        datetime.strptime(text, "%Y%m%d")
+    except ValueError:
+        return None
+    return text
+
+
+def load_main_session():
+    """主程式設定的校正日期與投球手別：{"date": YYYYMMDD, "hand": "right"|"left"}。
+    沒有記錄或檔案損壞時是今天與右投；校正中心依此（加上主程式的場地）決定存檔位置。"""
+    try:
+        data = read_json(os.path.join(CALIB_ROOT, MAIN_SESSION_NAME))
+    except (ValueError, OSError):
+        data = None
+    data = data if isinstance(data, dict) else {}
+    return {"date": _valid_date(data.get("date")) or datetime.now().strftime("%Y%m%d"),
+            "hand": data.get("hand") if data.get("hand") in ("right", "left") else "right"}
+
+
+def save_main_session(date=None, hand=None):
+    """記住主程式的校正日期（YYYYMMDD）或投球手別；沒給的項目保持原值。"""
+    session = load_main_session()
+    if date is not None:
+        if _valid_date(date) is None:
+            raise ValueError(f"日期格式錯誤：{date}")
+        session["date"] = str(date)
+    if hand is not None:
+        if hand not in ("right", "left"):
+            raise ValueError(f"投球手別錯誤：{hand}")
+        session["hand"] = hand
+    write_json(os.path.join(CALIB_ROOT, MAIN_SESSION_NAME),
+               {**session, "updated_at": datetime.now().isoformat(timespec="seconds")})
 
 
 def session_date():

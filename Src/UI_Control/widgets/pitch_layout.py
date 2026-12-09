@@ -21,6 +21,7 @@ def align_pitch_layout(ui):
     # The old independent horizontal layouts sized each row differently.
     grid = QGridLayout()
     grid.setSpacing(8)
+    ui.view_titles = []  # live: 正面 CF | 側面 CS; replay: 側面 CS | 側面骨架 (set by the tab)
     for column, (old, header, view) in enumerate((
             (ui.verticalLayout_3, ui.horizontalLayout_19, ui.FrameView),
             (ui.verticalLayout_5, ui.horizontalLayout_15, ui.FrameView_2))):
@@ -29,6 +30,7 @@ def align_pitch_layout(ui):
         header.setContentsMargins(0, 0, 0, 0)
         name = view_title('側面 CS' if column == 0 else '側面骨架')
         header.insertWidget(0, name)
+        ui.view_titles.append(name)
         header_widget = QWidget()
         header_widget.setLayout(header)
         header_widget.setFixedHeight(34)

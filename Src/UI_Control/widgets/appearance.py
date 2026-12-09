@@ -1,5 +1,5 @@
 """Shared desktop styling and layouts in Qt logical (DPI-independent) pixels."""
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import QEvent, Qt
 from PyQt5.QtGui import QFont, QGuiApplication
 from PyQt5.QtWidgets import (
     QApplication, QFrame, QHBoxLayout, QLabel, QLayout, QScrollArea,
@@ -40,8 +40,12 @@ QPushButton:hover { background: #eaf6f5; border-color: #30a7a3; }
 QPushButton:pressed { background: #ceeae7; }
 QPushButton:focus { border: 2px solid #14a6a1; }
 QPushButton:disabled { color: #8091a5; background: #f0f3f7; border-color: #e0e6ed; }
-QPushButton#loadOriginalVideoBtn, QPushButton#playBtn, QPushButton#pictureButton { background: #087f8c; color: white; border-color: #087f8c; font-weight: 600; }
-QPushButton#loadOriginalVideoBtn:hover, QPushButton#playBtn:hover, QPushButton#pictureButton:hover { background: #096d78; }
+QPushButton#loadOriginalVideoBtn, QPushButton#playBtn { background: #087f8c; color: white; border-color: #087f8c; font-weight: 600; }
+QPushButton#loadOriginalVideoBtn:hover, QPushButton#playBtn:hover { background: #096d78; }
+QPushButton#pictureButton, QPushButton#recordButton { background: #ffffff; color: #000000; }
+QPushButton#pictureButton:hover, QPushButton#recordButton:hover { background: #eaf6f5; }
+QPushButton#recordButton:checked { background: #ffffff; color: #c62828; border-color: #c62828; font-weight: 600; }
+QPushButton#recordButton:checked:hover { background: #fdf0f0; }
 QPushButton#footContact_ptn, QPushButton#footContact_ptn_2 { border-left: 4px solid #12a486; color: #087861; background: #e9f7f2; }
 QPushButton#maxER_ptn, QPushButton#maxER_ptn_2 { border-left: 4px solid #8672d5; color: #6651ae; background: #f0ecfb; }
 QPushButton#release_ptn, QPushButton#release_ptn_2 { border-left: 4px solid #e1a129; color: #9b6b0d; background: #fff6df; }
@@ -67,6 +71,44 @@ QToolTip { color: #ffffff; background: #243c56; border: none; padding: 5px; }
 """
 
 
+class FitHolder(QWidget):
+    """Holds a page at exactly the scroll area's size, never taller than its minimum needs.
+
+    A layout with word-wrapped labels reports height-for-width, and QScrollArea then sizes the
+    page to every child's preferred height (the settings column asks for ~580 px), adding a
+    scroll bar on laptops even though the previews could shrink to fit.
+    """
+    def __init__(self, page):
+        super().__init__()
+        self.page = page
+        self.compact = False  # stacked layout: keep the full height and let the page scroll
+        page.setParent(self)
+        page.show()
+        self._sync()
+
+    def _sync(self):
+        size = self.page.minimumSize().expandedTo(self.page.minimumSizeHint())
+        if self.compact:
+            height = self.page.heightForWidth(max(self.width(), size.width()))
+            size.setHeight(max(size.height(), height if height > 0 else self.page.sizeHint().height()))
+        if size != self.minimumSize():
+            self.setMinimumSize(size)
+
+    def event(self, event):
+        if event.type() == QEvent.LayoutRequest:
+            self._sync()
+        return super().event(event)
+
+    def sizeHint(self):
+        return self.minimumSize()
+
+    def resizeEvent(self, event):
+        self.page.setGeometry(self.rect())
+        if self.compact:
+            self._sync()
+        super().resizeEvent(event)
+
+
 class ResponsivePage(QScrollArea):
     """Keep controls readable; move side panels below previews on small screens.
 
@@ -83,7 +125,8 @@ class ResponsivePage(QScrollArea):
         page.setMinimumSize(0, 0)
         if page.layout() is not None:
             page.layout().setSizeConstraint(QLayout.SetMinimumSize)
-        self.setWidget(page)
+        # The camera page's previews and settings scroll themselves; fit it to the window.
+        self.setWidget(FitHolder(page) if kind == 'camera' else page)
 
     def resizeEvent(self, event):
         self._adapt(self.viewport().width())
@@ -94,7 +137,9 @@ class ResponsivePage(QScrollArea):
         if compact == self._compact:
             return
         self._compact = compact
-        ui = self.page.ui
+        ui = getattr(self.page, 'ui', None)
+        if ui is None:
+            return
         if hasattr(ui, 'analysis_grid'):
             grid = ui.analysis_grid
             sidebar, auxiliary = ui.analysis_sidebar, ui.analysis_auxiliary
@@ -132,6 +177,10 @@ class ResponsivePage(QScrollArea):
             for view in (ui.FrameView, ui.FrameView_2):
                 view.setMinimumSize(260, 230)
         self.page.updateGeometry()
+        if isinstance(self.widget(), FitHolder):
+            self.page.layout().activate()
+            self.widget().compact = compact
+            self.widget()._sync()
 
 
 def style_main_window(window):
@@ -172,7 +221,7 @@ def style_main_window(window):
         wrapper = ResponsivePage(page, kind)
         window.responsive_pages.append(wrapper)
         tabs.addTab(wrapper, title)
-    tabs.setCurrentIndex(1)
+    tabs.setCurrentWidget(window.responsive_pages[[kind for _, kind, _ in pages].index('pitch')])
     window.ui.statusbar.showMessage('空白鍵  播放 / 暫停     A / D  逐幀移動     點選 FC / MER / BR  跳至關鍵幀     F / M / B  標註關鍵幀（2D 回放）')
     window.setMinimumSize(720, 480)
     screen = window.screen() or app.primaryScreen()

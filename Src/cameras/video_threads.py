@@ -11,6 +11,7 @@ from PyQt5.QtCore import QThread, pyqtSignal, QMutex
 
 from Src.calibration import calib_store
 from Src.paths import CAMERA_CONFIG_DIR, UI_DIR
+from Src.cameras.rate_meter import RateMeter
 
 # 舊格式的相機序號設定檔（已由 Db/Calibration/camera_roles.json 取代，仍保留相容）：
 # 放在 UI_Control 目錄下，格式為
@@ -234,6 +235,7 @@ class VideoCaptureThread(QThread):
         self.keep_raw = True
         self.raw = RawFrameBuffer(PRE_TRIGGER_FRAMES)
         self._raw_lock = threading.Lock()
+        self.rate = RateMeter()  # measured capture FPS, shown on 「相機設定」
         print(f"[VideoCaptureThread] front={SN1}  side={SN2}")
 
         self.camera1 = FlirCameraSystem(CONFIG,SN1)
@@ -282,6 +284,7 @@ class VideoCaptureThread(QThread):
             ret, frame1, frame2 = self.cameras.get_grayscale_images()
             if ret:
                 count += 1  # 先遞增計數
+                self.rate.tick()
                 if self.keep_raw:
                     # GetNDArray 指向 SDK 的記憶體，必須複製才能保留
                     self.raw.add((frame1.copy(), frame2.copy()))

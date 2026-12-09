@@ -55,6 +55,11 @@ class PitchReplayTests(unittest.TestCase):
         frames = [self.np.full((480, 640, 3), 50 + i, self.np.uint8) for i in range(12)]
         loader.video_frames, loader.video_frames_2 = frames, [x.copy() for x in frames]
         self.tab.initFrameSlider()
+        self.show_sidebar('回放')  # the layout follows the right sidebar's tab
+
+    def show_sidebar(self, title):
+        tabs = self.tab.ui.tabWidget
+        tabs.setCurrentIndex(next(i for i in range(tabs.count()) if tabs.tabText(i) == title))
 
     def close_tab(self):
         self.tab.timer.stop()
@@ -351,6 +356,7 @@ class PitchReplayTests(unittest.TestCase):
         self.assertFalse(self.np.array_equal(show.call_args_list[1].args[0], raw))
 
     def test_release_checkbox_draws_and_clears_without_changing_source_frames(self):
+        self.tab.single_video_mode = True  # the side video is on the left, where points are drawn
         self.set_poses()
         self.set_events()
         self.tab.br_points = [(100, 100)]
@@ -365,6 +371,30 @@ class PitchReplayTests(unittest.TestCase):
         self.assertEqual(self.tab.br_points, [(100, 100)])
         self.tab.ui.frameSlider.setValue(11)
         self.assertFalse(self.tab.ui.showBR_checkBox.isChecked())
+
+    def test_replay_shows_the_side_video_raw_left_and_with_skeleton_right(self):
+        loader = self.tab.video_loader
+        loader.video_frames_2 = [frame + 1 for frame in loader.video_frames]  # CF and CS differ
+        self.tab.ui.frameSlider.setValue(4)
+        with patch.object(self.tab, 'showImage') as show:
+            self.tab.updateFrame(frame_num=4)
+        left, right = (call.args for call in show.call_args_list[-2:])
+        self.assertIs(left[2], self.tab.ui.FrameView)
+        self.np.testing.assert_array_equal(left[0], loader.video_frames_2[4 - self.tab.frame_offset])
+        self.assertIs(right[2], self.tab.ui.FrameView_2)
+        self.assertEqual([label.text() for label in self.tab.ui.view_titles], ['側面 CS', '側面骨架'])
+        self.assertFalse(self.tab.ui.showSkeletonCheckBox.isEnabled())
+        # The 「即時」 tab shows CF left and CS right, also for a loaded CF + CS recording.
+        with patch.object(self.tab, 'showImage') as show:
+            self.show_sidebar('即時')
+        left, right = (call.args for call in show.call_args_list[-2:])
+        self.np.testing.assert_array_equal(left[0], loader.video_frames[4])
+        self.assertEqual([label.text() for label in self.tab.ui.view_titles], ['正面 CF', '側面 CS'])
+        self.assertTrue(self.tab.ui.showSkeletonCheckBox.isEnabled())
+        with patch.object(self.tab, 'showImage') as show:
+            self.show_sidebar('關鍵幀標註')
+        self.np.testing.assert_array_equal(show.call_args_list[-2].args[0],
+                                           loader.video_frames_2[4 - self.tab.frame_offset])
 
     def test_left_hand_events_measurements_and_overlays_use_right_leg_left_arm(self):
         from Src.UI_Control.tests.test_pitch_events import pitch_rows
@@ -601,7 +631,7 @@ class PitchReplayTests(unittest.TestCase):
             self.assertEqual(self.tab._apply_side_scale({'pitch_hand': 'right'}), .2)
         with patch.object(self.module, 'side_cm_per_px', return_value=None):
             self.assertIsNone(self.tab._apply_side_scale({}))
-        self.assertIn('側面距離', self.tab.ui.FC_label.toolTip())
+        self.assertIn('不換算公分', self.tab.ui.FC_label.toolTip())
 
     def test_old_rule_results_are_redetected(self):
         payload = {'video_name': 'CF_test', 'video_name_2': 'CS_test',

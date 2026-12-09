@@ -6,6 +6,7 @@ if __package__ in (None, ""):
     _sys.path.insert(0, str(_Path(__file__).resolve().parents[3]))
 
 from PyQt5.QtWidgets import *
+from Src.UI_Control.widgets.toggle_button import replace_checkbox
 from PyQt5.QtGui import QImage, QPixmap, QColor, QPainter, QFont, QPen
 from PyQt5.QtCore import Qt, QTimer, QRect, QEvent, QThread, pyqtSignal
 import numpy as np
@@ -268,6 +269,8 @@ class PosePitchTabControl(QWidget):
         super().__init__(parent)
         self.ui = Ui_pitch_ui()
         self.ui.setupUi(self)
+        # 「開啟相機」 is a button: 連接相機, and 中斷相機 while connected.
+        self.ui.cameraCheckBox = replace_checkbox(self.ui.cameraCheckBox)
         align_pitch_layout(self.ui)
         self._applyStartupWindowGeometry()
         self.model = model
@@ -290,6 +293,8 @@ class PosePitchTabControl(QWidget):
             "max_shoulder_angle_frame": None,
             "wrist_speed_frame": None,
         }
+        self.ui.tabWidget.currentChanged.connect(self._sidebar_changed)
+        self.apply_view_mode()
         self.setFocusPolicy(Qt.StrongFocus)
         app = QApplication.instance()
         if app is not None:
@@ -742,8 +747,7 @@ class PosePitchTabControl(QWidget):
             scale = side_cm_per_px(hand)
         self.pose_analyzer_2.cm_per_px = self.image_drawer_2.cm_per_px = scale
         self.pose_analyzer.cm_per_px = self.image_drawer.cm_per_px = None  # front camera: no scale
-        tip = "" if scale else ("沒有側面相機距離或側面內參，2D 跨步距離、出手點距離與手腕速度不換算公分。\n"
-                                "請到「2D 相機 → 左右投相機設定」填側面距離。")
+        tip = "" if scale else "沒有側面相機距離或側面內參，2D 跨步距離、出手點距離與手腕速度不換算公分。"
         for label in (self.ui.FC_label, self.ui.BR_label):
             label.setToolTip(tip)
         self.side_cm_per_px = scale
@@ -753,8 +757,45 @@ class PosePitchTabControl(QWidget):
         """當按下 PitcherID 的 OK 按鈕時觸發（空白時錄影存到 UnNamed）"""
         self.changePitcher()
 
+    LIVE_TITLES = ('正面 CF', '側面 CS')
+    REPLAY_TITLES = ('側面 CS', '側面骨架')
+
+    LIVE_SIDEBAR_TAB = "即時"
+
+    def is_live(self):
+        """The right sidebar chooses the layout: its 「即時」 tab shows the cameras, the other
+        tabs (回放, 關鍵幀標註) the replay layout, whatever is open or loaded."""
+        tabs = self.ui.tabWidget
+        return tabs.tabText(tabs.currentIndex()) == self.LIVE_SIDEBAR_TAB
+
+    def _sidebar_changed(self, _index):
+        self.apply_view_mode()
+        if self.is_video and self.video_loader.total_frames:
+            self.updateFrame(frame_num=self.ui.frameSlider.value())
+        elif not self.is_video and hasattr(self, '_last_display_frames'):
+            self.updateFrame(*self._last_display_frames)
+
+    def apply_view_mode(self):
+        """「即時」 tab: front CF left, side CS right, skeletons optional (on, both views, while
+        the pitch analysis runs). Other tabs: side CS raw left, side skeleton right; the skeleton
+        box only mirrors the analysis and cannot be clicked."""
+        live = self.is_live()
+        for label, text in zip(self.ui.view_titles, self.LIVE_TITLES if live else self.REPLAY_TITLES):
+            label.setText(text)
+        box = self.ui.showSkeletonCheckBox
+        analysing = live and self.ui.startPitchCheckBox.isChecked()
+        box.setEnabled(live and not analysing)
+        box.setToolTip("投球分析中固定顯示兩邊骨架" if analysing else
+                       "" if live else "回放時骨架隨「分析」顯示，不能手動切換")
+
     def toggleCamera(self, state:int):
         """Toggle the camera on/off based on checkbox state."""
+        try:
+            self._toggle_camera(state)
+        finally:
+            self.apply_view_mode()
+
+    def _toggle_camera(self, state:int):
         if state == 2 and self.single_video_scan_running:
             self.ui.cameraCheckBox.blockSignals(True)
             self.ui.cameraCheckBox.setChecked(False)
@@ -781,6 +822,8 @@ class PosePitchTabControl(QWidget):
             self.timer.start(timer_interval_ms)
             self.videoSilder(visible=False)
         else:
+            # Analysis needs the camera; a closed camera ends it (not a recording in progress).
+            self.ui.startPitchCheckBox.setCheckState(0)
             if self.camera is not None:
                 self.camera.toggleCamera(False)
             if self.timer is not None:
@@ -802,8 +845,9 @@ class PosePitchTabControl(QWidget):
         if state == 2:
             if not self.ui.cameraCheckBox.isChecked():
                 self.ui.startPitchCheckBox.setCheckState(0)
-                QMessageBox.warning(self, "無法開始投球模式", "請先開啟相機")
+                QMessageBox.warning(self, "無法開始投球模式", "請先連接相機")
                 return
+            # The analysis shows (and needs) the skeletons on both views.
             if not self.ui.showSkeletonCheckBox.isChecked():
                 self.ui.showSkeletonCheckBox.setCheckState(2)
              
@@ -814,6 +858,7 @@ class PosePitchTabControl(QWidget):
             self.is_pitching = False
             self.ui.StateLabel.setText(" ")
             self.ui.StateLabel.setStyleSheet("color: black;")
+        self.apply_view_mode()
 
     def toggleRecord(self, state:int):
         """Start or stop video recording."""
@@ -1819,9 +1864,11 @@ class PosePitchTabControl(QWidget):
             if latest is not None:
                 frame, frame_2 = latest[0].copy(), latest[1].copy()
                 t_detect = time.perf_counter()
+                if self.ui.showSkeletonCheckBox.isChecked():
+                    # Live skeletons are shown on both views; analysis uses the side one.
+                    self.pose_estimater.detectKpt(frame, is_video=False)
                 _, _, fps = self.pose_estimater_2.detectKpt(frame_2, is_video=False)
                 detect_ms = (time.perf_counter() - t_detect) * 1000.0
-                # _, _, fps = self.pose_estimater_2.detectKpt(frame_2, is_video=False)
                 t_analyze = time.perf_counter()
                 if self.is_pitching:
                     if self.ui.startPitchCheckBox.isChecked() and not self.ui.recordCheckBox.isChecked() and self.pose_estimater_2.person_id is None:
@@ -2130,24 +2177,32 @@ class PosePitchTabControl(QWidget):
             return
         self._last_display_frames = (frame, frame_2)
         countdown_time = self.updateTimers() 
-        drawed_img = self.image_drawer.drawInfo(frame, frame_num, self.pose_estimater.kpt_buffer, countdown_time)
+        live_view = self.is_live()
+        # 「即時」 layout: CF on the left, drawn only with the skeleton or the grid on. Otherwise
+        # the left is the raw side view, and drawing CF (a full-size copy) would be thrown away.
+        left_drawn = live_view and (self.ui.showSkeletonCheckBox.isChecked()
+                                    or self.ui.showLineCheckBox.isChecked())
+        drawed_img = (self.image_drawer.drawInfo(frame, frame_num, self.pose_estimater.kpt_buffer, countdown_time)
+                      if left_drawn else None)
         drawed_img_2 = self.image_drawer_2.drawInfo(frame_2, frame_num, self.pose_estimater_2.kpt_buffer, countdown_time)
+        # In a single-video replay both frames are the side video.
+        left_is_frame = live_view or self.single_video_mode
 
-        if self.show_br_points:
+        # Release points come from the first estimator: the front camera when live, the side
+        # video in single-video replay; they are drawn only where that view is on the left.
+        br_on_left = (self.show_br_points and left_is_frame
+                      and (not self.is_video or self.single_video_mode))
+        if br_on_left:
             frame = self._draw_br_points(frame)
-            drawed_img = self._draw_br_points(drawed_img)
+            if drawed_img is not None:
+                drawed_img = self._draw_br_points(drawed_img)
 
-        if self.is_video:
-            original = frame
-            self.showImage(original, self.view_scene, self.ui.FrameView)
-        else:
-            self.showImage(drawed_img if self.ui.showLineCheckBox.isChecked() else frame,
-                           self.view_scene, self.ui.FrameView)
+        left = frame if left_is_frame else frame_2
+        self.showImage(drawed_img if left_drawn else left, self.view_scene, self.ui.FrameView)
         self.showImage(drawed_img_2, self.view_scene_2, self.ui.FrameView_2)
 
         if self.fullscreen_view_1:
-            if self.is_video:
-                frame = original
+            frame = left
             qimg = QImage(frame, frame.shape[1], frame.shape[0], QImage.Format_RGB888).rgbSwapped()
             # self.fullscreen_view_1.resize(800, 600)
             self.fullscreen_view_1.set_frame(qimg)

@@ -43,13 +43,16 @@ from PyQt5.QtCore import Qt, QThread, QTimer, pyqtSignal
 from PyQt5.QtGui import QColor, QImage, QKeySequence, QPen, QPixmap
 from PyQt5.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog,
-    QFormLayout, QGraphicsScene, QGraphicsView, QGroupBox, QHBoxLayout,
-    QLabel, QMainWindow, QMessageBox, QPushButton, QShortcut, QSpinBox,
-    QStackedWidget, QTextEdit, QVBoxLayout, QWidget,
+    QFormLayout, QFrame, QGraphicsScene, QGraphicsView, QGroupBox, QHBoxLayout,
+    QLabel, QMainWindow, QMessageBox, QPushButton, QScrollArea, QShortcut, QSpinBox,
+    QStackedWidget, QTabWidget, QTextEdit, QVBoxLayout, QWidget,
 )
+from types import SimpleNamespace
+
+from Src.UI_Control.widgets.camera_tuning import CameraTuningPage
 
 from Src.calibration import calib_store
-from Src.calibration.board_defaults import DEFAULT_PATTERN, DEFAULT_SQUARE_MM
+from Src.calibration.board_defaults import WIZARD_PATTERN, WIZARD_SQUARE_MM
 from Src.calibration.calibration_workflow import (
     MIN_PAIRS, estimate_wand_fundamental, match_image_pairs,
     publish_calibration, publish_intrinsics, save_json, validate_intrinsic, validate_roles,
@@ -94,6 +97,9 @@ class CaptureWorker(QThread):
         super().__init__(parent)
         self.roles = roles
         self.latest = None
+        self.cameras = ()  # (front, side) once both are open; the settings page adjusts them
+        from Src.cameras.rate_meter import RateMeter
+        self.rate = RateMeter()
 
     def run(self):
         cameras = []
@@ -104,6 +110,7 @@ class CaptureWorker(QThread):
                 camera = FlirCameraSystem(str(CAMERA_CONFIG_DIR / config), sn)
                 cameras.append(camera)
             pair = DualFlirSystem(*cameras)
+            self.cameras = tuple(cameras)
             failures = 0
             while not self.isInterruptionRequested():
                 ok, front, side = pair.get_grayscale_images()
@@ -113,6 +120,7 @@ class CaptureWorker(QThread):
                         raise RuntimeError("雙機取像失敗，請確認 GPIO 同步線、USB 連接及其他程式是否占用相機。")
                     continue
                 failures = 0
+                self.rate.tick()
                 # Assignment is atomic; the UI reads both images from one pair.
                 self.latest = (time.monotonic(), cv2.cvtColor(front, cv2.COLOR_BayerBG2BGR),
                                cv2.cvtColor(side, cv2.COLOR_BayerBG2BGR))
@@ -120,6 +128,7 @@ class CaptureWorker(QThread):
             self.failed.emit(str(exc))
         finally:
             self.latest = None
+            self.cameras = ()
             for camera in reversed(cameras):
                 try:
                     camera.release()
@@ -213,12 +222,27 @@ class CalibrationWindow(QMainWindow):
         self.job = None
         self.after_capture = None
         self.last_capture_time = None
+        self.tune_capture = None
+        self.tabs = QTabWidget()
+        self.setCentralWidget(self.tabs)
         central = QWidget()
-        self.setCentralWidget(central)
+        self.tabs.addTab(central, "校正流程")
         layout = QVBoxLayout(central)
+        # Steps and the cancel / next buttons share one row, leaving the height to the pages.
+        header = QHBoxLayout()
         self.step_label = QLabel("1 設定 → 2 正面內參 → 3 側面內參 → 4 拍照 → 5 標註與計算")
-        self.step_label.setStyleSheet("font-size: 18px; font-weight: bold; padding: 8px;")
-        layout.addWidget(self.step_label)
+        self.step_label.setStyleSheet("font-size: 18px; font-weight: bold; padding: 4px;")
+        header.addWidget(self.step_label, 1)
+        self.cancel_button = QPushButton("取消本次校正")
+        self.cancel_button.clicked.connect(self.cancel)
+        self.next_button = QPushButton("開始校正")
+        self.next_button.setMinimumHeight(38)
+        self.next_button.setMinimumWidth(160)
+        self.next_button.setStyleSheet("font-weight: bold;")
+        self.next_button.clicked.connect(self.advance)
+        header.addWidget(self.cancel_button)
+        header.addWidget(self.next_button)
+        layout.addLayout(header)
         self.instructions = QLabel()
         self.instructions.setWordWrap(True)
         layout.addWidget(self.instructions)
@@ -230,61 +254,166 @@ class CalibrationWindow(QMainWindow):
         self.log_area.setReadOnly(True)
         self.log_area.setMaximumHeight(140)
         layout.addWidget(self.log_area)
-        actions = QHBoxLayout()
-        self.cancel_button = QPushButton("取消本次校正")
-        self.cancel_button.clicked.connect(self.cancel)
-        self.next_button = QPushButton("開始校正")
-        self.next_button.setMinimumHeight(42)
-        self.next_button.clicked.connect(self.advance)
-        actions.addWidget(self.cancel_button)
-        actions.addStretch()
-        actions.addWidget(self.next_button)
-        layout.addLayout(actions)
         self.space = QShortcut(QKeySequence("Space"), self)
         self.space.activated.connect(self.capture_sample)
         self.preview = QTimer(self)
         self.preview.timeout.connect(self.update_preview)
         self.preview.start(100)
+        self.make_tuning_page()
         self.reset_ui()
         self.scan_cameras()
 
+    # ---- 相機參數分頁（與 main.py 相同的頁面） ----
+
+    def make_tuning_page(self):
+        opener = SimpleNamespace(is_open=self._tuning_open, set_open=self._set_tuning_open,
+                                 blocked=self._tuning_blocked)
+        self.tuning = CameraTuningPage(self._tuning_cameras, self._tuning_frames, opener=opener,
+                                       fps=self._tuning_fps,
+                                       idle_text="按「連接相機」連接正面與側面相機（序號依「校正流程」的設定）。")
+        self.tabs.addTab(self.tuning, "相機參數")
+        self.tabs.currentChanged.connect(self._tab_changed)
+
+    def _tuning_worker(self):
+        # During the photo step the wizard's own pair is adjusted; otherwise the page's pair.
+        return self.capture if self.capture is not None else self.tune_capture
+
+    def _tuning_cameras(self):
+        worker = self._tuning_worker()
+        cameras = tuple(worker.cameras) if worker is not None else ()
+        return cameras if len(cameras) == 2 else (None, None)
+
+    def _tuning_frames(self):
+        worker = self._tuning_worker()
+        pair = worker.latest if worker is not None else None
+        if pair is None or time.monotonic() - pair[0] > 2:
+            return None
+        return pair[1], pair[2]
+
+    def _tuning_fps(self):
+        worker = self._tuning_worker()
+        return worker.rate.value if worker is not None and worker.cameras else None
+
+    def _tuning_open(self):
+        return self._tuning_worker() is not None
+
+    def _tuning_blocked(self):
+        if self.job is not None:
+            return "正在計算校正，完成後才能調整相機。"
+        if self.panel is not None:
+            return "內參拍攝中，相機由「校正流程」使用；完成或取消這一步後再調整。"
+        if self.capture is not None:
+            return "相機由「校正流程」的拍照步驟使用中，下方可直接調整；要關閉請回到「校正流程」。"
+        return ""
+
+    def _set_tuning_open(self, checked):
+        blocked = self._tuning_blocked()
+        if blocked:
+            return blocked
+        if not checked:
+            self.stop_tuning_capture()
+            return ""
+        if self.tune_capture is not None:
+            return ""
+        roles = self.roles if self.roles is not None and self.state != "setup" else (
+            self.front_combo.currentText().strip(), self.side_combo.currentText().strip())
+        try:
+            validate_roles(*roles)
+        except Exception as exc:
+            return "請先在「校正流程」選擇正面與側面相機序號：{}".format(exc)
+        self.tune_capture = CaptureWorker(roles, self)
+        self.tune_capture.failed.connect(self._tuning_failed)
+        self.tune_capture.finished.connect(self._tuning_stopped)
+        self.tune_capture.start()
+        self.log("相機參數：正在連接正面 SN{}、側面 SN{}…".format(*roles))
+        return ""
+
+    def _tuning_failed(self, message):
+        self.log("相機參數：{}".format(message))
+        self.tuning.status.setText(message)
+
+    def _tuning_stopped(self):
+        worker = self.sender()
+        if worker is self.tune_capture:
+            self.tune_capture = None
+        if worker is not None:
+            worker.deleteLater()
+
+    def stop_tuning_capture(self):
+        """Release the page's cameras before the wizard opens them (blocks briefly)."""
+        worker = self.tune_capture
+        if worker is None:
+            return
+        self.tuning.flush()
+        worker.requestInterruption()
+        worker.wait(5000)
+        self.tune_capture = None
+
+    def _tab_changed(self, index):
+        if self.tabs.widget(index) is not self.tuning:
+            self.stop_tuning_capture()
+        self.tuning.sync()
+
     def make_setup_page(self):
-        self.setup_page = QWidget()
-        layout = QVBoxLayout(self.setup_page)
-        box = QGroupBox("相機與棋盤格設定")
-        form = QFormLayout(box)
+        # Cameras on the left, board and threshold on the right, so the page fits a laptop's
+        # height; it still scrolls if the window is shorter.
+        self.setup_page = QScrollArea()
+        self.setup_page.setWidgetResizable(True)
+        self.setup_page.setFrameShape(QFrame.NoFrame)
+        content = QWidget()
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(0, 0, 0, 0)
+        columns = QHBoxLayout()
+        cameras = QGroupBox("相機")
+        form = QFormLayout(cameras)
         self.front_combo, self.side_combo = QComboBox(), QComboBox()
         for combo in (self.front_combo, self.side_combo):
             combo.setEditable(True)
-        form.addRow("正面相機序號（primary）", self.front_combo)
-        form.addRow("側面相機序號（secondary）", self.side_combo)
-        self.scan_button = QPushButton("重新掃描相機")
+            combo.setMinimumWidth(150)
+            combo.setToolTip("下拉選單先列出目前連接的相機，其次是已有內參的序號；也可以直接輸入。")
+        form.addRow("正面 CF 序號", self.front_combo)
+        form.addRow("側面 CS 序號", self.side_combo)
+        self.scan_button = QPushButton("偵測相機")
+        self.scan_button.setToolTip("重新列出目前連接的相機序號")
         self.scan_button.clicked.connect(self.scan_cameras)
         form.addRow(self.scan_button)
         self.scan_status = QLabel()
         self.scan_status.setWordWrap(True)
         form.addRow(self.scan_status)
-        self.reuse = QCheckBox("沿用這兩台已有內參，只重做外參（鏡頭、焦距、解析度須相同）")
+        self.reuse = QCheckBox("沿用這兩台已有內參，只重做外參")
+        self.reuse.setToolTip("鏡頭、焦距、解析度須與當時內參相同。")
         form.addRow(self.reuse)
-        self.intrinsic_only = QCheckBox("只做內參（外參改用 RoMa：在校正中心選 RoMa，不拍校正桿）")
+        self.intrinsic_only = QCheckBox("只做內參（外參改用 RoMa）")
+        self.intrinsic_only.setToolTip("外參改在校正中心選 RoMa，不拍校正桿。")
         form.addRow(self.intrinsic_only)
+        columns.addWidget(cameras, 3)
+        board = QGroupBox("棋盤格與外參")
+        form = QFormLayout(board)
         self.cols, self.rows = QSpinBox(), QSpinBox()
-        for spin, value in zip((self.cols, self.rows), DEFAULT_PATTERN):
+        for spin, value in zip((self.cols, self.rows), WIZARD_PATTERN):
             spin.setRange(3, 30)
             spin.setValue(value)
         self.square = QDoubleSpinBox()
         self.square.setRange(0.1, 1000)
-        self.square.setValue(DEFAULT_SQUARE_MM)
+        self.square.setValue(WIZARD_SQUARE_MM)
         self.square.setSuffix(" mm")
-        form.addRow("棋盤格內角點：寬（格子數 − 1）", self.cols)
-        form.addRow("棋盤格內角點：高（格子數 − 1）", self.rows)
-        form.addRow("每格實際邊長", self.square)
+        form.addRow("內角點：寬", self.cols)
+        form.addRow("內角點：高", self.rows)
+        form.addRow("每格邊長", self.square)
+        self.board_hint = QLabel()
+        self.board_hint.setWordWrap(True)
+        self.board_hint.setStyleSheet("color: #6b7280;")
+        form.addRow(self.board_hint)
+        for spin in (self.cols, self.rows):
+            spin.valueChanged.connect(self._update_board_hint)
         self.threshold = QDoubleSpinBox()
         self.threshold.setRange(0.1, 10)
         self.threshold.setValue(3)
         self.threshold.setSuffix(" px")
         form.addRow("外參內點誤差門檻", self.threshold)
-        layout.addWidget(box)
+        self._update_board_hint()
+        columns.addWidget(board, 2)
+        layout.addLayout(columns)
         note = QLabel("準備：固定兩台相機與焦距，關閉 main.py / SpinView 等占用相機的程式。\n"
                       "內參：每台拍至少 15 組不同位置、距離及傾斜角度的棋盤格。\n"
                       "外參：接 GPIO 同步線，拍至少 4 組不同位置、角度與深度的校正桿。\n"
@@ -293,7 +422,12 @@ class CalibrationWindow(QMainWindow):
         note.setWordWrap(True)
         layout.addWidget(note)
         layout.addStretch()
+        self.setup_page.setWidget(content)
         self.pages.addWidget(self.setup_page)
+
+    def _update_board_hint(self):
+        self.board_hint.setText("內角點＝格子數 − 1：{} × {} 內角點的棋盤是 {} × {} 格。".format(
+            self.cols.value(), self.rows.value(), self.cols.value() + 1, self.rows.value() + 1))
 
     def make_pair_page(self):
         self.pair_page = QWidget()
@@ -340,6 +474,17 @@ class CalibrationWindow(QMainWindow):
 
     def log(self, message):
         self.log_area.append("[{}] {}".format(datetime.now().strftime("%H:%M:%S"), message))
+        if self.panel is not None:
+            self.panel.log(message)
+
+    def fit_to_screen(self):
+        """Never open larger than the screen's free area (laptops are often 1280 × 680 logical)."""
+        screen = (self.screen() if hasattr(self, "screen") else None) or QApplication.primaryScreen()
+        if screen is None:
+            return
+        area = screen.availableGeometry()
+        self.resize(min(1200, int(area.width() * 0.95)), min(900, int(area.height() * 0.92)))
+        self.move(area.center() - self.rect().center())
 
     def fail(self, message):
         self.log(message)
@@ -460,6 +605,8 @@ class CalibrationWindow(QMainWindow):
         sample_dir.mkdir(parents=True, exist_ok=True)
 
         class Collector(calib.CalibWindow):
+            TUNING_TAB = False  # this wizard has its own 「相機參數」 tab
+
             def __init__(collector):
                 collector.sample_files = []
                 super().__init__()
@@ -491,9 +638,8 @@ class CalibrationWindow(QMainWindow):
         self.state = "intrinsic_{}".format(role_index)
         self.panel = Collector()
         self.panel.timer.stop()
-        self.panel.lbl_view.setMinimumHeight(280)
-        self.panel.log_area.setMinimumHeight(80)
-        self.panel.log_area.setMaximumHeight(120)
+        self.panel.lbl_view.setMinimumHeight(220)
+        self.fit_panel_log(self.panel)
         # The wizard owns camera, method, output location and board spec.
         for card in (self.panel.method_card, self.panel.camera_card, self.panel.target_card):
             card.hide()
@@ -520,9 +666,24 @@ class CalibrationWindow(QMainWindow):
         self.pages.setCurrentWidget(self.panel)
         self.panel.timer.start(60)
         title = "正面" if role_index == 0 else "側面"
-        self.instructions.setText("{} SN{}：移動、傾斜棋盤格，按空白鍵擷取至少 15 組；完成後按右下角計算。"
+        self.instructions.setText("{} SN{}：移動、傾斜棋盤格，按空白鍵擷取至少 15 組；完成後按右上角計算。"
                                   .format(title, sn))
         self.next_button.setText("計算{}內參並繼續".format(title))
+
+    def fit_panel_log(self, panel):
+        """Laptop layout: the step's log fills the left column under the settings cards
+        (that space was empty) instead of stacking a second log under the preview."""
+        left = panel.findChild(QWidget, "leftPane")
+        layout = left.layout() if left is not None else None
+        if layout is not None:
+            last = layout.itemAt(layout.count() - 1)
+            if last is not None and last.spacerItem() is not None:
+                layout.takeAt(layout.count() - 1)
+            layout.addWidget(panel.log_area, 1)
+        panel.log_area.setMinimumHeight(60)
+        panel.log_area.setMaximumHeight(16777215)
+        # The window's own log would repeat the panel's; wizard messages go to both.
+        self.log_area.hide()
 
     def dispose_panel(self):
         if self.panel is not None:
@@ -531,6 +692,7 @@ class CalibrationWindow(QMainWindow):
             self.pages.removeWidget(self.panel)
             self.panel.deleteLater()
             self.panel = None
+        self.log_area.show()
 
     def start_job(self, function, success):
         self.next_button.setEnabled(False)
@@ -685,6 +847,8 @@ class CalibrationWindow(QMainWindow):
     def capture_sample(self):
         if self.job is not None or self.after_capture is not None:
             return
+        if self.tabs.currentWidget() is self.tuning:
+            return  # Space while adjusting the cameras must not take a calibration photo
         if self.state.startswith("intrinsic") and self.panel is not None:
             self.panel.capture_sample()
         elif self.state == "capture":
@@ -842,6 +1006,8 @@ class CalibrationWindow(QMainWindow):
             event.ignore()
             self.stop_capture(self.close)
             return
+        self.stop_tuning_capture()
+        self.tuning.stop()
         self.dispose_panel()
         if self.session is not None and self.state not in ("setup", "done"):
             try:
@@ -859,8 +1025,14 @@ def main():
         import Src.calibration.calib as calib
     except ImportError:
         pass
+    from Src.UI_Control.widgets.appearance import configure_high_dpi
+    # Scale with Windows display scaling (125 % / 150 % on laptops) like main.py.
+    configure_high_dpi()
+    from Src.common.error_hook import install_error_hook
+    install_error_hook()
     app = QApplication(sys.argv)
     window = CalibrationWindow()
+    window.fit_to_screen()
     window.show()
     return app.exec_()
 

@@ -7,15 +7,16 @@
 使用方式（專案根目錄）：
     python Src/calibration/calib.py
 
-左欄依序設定：
+右欄依序設定（左邊是相機畫面）：
     1. 校正方法：即時拍攝，或讀取已拍好的照片資料夾
     2. 相機：即時拍攝時連接相機；讀照片時填照片所屬的相機序號
     3. 儲存位置：左投／右投、CF（正面）／CS（側面）
     4. 棋盤格規格（內角點數與每格邊長）
     5. 鏡頭焦距（選填）：只用來檢查 fx，以及長焦時鎖住畸變
-    6. 擷取與校正：每隔幾秒自動擷取（板子拿穩才拍），也可按空白鍵手動擷取
+    6. 擷取與校正：切換「自動擷取」（每隔幾秒，板子拿穩才拍）或「手動擷取」（按鈕或空白鍵）
 
-右欄是預覽畫面，下方顯示還缺哪些位置、角度；樣本夠了按「執行校正」。
+左邊是預覽畫面（可勾「輔助線」），下方顯示還缺哪些位置、角度；樣本夠了按「執行校正」。
+「相機設定」分頁與主程式相同：開啟主程式設定的正面／側面相機，調整曝光、增益、白平衡。
 
 輸出（<日期> 為拍攝當天，讀照片時沿用照片資料夾的日期）：
     Db/Calibration/Intrinsics/Intrinsic_<日期>/Right_CF|Right_CS|Left_CF|Left_CS/<序號>_<日期>_<隨機碼>/  每次拍攝的照片
@@ -44,14 +45,17 @@ from PyQt5.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
                              QHBoxLayout, QGridLayout, QPushButton, QLabel, QTextEdit,
                              QComboBox, QSpinBox, QDoubleSpinBox, QFrame, QScrollArea,
                              QMessageBox, QFileDialog, QLineEdit, QProgressDialog,
-                             QCheckBox, QButtonGroup, QProgressBar, QSizePolicy)
+                             QCheckBox, QButtonGroup, QProgressBar, QSizePolicy, QStackedWidget, QTabWidget)
 from PyQt5.QtCore import QTimer, Qt, QUrl
 from PyQt5.QtGui import QImage, QPixmap, QDesktopServices, QFont
 
 import PySpin
 from Src.cameras.single_camera.flir_camera_system import FlirCameraSystem
 from Src.calibration import calib_store
-from Src.calibration.board_defaults import DEFAULT_PATTERN, DEFAULT_SQUARE_MM
+from Src.calibration.board_defaults import WIZARD_PATTERN, WIZARD_SQUARE_MM
+from Src.common.guides import draw_guides
+from Src.UI_Control.widgets.toggle_button import CheckButton
+from Src.UI_Control.widgets.appearance import STYLESHEET as MAIN_STYLESHEET
 
 from Src.paths import CAMERA_CONFIG_DIR, DB_DIR
 CONFIG_PATH = str(CAMERA_CONFIG_DIR / "GH3_camera_config.yaml")
@@ -153,41 +157,33 @@ def board_geometry(corners, pattern, image_size):
 
 # ---------- 外觀 ----------
 
-STYLE = """
-QMainWindow, QWidget#root { background: #f3f5f9; }
+STYLE = MAIN_STYLESHEET + """
+QMainWindow, QWidget#root, QWidget#tuningRoot { background: #edf2f7; }
 QScrollArea { border: none; background: transparent; }
-QWidget#leftPane { background: transparent; }
-QFrame#card { background: #ffffff; border: 1px solid #e2e6ee; border-radius: 10px; }
-QLabel#cardTitle { font-size: 14px; font-weight: 600; color: #1f2937; }
-QLabel#stepBadge { background: #2563eb; color: white; border-radius: 11px; font-weight: 600;
-                   min-width: 22px; max-width: 22px; min-height: 22px; max-height: 22px; }
-QLabel#hint { color: #6b7280; font-size: 12px; }
-QLabel#path { color: #374151; font-size: 12px; background: #f6f8fb; border: 1px solid #e5e7eb;
+QWidget#optionsPane { background: transparent; }
+QFrame#card { background: #ffffff; border: 1px solid #dce5ef; border-radius: 8px; }
+QLabel#cardTitle { font-weight: 600; color: #365474; }
+QLabel#stepBadge { background: #087f8c; color: white; border-radius: 12px; font-weight: 600;
+                   min-width: 24px; max-width: 24px; min-height: 24px; max-height: 24px; }
+QLabel#hint { color: #5f7186; }
+QLabel#path { color: #24354b; background: #f3f7fb; border: 1px solid #dce5ef;
               border-radius: 6px; padding: 4px 6px; }
-QLabel#status { font-size: 13px; font-weight: 600; padding: 4px 2px; }
-QLabel#summary { font-size: 13px; color: #374151; }
-QPushButton { padding: 6px 12px; border: 1px solid #cfd6e1; border-radius: 6px; background: #ffffff;
-              color: #1f2937; }
-QPushButton:hover { background: #eef3ff; border-color: #9db6f5; }
-QPushButton:disabled { color: #a3abb8; background: #f3f4f6; border-color: #e5e7eb; }
-QPushButton#primary { background: #2563eb; color: white; border: none; font-weight: 600; padding: 9px 14px; }
-QPushButton#primary:hover { background: #1d4ed8; }
-QPushButton#primary:disabled { background: #a9bff2; color: #eef2fb; }
-QPushButton#record { background: #16a34a; color: white; border: none; font-weight: 600; padding: 8px 14px; }
-QPushButton#record:hover { background: #15803d; }
-QPushButton#record:checked { background: #dc2626; }
-QPushButton#record:disabled { background: #a7d8b8; color: #f0faf3; }
-QPushButton#seg { border-radius: 0px; padding: 7px 10px; }
-QPushButton#seg:checked { background: #2563eb; color: white; border-color: #2563eb; font-weight: 600; }
-QComboBox, QSpinBox, QDoubleSpinBox, QLineEdit { padding: 4px 6px; border: 1px solid #cfd6e1;
-              border-radius: 6px; background: #ffffff; min-height: 20px; }
-QComboBox:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled, QLineEdit:disabled { background: #f3f4f6; color: #8a93a3; }
-QTextEdit#log { background: #ffffff; border: 1px solid #e2e6ee; border-radius: 8px; font-family: Consolas, 'Microsoft JhengHei UI';
-                font-size: 12px; color: #374151; }
-QProgressBar { border: 1px solid #d6dbe4; border-radius: 6px; background: #eef1f6; height: 14px; text-align: center;
-               font-size: 11px; }
-QProgressBar::chunk { background: #22c55e; border-radius: 5px; }
-QLabel#preview { background: #111827; color: #9ca3af; border-radius: 10px; font-size: 15px; }
+QLabel#status { font-weight: 600; padding: 4px 2px; }
+QLabel#summary { color: #24354b; }
+QPushButton#primary { background: #087f8c; color: white; border-color: #087f8c; font-weight: 600; padding: 7px 14px; }
+QPushButton#primary:hover { background: #096d78; }
+QPushButton#primary:disabled { background: #9fc9cd; color: #eef6f7; border-color: #9fc9cd; }
+QPushButton#record { background: #087f8c; color: white; border-color: #087f8c; font-weight: 600; padding: 7px 14px; }
+QPushButton#record:hover { background: #096d78; }
+QPushButton#record:checked { background: #c62828; border-color: #c62828; }
+QPushButton#record:disabled { background: #9fc9cd; color: #eef6f7; border-color: #9fc9cd; }
+QPushButton#seg { border-radius: 0px; padding: 6px 10px; }
+QPushButton#seg:checked { background: #087f8c; color: white; border-color: #087f8c; font-weight: 600; }
+QTextEdit#log { background: #ffffff; border: 1px solid #dce5ef; border-radius: 8px;
+                font-family: Consolas, 'Microsoft JhengHei'; color: #24354b; }
+QProgressBar { border: 1px solid #dce5ef; border-radius: 6px; background: #eaf0f6; text-align: center; }
+QProgressBar::chunk { background: #14a6a1; border-radius: 5px; }
+QLabel#preview { background: #172a3e; color: #9fb3c8; border-radius: 6px; }
 """
 
 CHIP_STYLE = {
@@ -196,6 +192,25 @@ CHIP_STYLE = {
     "optional": "background:#f3f4f6; color:#6b7280; border:1px solid #e5e7eb;",
 }
 
+
+
+class FirstPageSized(QStackedWidget):
+    """A stack whose size is always its first page's (擷取: 自動 sets it, 手動 fits inside)."""
+
+    def _first(self):
+        return self.widget(0)
+
+    def sizeHint(self):
+        return self._first().sizeHint() if self.count() else super().sizeHint()
+
+    def minimumSizeHint(self):
+        return self._first().minimumSizeHint() if self.count() else super().minimumSizeHint()
+
+    def hasHeightForWidth(self):
+        return self.count() > 0 and self._first().hasHeightForWidth()
+
+    def heightForWidth(self, width):
+        return self._first().heightForWidth(width) if self.count() else super().heightForWidth(width)
 
 class CalibWindow(QMainWindow):
     # 預覽效能：全解析度偵測太慢，預覽改用縮圖且降低偵測頻率；實際擷取樣本仍用全解析度
@@ -228,10 +243,15 @@ class CalibWindow(QMainWindow):
                    ("horizontal", "左右傾斜", "板子往左或往右轉 ≥ 20°"),
                    ("diagonal", "斜向傾斜", "板子沿對角線方向轉 ≥ 20°")]
 
+    # The standalone window adds a 「相機設定」 tab like main.py's; calibrate.py embeds this
+    # window as one step of its wizard and has its own camera page, so it turns this off.
+    TUNING_TAB = True
+
     def __init__(self):
         super().__init__()
         self.setWindowTitle("相機內參校正")
         self.resize(1400, 920)
+        self.tune_capture = None
 
         self.camera = None
         self.connected_sn = None
@@ -326,14 +346,21 @@ class CalibWindow(QMainWindow):
         self.setStyleSheet(STYLE)
         root = QWidget()
         root.setObjectName("root")
-        self.setCentralWidget(root)
+        if self.TUNING_TAB:
+            self.tabs = QTabWidget()
+            self.tabs.addTab(root, "內參校正")
+            self.intrinsic_page = root
+            self.setCentralWidget(self.tabs)
+        else:
+            self.tabs = None
+            self.setCentralWidget(root)
         main = QHBoxLayout(root)
         main.setContentsMargins(14, 14, 14, 14)
         main.setSpacing(14)
 
-        # ---- 左欄：設定 ----
+        # ---- 右欄：設定（畫面在左欄） ----
         left = QWidget()
-        left.setObjectName("leftPane")
+        left.setObjectName("optionsPane")
         left_layout = QVBoxLayout(left)
         left_layout.setContentsMargins(0, 0, 4, 0)
         left_layout.setSpacing(8)
@@ -341,7 +368,7 @@ class CalibWindow(QMainWindow):
         scroll.setWidgetResizable(True)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         scroll.setWidget(left)
-        scroll.setFixedWidth(410)
+        scroll.setFixedWidth(450)
         main.addWidget(scroll)
 
         # 1. 校正方法
@@ -362,15 +389,13 @@ class CalibWindow(QMainWindow):
         cam_row = QHBoxLayout(self.live_camera_row)
         cam_row.setContentsMargins(0, 0, 0, 0)
         self.btn_refresh = self._button("重新掃描")
-        self.btn_connect = self._button("連接", "primary")
-        self.btn_disconnect = self._button("中斷連接")
+        # One button: 連接相機, and 中斷相機 while connected.
+        self.btn_connect = CheckButton()
+        self.btn_connect.setFocusPolicy(Qt.NoFocus)   # 空白鍵留給「手動擷取」
         self.btn_refresh.clicked.connect(self.refresh_cameras)
-        self.btn_connect.clicked.connect(self.connect_camera)
-        self.btn_disconnect.clicked.connect(self.disconnect_camera)
-        self.btn_disconnect.setEnabled(False)
+        self.btn_connect.clicked.connect(self._connect_clicked)
         cam_row.addWidget(self.btn_refresh)
         cam_row.addWidget(self.btn_connect, 1)
-        cam_row.addWidget(self.btn_disconnect)
         lay.addWidget(self.live_camera_row)
         self.photo_sn_row = QWidget()
         sn_row = QHBoxLayout(self.photo_sn_row)
@@ -413,19 +438,19 @@ class CalibWindow(QMainWindow):
         left_layout.addWidget(self.target_card)
 
         # 4. 棋盤格
-        self.board_card, lay = self._card(4, "棋盤格規格", "內角點 = 格數 − 1（例：9 × 8 格的板子填 8 × 7）")
+        self.board_card, lay = self._card(4, "棋盤格規格", "內角點 = 格數 − 1（例：9 × 6 格的板子填 8 × 5）")
         grid = QGridLayout()
         grid.setHorizontalSpacing(8)
         self.spn_cols = QSpinBox()
         self.spn_cols.setRange(3, 30)
-        self.spn_cols.setValue(DEFAULT_PATTERN[0])
+        self.spn_cols.setValue(WIZARD_PATTERN[0])
         self.spn_rows = QSpinBox()
         self.spn_rows.setRange(3, 30)
-        self.spn_rows.setValue(DEFAULT_PATTERN[1])
+        self.spn_rows.setValue(WIZARD_PATTERN[1])
         self.spn_square = QDoubleSpinBox()
         self.spn_square.setRange(0.1, 1000.0)
         self.spn_square.setDecimals(2)
-        self.spn_square.setValue(DEFAULT_SQUARE_MM)
+        self.spn_square.setValue(WIZARD_SQUARE_MM)
         self.spn_square.setSuffix(" mm")
         grid.addWidget(QLabel("內角點 寬"), 0, 0)
         grid.addWidget(self.spn_cols, 0, 1)
@@ -460,6 +485,14 @@ class CalibWindow(QMainWindow):
         self.live_group = QWidget()
         live = QVBoxLayout(self.live_group)
         live.setContentsMargins(0, 0, 0, 0)
+        # Switch between 自動擷取 and 手動擷取; each shows only its own controls.
+        mode_row, self.capture_mode_group, self.capture_mode_buttons = self._segmented(
+            (("auto", "自動擷取"), ("manual", "手動擷取")))
+        self.capture_mode_buttons["auto"].setChecked(True)
+        live.addLayout(mode_row)
+        self.auto_group = QWidget()
+        auto = QVBoxLayout(self.auto_group)
+        auto.setContentsMargins(0, 0, 0, 0)
         interval_row = QHBoxLayout()
         self.spn_interval = QDoubleSpinBox()
         self.spn_interval.setRange(1.0, 10.0)
@@ -471,16 +504,25 @@ class CalibWindow(QMainWindow):
         interval_row.addWidget(self.spn_interval)
         interval_row.addWidget(QLabel("擷取一次（建議 3 秒）"))
         interval_row.addStretch()
-        live.addLayout(interval_row)
-        live.addWidget(self._hint("板子拿穩、且與已拍樣本明顯不同才會收下。"))
-        live_buttons = QHBoxLayout()
+        auto.addLayout(interval_row)
+        auto.addWidget(self._hint("板子拿穩、且與已拍樣本明顯不同才會收下。"))
         self.btn_auto = self._button("▶ 開始自動擷取", "record", checkable=True)
         self.btn_auto.toggled.connect(self._toggle_auto)
-        self.btn_capture = self._button("手動擷取（空白鍵）")
+        auto.addWidget(self.btn_auto)
+        self.manual_group = QWidget()
+        manual = QVBoxLayout(self.manual_group)
+        manual.setContentsMargins(0, 0, 0, 0)
+        manual.addWidget(self._hint("板子拿穩後按下方按鈕或空白鍵，擷取一組。"))
+        self.btn_capture = self._button("擷取一組（空白鍵）", "primary")
         self.btn_capture.clicked.connect(self.capture_sample)
-        live_buttons.addWidget(self.btn_auto, 1)
-        live_buttons.addWidget(self.btn_capture)
-        live.addLayout(live_buttons)
+        manual.addWidget(self.btn_capture)
+        manual.addStretch()
+        # One stack for both: the card keeps the 自動擷取 height whichever is shown.
+        self.capture_stack = FirstPageSized()
+        self.capture_stack.addWidget(self.auto_group)
+        self.capture_stack.addWidget(self.manual_group)
+        live.addWidget(self.capture_stack)
+        self.capture_mode_group.buttonToggled.connect(self._capture_mode_changed)
         lay.addWidget(self.live_group)
 
         self.photo_group = QWidget()
@@ -508,24 +550,30 @@ class CalibWindow(QMainWindow):
         left_layout.addWidget(self.capture_card)
         left_layout.addStretch()
 
-        # ---- 右欄：畫面、指引、紀錄 ----
+        # ---- 左欄：畫面、指引、紀錄 ----
         right = QVBoxLayout()
-        right.setSpacing(10)
-        main.addLayout(right, 1)
+        right.setSpacing(8)
+        main.insertLayout(0, right, 1)
 
         self.lbl_view = QLabel("尚未連接相機")
         self.lbl_view.setObjectName("preview")
         self.lbl_view.setAlignment(Qt.AlignCenter)
-        self.lbl_view.setMinimumHeight(420)
+        # Only the picture gives way on a short (laptop) screen; the guide below keeps its size.
+        self.lbl_view.setMinimumHeight(200)
         self.lbl_view.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
         right.addWidget(self.lbl_view, 1)
 
+        status_row = QHBoxLayout()
         self.lbl_status = QLabel("")
         self.lbl_status.setObjectName("status")
-        right.addWidget(self.lbl_status)
+        status_row.addWidget(self.lbl_status, 1)
+        right.addLayout(status_row)
 
         guide = QFrame()
         guide.setObjectName("card")
+        # Never squeezed below its natural height (位置／角度 chips stay readable on laptops).
+        guide.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Minimum)
+        self.guide_card = guide
         guide_layout = QHBoxLayout(guide)
         guide_layout.setContentsMargins(14, 12, 14, 12)
         guide_layout.setSpacing(18)
@@ -583,7 +631,14 @@ class CalibWindow(QMainWindow):
         summary_box = QVBoxLayout()
         title = QLabel("樣本")
         title.setObjectName("cardTitle")
-        summary_box.addWidget(title)
+        self.chk_guides = QCheckBox("輔助線")
+        self.chk_guides.setToolTip("在畫面上顯示三等分線與中心十字")
+        self.chk_guides.setFocusPolicy(Qt.NoFocus)   # 空白鍵留給「手動擷取」
+        title_row = QHBoxLayout()
+        title_row.addWidget(title)
+        title_row.addStretch()
+        title_row.addWidget(self.chk_guides)   # 樣本 title's right end
+        summary_box.addLayout(title_row)
         self.progress = QProgressBar()
         self.progress.setRange(0, self.MIN_SAMPLES)
         self.progress.setFormat("%v / %m 組")
@@ -599,11 +654,13 @@ class CalibWindow(QMainWindow):
         self.log_area = QTextEdit()
         self.log_area.setObjectName("log")
         self.log_area.setReadOnly(True)
-        self.log_area.setMinimumHeight(110)
-        self.log_area.setMaximumHeight(170)
+        self.log_area.setMinimumHeight(70)
+        self.log_area.setMaximumHeight(150)
         right.addWidget(self.log_area)
 
         self._apply_method()
+        if self.tabs is not None:
+            self._make_tuning_tab()
 
     def log(self, msg):
         # 最新訊息插在最上方，擷取成功與否不必捲動就看得到；多行訊息維持原本順序
@@ -615,6 +672,111 @@ class CalibWindow(QMainWindow):
     def _set_status(self, text, color="#374151"):
         self.lbl_status.setText(text)
         self.lbl_status.setStyleSheet(f"color: {color};")
+
+    # ---------- 相機設定分頁（與 main.py 的「相機設定」相同的頁面） ----------
+
+    def _make_tuning_tab(self):
+        from types import SimpleNamespace
+        from Src.UI_Control.widgets.camera_tuning import CameraTuningPage
+        page = QWidget()
+        page.setObjectName("tuningRoot")
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(8, 8, 8, 8)
+        opener = SimpleNamespace(is_open=lambda: self.tune_capture is not None,
+                                 set_open=self._set_tuning_open, blocked=self._tuning_blocked)
+        self.tuning = CameraTuningPage(self._tuning_cameras, self._tuning_frames, opener=opener,
+                                       fps=self._tuning_fps, idle_text="")
+        self.tuning_guides = QCheckBox("輔助線")
+        self.tuning_guides.setToolTip("在正面、側面畫面上顯示三等分線與中心十字")
+        self.tuning_guides.toggled.connect(self.tuning.set_guides)
+        self.tuning.header.insertWidget(1, self.tuning_guides)  # beside 「連接相機」
+        layout.addWidget(self.tuning, 1)
+        self.tabs.insertTab(0, page, "相機設定")   # first tab, but the window opens on 內參校正
+        self.tabs.setCurrentWidget(self.intrinsic_page)
+        self.tabs.currentChanged.connect(self._tab_changed)
+
+    def _tuning_serials(self):
+        """主程式「場地與左右投相機」目前手別的 (正面, 側面) 序號。"""
+        from Src.cameras.pitch_profiles import profile_serials
+        hand = calib_store.load_main_session()["hand"]
+        serials = profile_serials(hand)
+        if not serials:
+            raise ValueError("主程式尚未設定{}的正面／側面相機。".format("左投" if hand == "left" else "右投"))
+        return serials
+
+    def _tuning_cameras(self):
+        worker = self.tune_capture
+        cameras = tuple(worker.cameras) if worker is not None else ()
+        return cameras if len(cameras) == 2 else (None, None)
+
+    def _tuning_frames(self):
+        worker = self.tune_capture
+        pair = worker.latest if worker is not None else None
+        if pair is None or time.monotonic() - pair[0] > 2:
+            return None
+        return pair[1], pair[2]
+
+    def _tuning_fps(self):
+        worker = self.tune_capture
+        return worker.rate.value if worker is not None and worker.cameras else None
+
+    def _tuning_blocked(self):
+        if self.camera is not None:
+            return "「內參校正」已連接相機，請先在該分頁按「中斷相機」再連接。"
+        return ""
+
+    def _set_tuning_open(self, checked):
+        blocked = self._tuning_blocked()
+        if blocked:
+            return blocked
+        if not checked:
+            self.stop_tuning_capture()
+            return ""
+        if self.tune_capture is not None:
+            return ""
+        try:
+            roles = self._tuning_serials()
+        except (ValueError, OSError) as exc:
+            return str(exc)
+        from Src.calibration.calibrate import CaptureWorker
+        self.tune_capture = CaptureWorker(roles, self)
+        self.tune_capture.failed.connect(self._tuning_failed)
+        self.tune_capture.finished.connect(self._tuning_stopped)
+        self.tune_capture.start()
+        self.log("相機設定：正在連接正面 SN{}、側面 SN{}…".format(*roles))
+        return ""
+
+    def _tuning_failed(self, message):
+        self.log("相機設定：{}".format(message))
+        self.tuning.status.setText(message)
+
+    def _tuning_stopped(self):
+        worker = self.sender()
+        if worker is self.tune_capture:
+            self.tune_capture = None
+        if worker is not None:
+            worker.deleteLater()
+
+    def stop_tuning_capture(self):
+        """Release the tab's cameras (before 「內參校正」 connects one, or on closing)."""
+        worker = self.tune_capture
+        if worker is None:
+            return
+        if getattr(self, "tuning", None) is not None:
+            self.tuning.flush()
+        worker.requestInterruption()
+        worker.wait(5000)
+        self.tune_capture = None
+
+    def _tab_changed(self, index):
+        # Only the tab in view holds cameras: leaving a tab closes the camera(s) it opened.
+        page = self.tabs.widget(index)
+        if page is not self.tuning.parentWidget():
+            self.stop_tuning_capture()
+        if page is not self.intrinsic_page and self.camera is not None:
+            self.disconnect_camera()
+            self.log("已切換分頁，先中斷「內參校正」的相機。")
+        self.tuning.sync()
 
     # ---------- 方法、儲存位置 ----------
 
@@ -726,7 +888,7 @@ class CalibWindow(QMainWindow):
         if self.camera is not None:
             if str(self.connected_sn) != sn:
                 self.log(f"⚠ 校正中心指定 {view} 是 SN {sn}，但目前連接的是 SN {self.connected_sn}；"
-                         "請先中斷連接再換相機，否則內參會存成錯的相機。")
+                         "請先按「中斷相機」再換相機，否則內參會存成錯的相機。")
             return
         if self.method() == "photo":
             self.txt_photo_sn.setText(sn)
@@ -740,9 +902,22 @@ class CalibWindow(QMainWindow):
             self.cmb_camera.setCurrentIndex(-1)
             self.log(f"⚠ 找不到校正中心指定的 {view} 相機 SN {sn}；請確認已接上並重新掃描，或手動選擇相機。")
 
+    def _connect_clicked(self, checked):
+        if checked:
+            self.connect_camera()
+        else:
+            self.disconnect_camera()
+        self._sync_connect_button()
+
+    def _sync_connect_button(self):
+        """The button shows the real state, also after a failed connection."""
+        self.btn_connect.blockSignals(True)
+        self.btn_connect.setChecked(self.camera is not None)
+        self.btn_connect.blockSignals(False)
+
     def connect_camera(self):
         if self.camera is not None:
-            self.log("已有相機連接中，請先中斷連接。")
+            self.log("已有相機連接中，請先按「中斷相機」。")
             return
 
         sn = self.cmb_camera.currentData()
@@ -750,17 +925,21 @@ class CalibWindow(QMainWindow):
             self.log("請先選擇相機。")
             return
 
+        previous = self.connected_sn   # 上次連接（樣本所屬）的相機
         try:
             self.camera = FlirCameraSystem(CONFIG_PATH, sn)
             self.connected_sn = sn
-            self.log(f"已連接相機 SN={sn}")
-            self.btn_connect.setEnabled(False)
-            self.btn_disconnect.setEnabled(True)
             self.cmb_camera.setEnabled(False)
-            self.reset_samples()
+            if self.captured_count and str(previous) == str(sn):
+                # 同一台相機重新連接（例如切到「相機設定」分頁再回來）：接著拍，照片存同一個資料夾
+                self.log(f"已重新連接 SN={sn}，保留先前的 {self.captured_count} 組樣本。")
+            else:
+                self.log(f"已連接相機 SN={sn}")
+                self.reset_samples()
         except Exception as e:
             self.camera = None
             self.log(f"連接失敗: {e}")
+        self._sync_connect_button()
         self.update_guidance()
 
     def disconnect_camera(self):
@@ -774,8 +953,7 @@ class CalibWindow(QMainWindow):
         self.last_frame = None
         self._preview_found = False
         self.lbl_view.setText("已中斷連接")
-        self.btn_connect.setEnabled(True)
-        self.btn_disconnect.setEnabled(False)
+        self._sync_connect_button()
         self.cmb_camera.setEnabled(True)
         self._set_status("")
         self.log("已中斷連接。")
@@ -824,6 +1002,8 @@ class CalibWindow(QMainWindow):
         self._draw_samples(display)
         if self._preview_found and self._preview_corners is not None:
             cv2.drawChessboardCorners(display, pattern, self._preview_corners, True)
+        if self.chk_guides.isChecked():
+            draw_guides(display)
         self.lbl_view.setPixmap(self.to_pixmap(display))
 
     def _draw_samples(self, image):
@@ -962,6 +1142,18 @@ class CalibWindow(QMainWindow):
 
     # ---------- 自動擷取 ----------
 
+    def capture_mode(self):
+        return "auto" if self.capture_mode_buttons["auto"].isChecked() else "manual"
+
+    def _capture_mode_changed(self, button, checked):
+        if not checked:
+            return
+        manual = self.capture_mode() == "manual"
+        if manual:
+            self._stop_auto(log=True)   # 手動模式不會在背景繼續自動拍
+        self.capture_stack.setCurrentWidget(self.manual_group if manual else self.auto_group)
+        self.update_guidance()
+
     def _toggle_auto(self, checked):
         if checked:
             if self.camera is None:
@@ -1062,18 +1254,18 @@ class CalibWindow(QMainWindow):
         summary = self.sample_summary()
         for cell, name, count in zip(self.region_cells, self.REGION_NAMES, summary["regions"]):
             cell.setText(f"{name}\n{count}" if count else name)
-            cell.setStyleSheet("border-radius:6px; font-size:12px; "
+            cell.setStyleSheet("border-radius:6px; font-size:12pt; "
                                + CHIP_STYLE["ok" if count else "missing"])
         for key, chip in self.angle_chips.items():
             count = summary["angles"][key]
             text = next(t for k, t, _ in self.ANGLE_ITEMS if k == key)
             chip.setText(f"{text}  {count}" if count else text)
-            chip.setStyleSheet("border-radius:6px; font-size:12px; "
+            chip.setStyleSheet("border-radius:6px; font-size:12pt; "
                                + CHIP_STYLE["ok" if count else "missing"])
         for key, chip in self.distance_chips.items():
             count = summary["distance"][key]
             chip.setText(("近" if key == "near" else "遠") + (f"  {count}" if count else ""))
-            chip.setStyleSheet("border-radius:6px; font-size:12px; "
+            chip.setStyleSheet("border-radius:6px; font-size:12pt; "
                                + CHIP_STYLE["ok" if count else "optional"])
 
         n = self.captured_count
@@ -1486,7 +1678,8 @@ class CalibWindow(QMainWindow):
     # ---------- 其他 ----------
 
     def keyPressEvent(self, event):
-        if event.key() == Qt.Key_Space and self.method() == "live":
+        on_tuning = self.tabs is not None and self.tabs.currentWidget() is not self.intrinsic_page
+        if event.key() == Qt.Key_Space and self.method() == "live" and not on_tuning:
             self.capture_sample()
         elif event.key() == Qt.Key_Escape:
             self.close()
@@ -1496,6 +1689,9 @@ class CalibWindow(QMainWindow):
     def closeEvent(self, event):
         self.timer.stop()
         self._stop_auto()
+        if getattr(self, "tuning", None) is not None:
+            self.tuning.stop()
+        self.stop_tuning_capture()
         self._worker.shutdown(wait=False)
         if self.camera is not None:
             try:
@@ -1506,9 +1702,18 @@ class CalibWindow(QMainWindow):
 
 
 def main():
+    from Src.UI_Control.widgets.appearance import configure_high_dpi
+    from Src.common.error_hook import install_error_hook
+    configure_high_dpi()   # follow Windows' 125% / 150% display scale, as main.py does
+    install_error_hook()
     app = QApplication(sys.argv)
-    app.setFont(QFont("Microsoft JhengHei UI", 10))
+    app.setFont(QFont("Microsoft JhengHei", 12))
     window = CalibWindow()
+    screen = app.primaryScreen()
+    if screen is not None:  # never open larger than the screen's free area
+        area = screen.availableGeometry()
+        window.resize(min(1400, int(area.width() * 0.96)), min(920, int(area.height() * 0.94)))
+        window.move(area.center() - window.rect().center())
     window.show()
     sys.exit(app.exec_())
 

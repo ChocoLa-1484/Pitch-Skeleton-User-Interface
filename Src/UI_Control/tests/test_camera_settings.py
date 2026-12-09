@@ -138,60 +138,244 @@ class CameraSettingsTests(unittest.TestCase):
         self.assertEqual(self.camera.full_config["lens_settings"], {"focus": 15, "serial_number": "front"})
         with self.assertRaises(ValueError): self.camera.settings.apply("focal_length", 8)
 
+    def test_a_briefly_locked_file_is_retried_instead_of_undoing_the_move(self):
+        from Src.cameras import settings
+        real = os.replace
+        failures = iter([PermissionError("locked"), PermissionError("locked")])
+        def flaky(source, target):
+            error = next(failures, None)
+            if error is not None:
+                raise error
+            real(source, target)
+        with patch.object(settings.os, "replace", side_effect=flaky),                 patch.object(settings.time, "sleep"):
+            self.camera.settings.apply("exposure", 1500)
+        self.assertEqual(self.nodes["ExposureTime"].value, 1500)
+        saved = yaml.safe_load(Path(self.camera.config_yaml_path).read_text(encoding="utf-8"))
+        self.assertEqual(saved["exposure_settings"]["exposure_time"], 1500)
+        with patch.object(settings.os, "replace", side_effect=PermissionError("locked")),                 patch.object(settings.time, "sleep"), self.assertRaises(PermissionError):
+            self.camera.settings.apply("exposure", 1000)
+        self.assertEqual(self.nodes["ExposureTime"].value, 1500)  # still rolled back on a real failure
+
     def test_disconnected_camera_is_rejected(self):
         self.camera._released = True
         with self.assertRaisesRegex(RuntimeError, "關閉"): self.camera.settings.describe()
         with self.assertRaises(RuntimeError): self.camera.settings.apply("gain", 4)
 
 
-class CameraSettingsPanelTests(unittest.TestCase):
+class CameraTuningPageTests(unittest.TestCase):
+    """The shared 「相機參數」 page: edits go to the camera while they change, no apply button."""
     @classmethod
     def setUpClass(cls):
         os.environ["QT_QPA_PLATFORM"] = "offscreen"
-        from PyQt5.QtWidgets import QApplication
-        from Src.UI_Control.widgets.camera_settings import CameraSettingsPanel
+        from PyQt5.QtWidgets import QApplication, QPushButton
+        from Src.UI_Control.widgets import camera_tuning
         cls.app = QApplication.instance() or QApplication([])
-        cls.dialog_type = CameraSettingsPanel
+        cls.module, cls.button_type = camera_tuning, QPushButton
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.front, self.nodes = fake_camera(self.temp.name)
-        self.side, _ = fake_camera(self.temp.name, "side")
-        self.owner = SimpleNamespace(is_opened=True, is_auto_recording=False, video_writer=None,
-            video_thread=SimpleNamespace(running=True, camera1=self.front, camera2=self.side))
-        self.dialog = self.dialog_type(lambda: [("2D 相機", self.owner)])
-        self.addCleanup(self.dialog.close)
+        self.side, self.side_nodes = fake_camera(self.temp.name, "side")
+        self.pair = [self.front, self.side]
+        self.locked = ""
+        self.page = self.module.CameraTuningPage(lambda: tuple(self.pair), lambda: None,
+                                                 lambda: self.locked)
+        self.addCleanup(self.page.close)
+        self.front_column, self.side_column = self.page.columns
 
-    def test_switching_cameras_does_not_write_and_apply_targets_selected(self):
+    def test_no_apply_buttons_and_front_left_side_right(self):
+        texts = [button.text() for button in self.page.findChildren(self.button_type)]
+        self.assertNotIn("套用", texts)
+        self.assertNotIn("重新讀取", texts)  # reopening the cameras reads them again
+        self.assertIn("正面", self.front_column.title())
+        self.assertIn("SNfront", self.front_column.title())
+        self.assertIn("SNside", self.side_column.title())
+        # The test cameras have no lens control, so those rows are hidden.
+        self.assertTrue(self.front_column.rows["focus"][1].isHidden())
+        self.assertFalse(self.front_column.rows["gain"][1].isHidden())
+
+    def test_slider_moves_are_written_to_that_camera_and_saved(self):
         before = Path(self.front.config_yaml_path).read_bytes()
-        self.dialog.camera_combo.setCurrentIndex(1)
-        self.assertFalse(self.dialog.rows["focus"][2].isEnabled())
-        self.assertEqual(self.nodes["ExposureTime"].writes, [])
-        self.dialog.rows["exposure"][1].setValue(1200)
-        self.dialog.rows["exposure"][2].click()
-        self.assertEqual(self.side.full_config["exposure_settings"]["exposure_time"], 1200)
+        _, slider, spin = self.side_column.rows["gain"]
+        slider.setValue(round(1000 * 8 / 29))
+        self.page.flush()  # what the throttle timer does a moment later
+        [written] = self.side_nodes["Gain"].writes
+        self.assertAlmostEqual(written, 8, delta=.05)
+        self.assertAlmostEqual(spin.value(), written, places=3)
+        saved = yaml.safe_load(Path(self.side.config_yaml_path).read_text(encoding="utf-8"))
+        self.assertEqual(saved["gain_settings"]["gain_value"], written)
+        self.assertEqual(self.nodes["Gain"].writes, [])
         self.assertEqual(before, Path(self.front.config_yaml_path).read_bytes())
+        self.assertIn("已儲存", self.side_column.status.text())
 
-    def test_recording_and_disconnect_block_pending_edits(self):
-        self.dialog.rows["gain"][1].setValue(8)
-        self.owner.is_auto_recording = True
-        self.dialog.apply("gain")
-        self.assertEqual(self.nodes["Gain"].writes, [])
-        self.assertFalse(self.dialog.rows["gain"][2].isEnabled())
-        self.owner.is_auto_recording = False
-        self.dialog.sync_sources()
-        self.owner.is_opened = False
-        self.dialog.apply("gain")
-        self.assertEqual(self.nodes["Gain"].writes, [])
-        self.assertEqual(self.dialog.camera_combo.count(), 0)
+    def test_typed_value_is_applied_without_a_button(self):
+        self.front_column.rows["exposure"][2].setValue(1500)
+        self.page.flush()
+        self.assertEqual(self.nodes["ExposureTime"].writes, [1500])
+        self.assertEqual(self.front.full_config["exposure_settings"]["exposure_time"], 1500)
 
-    def test_failed_write_is_reported_and_live_value_is_restored(self):
-        self.dialog.rows["gain"][1].setValue(8)
+    def test_dragging_sends_only_the_latest_value_per_interval(self):
+        slider = self.front_column.rows["gain"][1]
+        for value in (100, 200, 300):
+            slider.setValue(value)
+        self.assertTrue(self.page.apply_timer.isActive())
+        self.page.flush()
+        self.assertEqual(len(self.nodes["Gain"].writes), 1)
+
+    def test_recording_or_replaced_camera_blocks_pending_edits(self):
+        self.front_column.rows["gain"][2].setValue(8)
+        self.locked = "錄影中暫停調整"
+        self.page.flush()
+        self.assertEqual(self.nodes["Gain"].writes, [])
+        self.assertFalse(self.front_column.rows["gain"][2].isEnabled())
+        self.locked = ""
+        self.page.sync()
+        self.front_column.rows["gain"][2].setValue(9)
+        other, other_nodes = fake_camera(self.temp.name, "other")
+        self.pair[0] = other  # the host reopened a different camera in between
+        self.page.flush()
+        self.assertEqual(self.nodes["Gain"].writes, [])
+        self.assertEqual(other_nodes["Gain"].writes, [])
+        self.assertIn("SNother", self.front_column.title())
+
+    def test_no_queued_edit_reaches_a_camera_swapped_in_meanwhile(self):
+        self.front_column.rows["gain"][2].setValue(8)
+        self.front_column.rows["exposure"][2].setValue(1500)
+        other, other_nodes = fake_camera(self.temp.name, "other")
+        self.pair[0] = other
+        self.page.flush()
+        self.assertEqual(other_nodes["Gain"].writes, [])
+        self.assertEqual(other_nodes["ExposureTime"].writes, [])
+        self.assertEqual(self.nodes["ExposureTime"].writes, [])
+
+    def test_wheel_changes_a_control_only_after_it_is_clicked(self):
+        from PyQt5.QtCore import QPoint, QPointF, Qt
+        from PyQt5.QtGui import QWheelEvent
+        slider, spin = self.front_column.rows["gain"][1:]
+        self.page.show()
+        self.addCleanup(self.page.hide)
+        def wheel(widget):
+            event = QWheelEvent(QPointF(5, 5), QPointF(5, 5), QPoint(0, 0), QPoint(0, 120),
+                                Qt.NoButton, Qt.NoModifier, Qt.NoScrollPhase, False)
+            self.app.sendEvent(widget, event)
+        before = (slider.value(), spin.value())
+        wheel(slider)
+        wheel(spin)
+        self.assertEqual((slider.value(), spin.value()), before)
+        self.assertFalse(self.page.apply_timer.isActive())
+        self.assertEqual(slider.focusPolicy(), Qt.StrongFocus)
+        slider.setFocus()
+        self.app.processEvents()
+        if slider.hasFocus():  # offscreen platforms may not give focus
+            wheel(slider)
+            self.assertNotEqual(slider.value(), before[0])
+
+    def test_preview_keeps_colours_and_skips_a_frame_already_shown(self):
+        import numpy as np
+        column = self.front_column
+        column.view.resize(200, 100)
+        image = np.zeros((300, 600, 3), np.uint8)
+        image[..., 0] = 255  # pure blue in BGR
+        column.show_image(image)
+        colour = column.view.pixmap().toImage().pixelColor(10, 10)
+        self.assertEqual((colour.red(), colour.green(), colour.blue()), (0, 0, 255))
+        with patch.object(self.module.cv2, "resize") as resize:
+            column.show_image(image)
+        resize.assert_not_called()
+
+    def test_empty_status_lines_leave_the_height_to_the_images(self):
+        self.page.refresh()
+        self.assertTrue(self.page.status.isHidden())  # open and unlocked: nothing to say
+        self.assertTrue(self.front_column.status.isHidden())
+        self.assertIn("立即套用", self.front_column.toolTip())
+        self.locked = "錄影中，請先停止錄影。"
+        self.page.refresh()
+        self.assertFalse(self.page.status.isHidden())
+        self.assertEqual(self.page.status.text(), self.locked)
+
+    def test_guides_are_drawn_on_the_preview_not_the_frame(self):
+        import numpy as np
+        column = self.front_column
+        column.view.resize(600, 300)
+        image = np.zeros((300, 600, 3), np.uint8)
+        self.page.set_guides(True)
+        column.show_image(image)
+        self.assertFalse(image.any())  # the camera's frame is left alone
+        colour = column.view.pixmap().toImage().pixelColor(200, 10)  # first third line
+        self.assertEqual(colour.green(), 255)
+        self.page.set_guides(False)
+        column.show_image(image)
+        self.assertEqual(column.view.pixmap().toImage().pixelColor(200, 10).green(), 0)
+
+    def test_measured_fps_is_shown_beside_each_camera(self):
+        rate = [None]
+        page = self.module.CameraTuningPage(lambda: tuple(self.pair), lambda: None, fps=lambda: rate[0])
+        self.addCleanup(page.close)
+        front, side = page.columns
+        self.assertNotIn("FPS", front.title())
+        rate[0] = 179.64
+        page.sync()
+        self.assertIn("正面", front.title())
+        self.assertIn("179.6 FPS", front.title())
+        self.assertIn("179.6 FPS", side.title())
+        self.pair[:] = [None, None]
+        page.sync()
+        self.assertNotIn("FPS", front.title())
+
+    def test_rate_meter_counts_frames_per_window(self):
+        from Src.cameras.rate_meter import RateMeter
+        now = [0.0]
+        meter = RateMeter(window_s=1.0, clock=lambda: now[0])
+        self.assertIsNone(meter.value)
+        for _ in range(200):  # frames 1/180 s apart: the first full second gives the rate
+            meter.tick()
+            now[0] += 1 / 180
+        self.assertAlmostEqual(meter.value, 180, delta=1)
+
+    def test_failed_write_is_reported_and_value_restored(self):
         with patch.object(self.front.settings, "apply", side_effect=RuntimeError("device gone")):
-            self.dialog.apply("gain")
-        self.assertIn("device gone", self.dialog.status.text())
-        self.assertEqual(self.dialog.rows["gain"][1].value(), 5)
+            self.front_column.rows["gain"][2].setValue(8)
+            self.page.flush()
+        self.assertIn("device gone", self.front_column.status.text())
+        self.assertEqual(self.front_column.rows["gain"][2].value(), 5)
+
+    def test_closed_cameras_show_the_hint(self):
+        self.pair[:] = [None, None]
+        self.page.sync()
+        self.assertIn("連接相機", self.page.status.text())
+        self.assertFalse(self.front_column.rows["gain"][1].isEnabled())
+
+    def test_integer_values_snap_to_the_node_step(self):
+        from Src.cameras.settings import ControlState
+        state = ControlState(10, 0, 100, 5, integer=True)
+        self.assertEqual(self.module.snap(state, 12), 10)
+        self.assertEqual(self.module.snap(state, 13), 15)
+        self.assertEqual(self.module.snap(state, 400), 100)
+
+    def test_float_values_keep_one_decimal_inside_the_camera_range(self):
+        from Src.cameras.settings import ControlState
+        state = ControlState(5, .25, 7.98)
+        self.assertEqual(self.module.snap(state, 3.14159), 3.1)
+        self.assertEqual(self.module.snap(state, 7.98), 7.9)  # not 8.0, above the camera's maximum
+        self.assertEqual(self.module.snap(state, .2), .3)     # not 0.2, below its minimum
+        self.assertEqual(self.module.bounds(state), (.3, 7.9))
+
+    def test_boxes_show_one_decimal_and_never_offer_more_than_the_camera(self):
+        exposure = self.front_column.states["exposure"]
+        self.assertAlmostEqual(exposure.maximum, 1e6 / 179)  # limited by the frame rate
+        for key in ("exposure", "gain", "red", "blue"):
+            spin = self.front_column.rows[key][2]
+            state = self.front_column.states[key]
+            self.assertEqual(spin.decimals(), 1, key)
+            self.assertLessEqual(spin.maximum(), state.maximum, key)
+            self.assertGreaterEqual(spin.minimum(), state.minimum, key)
+        self.front_column.rows["exposure"][1].setValue(self.module.SLIDER_STEPS)
+        self.page.flush()
+        [written] = self.nodes["ExposureTime"].writes
+        self.assertEqual(written, 5586.5)
+        self.assertLessEqual(written, exposure.maximum)
+        self.assertIn("5586.5", self.front_column.status.text())
 
 
 if __name__ == "__main__":

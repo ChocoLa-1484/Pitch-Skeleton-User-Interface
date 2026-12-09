@@ -33,6 +33,10 @@ class CalibrationPhotoTests(unittest.TestCase):
             self.window = self.calib.CalibWindow()
         self.addCleanup(self.window.close)
         self.window.timer.stop()
+        # The photos drawn below have 8 x 7 inner corners (the window opens on 8 x 5, 80 mm).
+        self.window.spn_cols.setValue(8)
+        self.window.spn_rows.setValue(7)
+        self.window.spn_square.setValue(100.0)
 
     def board(self, dx=0, dy=0):
         image = np.full((480, 640, 3), 255, np.uint8)

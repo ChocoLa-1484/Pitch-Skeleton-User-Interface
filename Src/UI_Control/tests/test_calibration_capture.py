@@ -31,6 +31,10 @@ class CalibrationCaptureTests(unittest.TestCase):
             window = self.calib.CalibWindow()
         self.addCleanup(window.close)
         window.timer.stop()
+        # The synthetic samples here are 8 x 7 inner corners (the window opens on 8 x 5, 80 mm).
+        window.spn_cols.setValue(8)
+        window.spn_rows.setValue(7)
+        window.spn_square.setValue(100.0)
         window.camera = Mock()
         window.connected_sn = "TEST"
         window.last_frame = np.zeros((160, 120, 3), dtype=np.uint8)
@@ -163,6 +167,26 @@ class CalibrationCaptureTests(unittest.TestCase):
             self.assertEqual(window.front_combo.currentText(), "A")
             self.assertEqual(window.side_combo.currentText(), "B")
 
+    def test_wizard_board_defaults_to_8_by_5_corners_and_80_mm(self):
+        with patch.object(self.calib, "list_cameras", return_value=[]),              patch.object(self.gui.calib_store, "load_roles", return_value=None),              patch.object(self.gui.calib_store, "load_intrinsics", return_value={}):
+            window = self.gui.CalibrationWindow()
+            self.addCleanup(window.close)
+        self.assertEqual((window.cols.value(), window.rows.value(), window.square.value()), (8, 5, 80.0))
+        self.assertIn("9 × 6 格", window.board_hint.text())
+        window.rows.setValue(6)
+        self.assertIn("9 × 7 格", window.board_hint.text())
+        # The chessboard extrinsics keep the large 8 x 7, 100 mm board.
+        from Src.calibration import board_defaults
+        self.assertEqual((board_defaults.DEFAULT_PATTERN, board_defaults.DEFAULT_SQUARE_MM), ((8, 7), 100.0))
+
+    def test_single_camera_tool_opens_on_the_8_by_5_80mm_board(self):
+        with patch.object(self.calib, "list_cameras", return_value=[]),              patch.object(self.calib.calib_store, "load_roles", return_value=None),              patch.object(self.calib.calib_store, "load_intrinsics", return_value={}):
+            window = self.calib.CalibWindow()
+        self.addCleanup(window.close)
+        window.timer.stop()
+        self.assertEqual((window.spn_cols.value(), window.spn_rows.value(), window.spn_square.value()),
+                         (8, 5, 80.0))
+
     def test_rescan_preserves_offline_selection_when_reusing_intrinsics(self):
         with patch.object(self.calib, "list_cameras", return_value=[("A", "model"), ("B", "model")]), \
              patch.object(self.gui.calib_store, "load_roles", return_value=None), \
@@ -176,6 +200,44 @@ class CalibrationCaptureTests(unittest.TestCase):
             self.assertEqual(window.front_combo.currentText(), "oldF")
             self.assertEqual(window.side_combo.currentText(), "oldS")
 
+
+    def test_camera_settings_tab_opens_the_selected_pair_and_frees_it_for_the_wizard(self):
+        with patch.object(self.calib, "list_cameras", return_value=[("A", "model"), ("B", "model")]),              patch.object(self.gui.calib_store, "load_roles", return_value=None),              patch.object(self.gui.calib_store, "load_intrinsics", return_value={}):
+            window = self.gui.CalibrationWindow()
+        self.addCleanup(window.close)
+        self.assertEqual([window.tabs.tabText(i) for i in range(window.tabs.count())], ["校正流程", "相機參數"])
+        self.assertFalse([b for b in window.tuning.findChildren(self.gui.QPushButton) if b.text() == "套用"])
+        started = []
+        with patch.object(self.gui.CaptureWorker, "start", lambda worker: started.append(worker.roles)):
+            window.tabs.setCurrentWidget(window.tuning)
+            window.tuning.open_box.setChecked(True)
+        self.assertEqual(started, [("A", "B")])
+        worker = window.tune_capture
+        front, side = Mock(_released=False), Mock(_released=False)
+        worker.cameras = (front, side)
+        worker.latest = (self.gui.time.monotonic(), "cf", "cs")
+        self.assertEqual(window._tuning_cameras(), (front, side))
+        self.assertEqual(window._tuning_frames(), ("cf", "cs"))
+        # Going back to the wizard releases the cameras so its steps can open them.
+        with patch.object(worker, "requestInterruption") as stop, patch.object(worker, "wait") as wait:
+            window.tabs.setCurrentIndex(0)
+        stop.assert_called_once()
+        wait.assert_called_once()
+        self.assertIsNone(window.tune_capture)
+        # While the intrinsic step owns a camera, the page cannot open the pair.
+        window.panel = Mock()
+        self.addCleanup(setattr, window, "panel", None)
+        self.assertIn("內參", window._set_tuning_open(True))
+        self.assertIsNone(window.tune_capture)
+
+    def test_same_serial_twice_is_refused_by_the_settings_tab(self):
+        with patch.object(self.calib, "list_cameras", return_value=[]),              patch.object(self.gui.calib_store, "load_roles", return_value=None),              patch.object(self.gui.calib_store, "load_intrinsics", return_value={}):
+            window = self.gui.CalibrationWindow()
+        self.addCleanup(window.close)
+        window.front_combo.setCurrentText("A")
+        window.side_combo.setCurrentText("A")
+        self.assertIn("序號", window._set_tuning_open(True))
+        self.assertIsNone(window.tune_capture)
 
 if __name__ == "__main__":
     unittest.main()

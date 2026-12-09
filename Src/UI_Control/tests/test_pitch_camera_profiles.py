@@ -172,6 +172,55 @@ class PitchCameraAssignmentsPanelTests(unittest.TestCase):
         warning.assert_called_once()
         self.assertEqual(profiles.profile_file().read_bytes(), before)
 
+    def scanned_panel(self, serials, can_scan=lambda: ""):
+        panel = self.panel_type(self.can_save, detect=Mock(return_value=serials), can_scan=can_scan)
+        self.addCleanup(panel.close)
+        panel.stop_scan()  # the scan runs in a thread; its result arrives as a queued signal
+        self.app.processEvents()
+        return panel
+
+    def test_detected_cameras_fill_an_empty_hand_but_are_not_saved(self):
+        panel = self.scanned_panel(['111', '222', '333'])
+        self.assertEqual(panel.fields['right', 'front'].text(), 'old-front')  # set serials stay
+        self.assertIn('old-front 目前沒有連接', panel.scan_status.text())
+        panel.set_hand('left')
+        self.assertEqual((panel.fields['left', 'front'].text(), panel.fields['left', 'side'].text()),
+                         ('111', '222'))
+        self.assertIn('儲存', panel.status.text())
+        self.assertIn('偵測到 3 台', panel.scan_status.text())
+        box = panel.fields['left', 'side']
+        self.assertEqual([box.itemText(i) for i in range(box.count())], ['111', '222', '333'])
+        self.assertFalse(profiles.profile_file().exists())
+
+    def test_a_hand_cleared_and_saved_stays_empty(self):
+        panel = self.scanned_panel(['111', '222'])
+        panel.set_hand('left')
+        self.assertEqual(panel.fields['left', 'front'].text(), '111')  # suggested
+        for role in ('front', 'side'):
+            panel.fields['left', role].setText('')  # the user removes the suggestion
+        panel.save_button.click()
+        self.assertNotIn('left', profiles.load_profiles())
+        self.assertEqual(panel.fields['left', 'front'].text(), '')  # not refilled after saving
+        self.assertIn('已儲存', panel.status.text())
+
+    def test_scan_result_updates_status_even_before_the_thread_ends(self):
+        # The queued result can arrive while QThread.isRunning() is still true.
+        panel = self.scanned_panel(['111', '222'])
+        with patch.object(panel._scan, 'isRunning', return_value=True):
+            panel._scanned(['111', '222'], '')
+        self.assertIn('偵測到 2 台', panel.scan_status.text())
+
+    def test_scan_waits_while_cameras_are_open_and_reports_errors(self):
+        panel = self.scanned_panel(['111', '222'], can_scan=lambda: '相機開啟中')
+        panel.detect.assert_not_called()
+        self.assertEqual(panel.scan_status.text(), '相機開啟中')
+        failing = self.panel_type(self.can_save, detect=Mock(side_effect=RuntimeError('no SDK')))
+        self.addCleanup(failing.close)
+        failing.stop_scan()
+        self.app.processEvents()
+        self.assertIn('no SDK', failing.scan_status.text())
+        self.assertTrue(failing.scan_button.isEnabled())
+
 
 if __name__ == '__main__':
     unittest.main()

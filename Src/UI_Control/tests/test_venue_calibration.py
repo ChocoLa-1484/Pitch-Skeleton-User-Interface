@@ -1,6 +1,7 @@
 """Calibration is kept per venue: storage, the main window's venue menu and the calibration center."""
 import json
 import os
+import re
 from pathlib import Path
 import sys
 import tempfile
@@ -191,7 +192,7 @@ class MainWindowVenueTests(TempCalibrationRoot):
         write_intrinsic(self.root / "TSG_Bullpen", "20261201", "F1", "Right", "CF", 2500)
 
     def window(self):
-        with patch.object(self.main, "Model", return_value=SimpleNamespace(setImageSize=Mock())):
+        with patch.object(self.main, "Model", return_value=SimpleNamespace(setImageSize=Mock())),                 patch.object(self.main, "detect_connected_serials", return_value=[]):
             window = self.main.Main()
         self.addCleanup(self.app.processEvents)
         self.addCleanup(window.close)
@@ -254,7 +255,79 @@ class MainWindowVenueTests(TempCalibrationRoot):
         self.assertNotIn("(0, 0)", label.text())
 
 
+    def test_date_and_hand_are_remembered_for_the_calibration_center(self):
+        from PyQt5.QtCore import QDate
+        window = self.window()
+        self.assertEqual(window.calib_date.date(), QDate.currentDate())
+        window.calib_date.setDate(QDate(2026, 11, 30))
+        window.set_pitch_hand("left")
+        self.assertEqual(calib_store.load_main_session(), {"date": "20261130", "hand": "left"})
+        self.assertEqual(self.window().calib_date.date(), QDate(2026, 11, 30))  # read back on opening
+
+    def test_camera_settings_show_which_hands_are_set_and_drop_old_controls(self):
+        from PyQt5.QtWidgets import QPushButton
+        window = self.window()
+        panel = window.pitch_camera_assignments
+        status = re.sub("<[^>]+>", "", panel.hand_status.text())
+        self.assertEqual(status, "右投：已設定　左投：未設定")
+        self.assertFalse(hasattr(panel, "distances"))
+        texts = [button.text() for button in window.findChildren(QPushButton)]
+        self.assertFalse([text for text in texts if "含外參" in text])
+        self.assertEqual(window.tuning_tab.idle_text, "")  # no 「勾選右側開啟相機…」 hint
+
+    def test_guides_and_record_button(self):
+        from Src.UI_Control.widgets.appearance import STYLESHEET
+        window = self.window()
+        tab = window.camera_tab
+        self.assertFalse(any(column.guides for column in window.tuning_tab.columns))
+        tab.guidesCheckBox.setChecked(True)
+        self.assertTrue(all(column.guides for column in window.tuning_tab.columns))
+        record = tab.recordButton
+        self.assertEqual(record.text(), "開始錄影")
+        with patch.object(tab, "startRecording"), patch.object(tab.camera, "stop_recording"):
+            record.click()
+            self.assertTrue(tab.ui.recordCheckBox.isChecked())
+            self.assertEqual(record.text(), "停止錄影")
+            tab.ui.recordCheckBox.setChecked(False)  # a refused or finished recording
+        self.assertEqual((record.text(), record.isChecked()), ("開始錄影", False))
+        self.assertIn("QPushButton#recordButton:checked", STYLESHEET)
+        self.assertIn("#pictureButton, QPushButton#recordButton { background: #ffffff; color: #000000;",
+                      STYLESHEET)
+
+    def test_venue_and_date_from_the_calibration_center_are_followed(self):
+        from PyQt5.QtCore import QDate
+        window = self.window()
+        calib_store.save_active_venue("TSG_Bullpen")
+        calib_store.save_main_session(date="20261224")
+        with patch.object(window, "_capture_busy", return_value=True):
+            window.sync_shared_calibration_settings()
+        self.assertEqual(window.venue_combo.currentData(), "成大牛棚")  # never while recording
+        self.assertEqual(window.calib_date.date(), QDate(2026, 12, 24))
+        window.sync_shared_calibration_settings()
+        self.assertEqual(window.venue_combo.currentData(), "台鋼牛棚")
+        self.assertEqual(window.pitch_tab.venueCombo.currentData(), "台鋼牛棚")
+        self.assertEqual(calib_store.VENUE, "TSG_Bullpen")
+
+    def test_connect_camera_is_a_button_that_turns_into_disconnect(self):
+        from PyQt5.QtCore import Qt
+        from PyQt5.QtWidgets import QPushButton
+        window = self.window()
+        for tab in (window.camera_tab, window.pitch_tab):
+            button = tab.ui.cameraCheckBox
+            self.assertIsInstance(button, QPushButton)
+            self.assertEqual(button.text(), "連接相機")
+            states = []
+            button.stateChanged.connect(states.append)
+            button.blockSignals(True)  # the tabs undo a refused switch this way
+            button.setChecked(True)
+            button.blockSignals(False)
+            self.assertEqual((button.text(), states), ("中斷相機", []))
+            button.setCheckState(0)
+            self.assertEqual((button.text(), button.checkState(), states), ("連接相機", Qt.Unchecked, [0]))
+
+
 class CalibrationCenterSessionTests(TempCalibrationRoot):
+    """The center shows (and passes on) the main program's venue, date and hand's cameras."""
     @classmethod
     def setUpClass(cls):
         from PyQt5.QtWidgets import QApplication
@@ -264,25 +337,50 @@ class CalibrationCenterSessionTests(TempCalibrationRoot):
 
     def setUp(self):
         super().setUp()
+        calib_store.save_active_venue("KCGH")
+        calib_store.set_venue("KCGH")
         pitch_profiles.save_profile("right", "F1", "S1")
-        self.window = self.center.CalibrationCenter()
-        self.addCleanup(self.window.close)
+        pitch_profiles.save_profile("left", "F2", "S2")
+        calib_store.save_main_session(date="20261130", hand="right")
+        self.window = self.opened()
         self.sent = []
         self.window.start = lambda commands: self.sent.extend(commands)
 
-    def choose(self, venue="高雄長庚", date="20261130", front="F1", side="S1"):
-        w = self.window
-        w.venue.setCurrentIndex(w.venue.findText(venue, flags=self.center.Qt.MatchStartsWith))
-        w.date.setText(date)
-        w.front.setEditText(front)
-        w.side.setEditText(side)
+    def opened(self):
+        window = self.center.CalibrationCenter()
+        self.addCleanup(window.close)
+        return window
 
-    def test_known_serials_are_offered(self):
-        items = [self.window.front.itemText(i) for i in range(self.window.front.count())]
-        self.assertEqual(items, ["F1", "S1"])
+    def shown(self, window=None):
+        window = window or self.window
+        return window.venue_combo.currentData(), window.date_edit.date().toString("yyyyMMdd")
+
+    def test_venue_and_date_start_from_the_main_program(self):
+        self.assertEqual(self.shown(), ("KCGH", "20261130"))
+        self.assertEqual(self.window.session(), ("KCGH", "20261130", "F1", "S1"))
+
+    def test_changes_in_the_main_program_are_picked_up(self):
+        calib_store.save_main_session(date="20261201", hand="left")
+        calib_store.save_active_venue("TSG_Bullpen")
+        calib_store.set_venue("TSG_Bullpen")
+        pitch_profiles.save_profile("left", "F3", "S3")
+        self.window.reload_session()
+        self.assertEqual(self.window.session(), ("TSG_Bullpen", "20261201", "F3", "S3"))
+
+    def test_venue_and_date_chosen_here_are_shared_with_the_main_program(self):
+        from PyQt5.QtCore import QDate
+        calib_store.set_venue("TSG_Bullpen")
+        pitch_profiles.save_profile("right", "F9", "S9")
+        window = self.window
+        window.venue_combo.setCurrentIndex(window.venue_combo.findData("TSG_Bullpen"))
+        window.date_edit.setDate(QDate(2026, 12, 24))
+        self.assertEqual(window.session(), ("TSG_Bullpen", "20261224", "F9", "S9"))  # that venue's cameras
+        self.assertIn(str(self.root / "TSG_Bullpen"), window.save_path.text())
+        self.assertEqual(window.session_env().value(calib_store.ENV_DATE), "20261224")
+        self.assertEqual(calib_store.load_active_venue(), "TSG_Bullpen")
+        self.assertEqual(calib_store.load_main_session(), {"date": "20261224", "hand": "right"})
 
     def test_chessboard_saves_under_venue_date_and_serials(self):
-        self.choose()
         self.assertIn(str(self.root / "KCGH"), self.window.save_path.text())
         images = self.root / "shots"
         for camera in ("cf", "cs"):
@@ -291,43 +389,35 @@ class CalibrationCenterSessionTests(TempCalibrationRoot):
         self.window.run_chessboard()
         out = self.sent[0][1][self.sent[0][1].index("--output") + 1]
         self.assertEqual(Path(out), self.root / "KCGH" / "chessboard" / "20261130_CFF1_CSS1")
-        # The center remembers its own venue; the main program's is left alone.
-        self.assertEqual(calib_store.load_active_venue(calib_store.CENTER_VENUE_NAME), "KCGH")
-        self.assertIsNone(calib_store.load_active_venue())
-        self.assertEqual(self.center.CalibrationCenter().venue.currentData(), "KCGH")
         env = self.window.session_env()
         self.assertEqual([env.value(name) for name in SESSION_ENV], ["KCGH", "20261130", "F1", "S1"])
+        self.assertEqual(calib_store.load_active_venue(), "KCGH")  # the main program's choice is kept
 
-    def test_bad_session_blocks_the_run(self):
-        for date, front, side in (("2026113", "F1", "S1"), ("20261130", "F1", "F1"), ("20261130", "王", "S1")):
-            self.choose(date=date, front=front, side=side)
-            self.assertTrue(self.window.save_path.text().startswith("⚠"))
-            with patch.object(self.center.QMessageBox, "warning") as warning:
-                self.window.open_window(self.center.CAL / "calib.py")
-            warning.assert_called_once()
-        self.assertEqual(self.sent, [])
-
-    def test_blank_serials_are_not_passed_on(self):
-        self.choose(front="", side="")
+    def test_hand_without_cameras_passes_no_serials(self):
+        calib_store.save_main_session(hand="left")
+        calib_store.save_active_venue("TSG_Bullpen")  # no profiles saved for this venue
+        self.window.reload_session()
+        self.assertEqual(self.window.session()[2:], ("", ""))
         env = self.window.session_env()
         self.assertFalse(env.contains(calib_store.ENV_FRONT))
         self.assertEqual(self.window.session_label(), "20261130")
 
-    def test_center_opens_on_the_main_programs_venue_first_time(self):
-        calib_store.save_active_venue("TSG_Bullpen")
-        center = self.center.CalibrationCenter()
-        self.addCleanup(center.close)
-        self.assertEqual(center.venue.currentData(), "TSG_Bullpen")
+    def test_damaged_profile_blocks_the_run(self):
+        (self.root / "KCGH" / "pitch_camera_profiles.json").write_text("{bad", encoding="utf-8")
+        self.window.reload_session()
+        self.assertTrue(self.window.save_path.text().startswith("⚠"))
+        with patch.object(self.center.QMessageBox, "warning") as warning:
+            self.window.open_window(self.center.CAL / "calib.py")
+        warning.assert_called_once()
+        self.assertEqual(self.sent, [])
 
-    def test_malformed_camera_files_do_not_break_the_serial_menu(self):
-        lab = self.root / "Lab"
-        lab.mkdir()
-        (lab / "pitch_camera_profiles.json").write_text(
-            '{"profiles": {"right": "F9", "left": {"front": "F8", "side": null}}}', encoding="utf-8")
-        (lab / "camera_roles.json").write_text('["F7"]', encoding="utf-8")
-        self.assertEqual(self.center.known_serials("Lab"), ["F8", "F1", "S1"])
-        (lab / "pitch_camera_profiles.json").write_text('{"profiles": [1, 2]}', encoding="utf-8")
-        self.assertEqual(self.center.known_serials("Lab"), ["F1", "S1"])
+    def test_main_session_survives_a_damaged_file(self):
+        (self.root / calib_store.MAIN_SESSION_NAME).write_text("{bad", encoding="utf-8")
+        session = calib_store.load_main_session()
+        self.assertEqual(session["hand"], "right")
+        self.assertEqual(len(session["date"]), 8)
+        with self.assertRaises(ValueError):
+            calib_store.save_main_session(date="20261340")
 
 
 class IntrinsicToolCameraTests(TempCalibrationRoot):
@@ -373,6 +463,112 @@ class IntrinsicToolCameraTests(TempCalibrationRoot):
         window.view_buttons["CS"].click()
         self.assertIn("SN 111", window.log.call_args[0][0])
         window.camera = None
+
+    def test_one_button_connects_and_disconnects(self):
+        window = self.window([("111", "BFS")])
+        button = window.btn_connect
+        self.assertEqual((button.text(), button.isChecked()), ("連接相機", False))
+        with patch.object(self.calib, "FlirCameraSystem", side_effect=RuntimeError("busy")):
+            button.click()
+        self.assertEqual((button.text(), button.isChecked()), ("連接相機", False))  # failed: stays off
+        with patch.object(self.calib, "FlirCameraSystem", return_value=Mock()):
+            button.click()
+        self.assertIsNotNone(window.camera)
+        self.assertEqual(button.text(), "中斷相機")
+        self.assertFalse(window.cmb_camera.isEnabled())
+        button.click()
+        self.assertIsNone(window.camera)
+        self.assertEqual((button.text(), button.isChecked()), ("連接相機", False))
+        self.assertTrue(window.cmb_camera.isEnabled())
+
+    def test_capture_switches_between_automatic_and_manual(self):
+        window = self.window([("111", "BFS")])
+        self.assertEqual(window.capture_mode(), "auto")
+        self.assertTrue(window.manual_group.isHidden())
+        window.camera = Mock()
+        window.btn_auto.setChecked(True)
+        self.assertTrue(window.auto_running)
+        window.capture_mode_buttons["manual"].click()
+        self.assertFalse(window.auto_running)  # switching to manual stops the automatic capture
+        self.assertTrue(window.auto_group.isHidden())
+        self.assertFalse(window.manual_group.isHidden())
+        self.assertEqual(window.btn_capture.text(), "擷取一組（空白鍵）")
+        window.capture_mode_buttons["auto"].click()
+        self.assertFalse(window.auto_group.isHidden())
+        window.resize(1366, 768)
+        window.show()
+        heights = []
+        for mode in ("auto", "manual", "auto"):
+            window.capture_mode_buttons[mode].click()
+            for _ in range(5):
+                self.app.processEvents()
+            heights.append(window.capture_card.height())
+        self.assertEqual(len(set(heights)), 1, heights)  # the card keeps the 自動擷取 size
+        window.camera = None
+
+    def test_leaving_the_intrinsic_tab_disconnects_its_camera(self):
+        window = self.window([("111", "BFS")])
+        with patch.object(self.calib, "FlirCameraSystem", return_value=Mock()):
+            window.btn_connect.click()
+        self.assertIsNotNone(window.camera)
+        window.tabs.setCurrentIndex(0)  # 相機設定
+        self.assertIsNone(window.camera)
+        self.assertEqual(window.btn_connect.text(), "連接相機")
+        self.assertIn("中斷", window.log.call_args[0][0])
+
+    def test_reconnecting_the_same_camera_keeps_its_samples(self):
+        window = self.window([("111", "BFS"), ("222", "BFS")])
+        with patch.object(self.calib, "FlirCameraSystem", return_value=Mock()):
+            window.btn_connect.click()
+            window.captured_count, window.objpoints, window.imgpoints = 3, [1, 2, 3], [1, 2, 3]
+            window.tabs.setCurrentIndex(0)  # 相機設定: disconnects
+            window.tabs.setCurrentWidget(window.intrinsic_page)
+            window.btn_connect.click()
+            self.assertEqual(window.captured_count, 3)
+            self.assertIn("保留先前的 3 組樣本", window.log.call_args_list[-1][0][0])
+            window.btn_connect.click()  # 中斷相機
+            window.cmb_camera.setCurrentIndex(window.cmb_camera.findData("222"))
+            window.btn_connect.click()  # another camera starts over
+        self.assertEqual((window.captured_count, window.objpoints), (0, []))
+
+    def test_layout_defaults_and_guides(self):
+        window = self.window([("111", "BFS")])
+        self.assertEqual((window.spn_cols.value(), window.spn_rows.value(), window.spn_square.value()),
+                         (8, 5, 80.0))
+        self.assertEqual([window.tabs.tabText(i) for i in range(window.tabs.count())], ["相機設定", "內參校正"])
+        self.assertIs(window.tabs.currentWidget(), window.intrinsic_page)  # opens on 內參校正
+        window.resize(1366, 768)
+        window.show()
+        self.app.processEvents()
+        options = window.findChild(self.calib.QWidget, "optionsPane")
+        preview = window.lbl_view
+        self.assertLess(preview.mapTo(window, preview.rect().topLeft()).x(),
+                        options.mapTo(window, options.rect().topLeft()).x())  # camera left
+        self.assertFalse(window.chk_guides.isChecked())
+        board_text = " ".join(label.text() for label in window.board_card.findChildren(self.calib.QLabel))
+        self.assertIn("9 × 6 格的板子填 8 × 5", board_text)
+        self.assertEqual(window.tuning.idle_text, "")
+
+    def test_camera_settings_tab_waits_for_the_main_programs_cameras(self):
+        window = self.window([("111", "BFS")])
+        calib_store.save_main_session(hand="left")
+        self.assertIn("尚未設定左投", window._set_tuning_open(True))  # no left-hand profile saved
+        self.assertIsNone(window.tune_capture)
+        window.camera = Mock()
+        self.assertIn("內參校正", window._set_tuning_open(True))
+        window.camera = None
+
+    def test_space_does_not_capture_on_the_camera_settings_tab(self):
+        from PyQt5.QtCore import QEvent, Qt
+        from PyQt5.QtGui import QKeyEvent
+        window = self.window([("111", "BFS")])
+        window.tabs.setCurrentIndex(0)  # 相機設定
+        with patch.object(window, "capture_sample") as capture:
+            window.keyPressEvent(QKeyEvent(QEvent.KeyPress, Qt.Key_Space, Qt.NoModifier))
+            capture.assert_not_called()
+            window.tabs.setCurrentWidget(window.intrinsic_page)
+            window.keyPressEvent(QKeyEvent(QEvent.KeyPress, Qt.Key_Space, Qt.NoModifier))
+        self.assertEqual(capture.call_count, 1 if window.method() == "live" else 0)
 
 
 if __name__ == "__main__":

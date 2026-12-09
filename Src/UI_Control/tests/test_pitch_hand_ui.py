@@ -27,7 +27,7 @@ class PitchHandUiTests(unittest.TestCase):
         store.set_venue(None)
         self.profiles.save_profile("right", "front", "side-R")
         self.profiles.save_profile("left", "front", "side-L")
-        with patch.object(self.main, "Model", return_value=SimpleNamespace(setImageSize=Mock())):
+        with patch.object(self.main, "Model", return_value=SimpleNamespace(setImageSize=Mock(), clear_gpu_cache=Mock())),                 patch.object(self.main, "detect_connected_serials", return_value=[]):
             self.window = self.main.Main()
         self.addCleanup(self.close_window)
 
@@ -69,6 +69,192 @@ class PitchHandUiTests(unittest.TestCase):
                 for area in sidebar.widget(page).findChildren(QScrollArea) + [sidebar.widget(page)]:
                     if isinstance(area, QScrollArea) and area.isVisible():
                         self.assertFalse(area.horizontalScrollBar().isVisible(), sidebar.tabText(page))
+
+    def test_camera_settings_tab_follows_the_open_cameras(self):
+        tabs = self.window.ui.Two_d_Tab
+        self.assertEqual([tabs.tabText(i) for i in range(tabs.count())],
+                         ['相機設定', '2D 投球分析', '3D 骨架回放', '雙組比較'])
+        self.assertIs(tabs.currentWidget(), self.window.responsive_pages[1])
+        # The parameters sit inside 「相機設定」, beside the venue and camera assignments.
+        camera_page = self.window.camera_tab
+        self.assertTrue(camera_page.isAncestorOf(self.window.tuning_tab))
+        self.assertTrue(camera_page.isAncestorOf(self.window.pitch_camera_assignments))
+        self.assertIsNone(self.window.tuning_tab.open_box)  # 「連接相機」 is the tab's own button
+        self.assertEqual(self.window._tuning_cameras(), (None, None))
+        front, side = object(), object()
+        # Leaving a tab closes its cameras, so the 2D tab's cameras are never tuned here.
+        pitch_camera = self.window.pitch_tab.camera
+        pitch_camera.is_opened = True
+        pitch_camera.video_thread = SimpleNamespace(running=True, camera1=front, camera2=side)
+        self.addCleanup(setattr, pitch_camera, 'video_thread', None)
+        self.addCleanup(setattr, pitch_camera, 'is_opened', False)
+        self.assertEqual(self.window._tuning_cameras(), (None, None))
+        camera = self.window.camera_tab.camera
+        camera.is_opened = True
+        camera.video_thread = SimpleNamespace(running=True, camera1=front, camera2=side)
+        self.addCleanup(setattr, camera, 'video_thread', None)
+        self.addCleanup(setattr, camera, 'is_opened', False)
+        self.window.camera_tab.last_frame_cf, self.window.camera_tab.last_frame_cs = 'cf', 'cs'
+        self.addCleanup(setattr, self.window.camera_tab, 'last_frame_cf', None)
+        self.addCleanup(setattr, self.window.camera_tab, 'last_frame_cs', None)
+        self.assertEqual(self.window._tuning_cameras(), (front, side))
+        self.assertEqual(self.window._tuning_frames(), ('cf', 'cs'))
+        self.assertIsNone(self.window._tuning_fps())
+        camera.video_thread.rate = SimpleNamespace(value=179.6)
+        self.assertEqual(self.window._tuning_fps(), 179.6)
+        self.assertIn('相機開啟中', self.window._scan_blocked())
+        self.assertEqual(self.window._tuning_lock(), '')
+        camera.manual_recording = True
+        self.addCleanup(setattr, camera, 'manual_recording', False)
+        self.assertIn('錄影', self.window._tuning_lock())
+
+    def opened_camera(self, tab):
+        """Mark a tab's camera open without hardware; closing it goes through its real handler."""
+        camera = tab.camera
+        box = tab.ui.cameraCheckBox
+        box.blockSignals(True)
+        box.setChecked(True)
+        box.blockSignals(False)
+        camera.is_opened = True
+        tab.is_video = False
+        patcher = patch.object(camera, "toggleCamera",
+                               side_effect=lambda on: setattr(camera, "is_opened", bool(on)) or (0, 0, 0))
+        toggle = patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(setattr, camera, "is_opened", False)
+        return toggle
+
+    def test_switching_tabs_closes_the_cameras_of_the_tab_left(self):
+        tabs = self.window.ui.Two_d_Tab
+        toggle = self.opened_camera(self.window.pitch_tab)
+        tabs.setCurrentIndex(2)  # 3D
+        toggle.assert_called_with(False)
+        self.assertFalse(self.window.pitch_tab.ui.cameraCheckBox.isChecked())
+        toggle = self.opened_camera(self.window.camera_tab)
+        tabs.setCurrentIndex(0)  # its own tab keeps it open
+        toggle.assert_not_called()
+        tabs.setCurrentIndex(1)
+        toggle.assert_called_with(False)
+        self.assertFalse(self.window.camera_tab.ui.cameraCheckBox.isChecked())
+
+    def test_camera_tab_has_no_camera_id_and_equal_photo_and_record_buttons(self):
+        ui, tab = self.window.camera_tab.ui, self.window.camera_tab
+        for widget in (ui.CameraIdLabel, ui.CameraIdInput, ui.FPSLabel, ui.FPSInfoLabel, ui.recordCheckBox):
+            self.assertTrue(widget.isHidden(), widget.objectName())
+        record = tab.recordButton
+        grid = ui.gridLayout
+        self.assertEqual(grid.getItemPosition(grid.indexOf(ui.pictureButton))[:2], (1, 0))
+        self.assertEqual(grid.getItemPosition(grid.indexOf(record))[:2], (1, 1))
+        self.assertEqual(type(record), type(ui.pictureButton))
+        with patch.object(tab, "startRecording") as start,                 patch.object(tab.camera, "stop_recording") as stop:
+            record.click()
+            start.assert_called_once()
+            self.assertTrue(ui.recordCheckBox.isChecked())
+            self.assertEqual(record.text(), "停止錄影")
+            record.click()
+            stop.assert_called_once()
+        self.assertFalse(ui.recordCheckBox.isChecked())
+        self.assertEqual(record.text(), "開始錄影")
+
+    def test_photos_are_stored_under_the_camera_serials(self):
+        import numpy as np
+        tab = self.window.camera_tab
+        tab.photo_dir = Path(self.temp.name) / "photos"
+        self.addCleanup(setattr, tab, "photo_dir", None)
+        tab.camera.video_thread = SimpleNamespace(serial_front="111", serial_side="222")
+        self.addCleanup(setattr, tab.camera, "video_thread", None)
+        tab.last_frame_cf = tab.last_frame_cs = np.zeros((8, 8, 3), np.uint8)
+        self.addCleanup(setattr, tab, "last_frame_cf", None)
+        self.addCleanup(setattr, tab, "last_frame_cs", None)
+        tab.savePicture()
+        self.assertTrue((tab.photo_dir / "cf_111" / "01.jpg").exists())
+        self.assertTrue((tab.photo_dir / "cs_222" / "01.jpg").exists())
+
+    def test_clicking_the_parameter_previews_never_raises(self):
+        import sys
+        from PyQt5.QtCore import Qt
+        from PyQt5.QtTest import QTest
+        errors = []
+        with patch.object(sys, "excepthook", lambda *exc: errors.append(exc[1])):
+            for column in self.window.tuning_tab.columns:
+                QTest.mouseClick(column.view, Qt.LeftButton)
+            QTest.mouseClick(self.window.camera_tab, Qt.LeftButton)
+            self.app.processEvents()
+        self.assertEqual(errors, [])
+
+    def test_camera_tab_refuses_cameras_the_2d_tab_holds(self):
+        self.opened_camera(self.window.pitch_tab)
+        camera = self.window.camera_tab.camera
+        with patch.object(camera, "toggleCamera") as toggle,                 patch.object(self.main.QMessageBox, "warning") as warning:
+            self.window.camera_tab.ui.cameraCheckBox.setChecked(True)
+        toggle.assert_not_called()
+        warning.assert_called_once()
+        self.assertFalse(self.window.camera_tab.ui.cameraCheckBox.isChecked())
+
+    def test_switching_tabs_never_cuts_a_recording(self):
+        tabs = self.window.ui.Two_d_Tab
+        toggle = self.opened_camera(self.window.pitch_tab)
+        camera = self.window.pitch_tab.camera
+        camera.manual_recording = True
+        self.addCleanup(setattr, camera, "manual_recording", False)
+        with patch.object(self.main.QMessageBox, "warning") as warning:
+            tabs.setCurrentIndex(0)
+        warning.assert_called_once()
+        self.assertEqual(tabs.currentIndex(), 1)
+        toggle.assert_not_called()
+        self.assertTrue(camera.is_opened)
+
+    def show_sidebar(self, title):
+        tabs = self.window.pitch_tab.ui.tabWidget
+        tabs.setCurrentIndex(next(i for i in range(tabs.count()) if tabs.tabText(i) == title))
+
+    def test_2d_views_follow_the_sidebar_tab(self):
+        tab = self.window.pitch_tab
+        titles = lambda: [label.text() for label in tab.ui.view_titles]
+        box = tab.ui.showSkeletonCheckBox
+        self.show_sidebar("即時")
+        self.assertEqual(titles(), ["正面 CF", "側面 CS"])  # also before a camera is open
+        self.assertTrue(box.isEnabled())
+        self.show_sidebar("回放")
+        self.assertEqual(titles(), ["側面 CS", "側面骨架"])
+        self.assertFalse(box.isEnabled())  # replay: follows the analysis, not clickable
+        self.show_sidebar("關鍵幀標註")
+        self.assertEqual(titles(), ["側面 CS", "側面骨架"])
+        self.show_sidebar("即時")
+        self.opened_camera(tab)
+        tab.ui.startPitchCheckBox.setCheckState(2)
+        self.addCleanup(tab.ui.startPitchCheckBox.setCheckState, 0)
+        self.assertTrue(box.isChecked())  # the analysis shows both skeletons
+        self.assertFalse(box.isEnabled())
+        tab.ui.startPitchCheckBox.setCheckState(0)
+        self.assertTrue(box.isEnabled())
+
+    def test_live_skeleton_is_detected_and_drawn_on_both_views(self):
+        import numpy as np
+        tab = self.window.pitch_tab
+        self.show_sidebar("即時")
+        self.opened_camera(tab)
+        front, side = np.zeros((40, 60, 3), np.uint8), np.ones((40, 60, 3), np.uint8)
+        tab.camera.take_latest_frames = Mock(return_value=(front, side))
+        self.addCleanup(delattr, tab.camera, "take_latest_frames")
+        tab.camera.manual_record_seconds = Mock(return_value=0)
+        tab.camera.auto_record_complete = Mock(return_value=False)
+        self.addCleanup(delattr, tab.camera, "manual_record_seconds")
+        self.addCleanup(delattr, tab.camera, "auto_record_complete")
+        shown = []
+        with patch.object(tab.pose_estimater, "detectKpt", return_value=(None, None, 0)) as cf,              patch.object(tab.pose_estimater_2, "detectKpt", return_value=(None, None, 0)) as cs,              patch.object(tab.image_drawer, "drawInfo", return_value=front + 7) as left_draw,              patch.object(tab.image_drawer_2, "drawInfo", return_value=side + 7),              patch.object(tab, "showImage", side_effect=lambda image, scene, view: shown.append(image)):
+            tab.analyzeFrame()
+            cf.assert_not_called()  # skeleton off: the front view is the raw image
+            left_draw.assert_not_called()  # and nothing is drawn for it
+            self.assertEqual(int(shown[0].max()), 0)
+            tab.ui.showSkeletonCheckBox.setCheckState(2)
+            self.addCleanup(tab.ui.showSkeletonCheckBox.setCheckState, 0)
+            shown.clear()
+            tab.analyzeFrame()
+            cf.assert_called_once()
+            self.assertEqual(cs.call_count, 2)
+            self.assertEqual(int(shown[0].max()), 7)  # front skeleton drawn
+            self.assertEqual(int(shown[1].max()), 8)
 
     def test_pitch_hand_rows_are_not_squeezed_by_the_stylesheet(self):
         window = self.window
@@ -133,8 +319,8 @@ class PitchHandUiTests(unittest.TestCase):
                 self.assertFalse(ui.frameSlider.isHidden())
                 self.assertTrue(ui.resetBRBtn.isHidden())
                 headings = self.window.responsive_pages[index].findChildren(QLabel, 'viewTitle')
-                # 2D shows the side video raw and with skeleton; 3D shows CF and CS.
-                expected = ['側面 CS', '側面骨架'] if index == 1 else ['正面 CF', '側面 CS']
+                # 2D opens on its 「即時」 sidebar tab (CF and CS), like 3D.
+                expected = ['正面 CF', '側面 CS']
                 self.assertEqual([label.text() for label in headings], expected)
                 heading_fonts.append([(label.font().weight(), label.font().pointSize()) for label in headings])
                 if index == 1:

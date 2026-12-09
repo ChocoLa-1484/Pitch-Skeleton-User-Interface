@@ -1,100 +1,208 @@
 """User-supplied physical camera assignments for each pitching hand."""
 from PyQt5.QtCore import pyqtSignal
-from PyQt5.QtWidgets import (QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout,
-    QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton, QTabWidget, QVBoxLayout, QWidget,
-    QStackedWidget, QSizePolicy)
+from PyQt5.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog,
+    QFormLayout, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton, QTabWidget, QVBoxLayout,
+    QWidget, QStackedWidget, QSizePolicy)
 
+from Src.cameras.camera_scan import CameraScan
 from Src.cameras.pitch_profiles import (get_profile, calibration_path, save_profile,
                                        save_camera_assignments)
 
 
+class SerialBox(QComboBox):
+    """Editable serial menu listing the connected cameras; reads and writes like a QLineEdit."""
+    textChanged = pyqtSignal(str)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setEditable(True)
+        self.setInsertPolicy(QComboBox.NoInsert)
+        self.currentTextChanged.connect(self.textChanged)
+
+    def text(self):
+        return self.currentText()
+
+    def setText(self, text):
+        self.setCurrentText(text)
+
+    def set_choices(self, serials):
+        """Offer these serials in the menu without changing the typed value."""
+        text = self.currentText()
+        self.blockSignals(True)
+        self.clear()
+        self.addItems(serials)
+        self.setCurrentIndex(-1)
+        self.setCurrentText(text)
+        self.blockSignals(False)
+
+
 class PitchCameraAssignmentsPanel(QWidget):
-    """Switch camera pairs inside two fixed form rows."""
+    """Switch camera pairs inside two fixed form rows.
+
+    detect: optional callable returning the connected camera serials. With it the panel scans
+    once when created and on 「偵測相機」, offers the serials in each menu, and fills a hand whose
+    serials are still empty (saved only when the user presses 儲存).
+    can_scan: optional callable returning a reason the scan must wait (cameras open), else "".
+    """
     saved = pyqtSignal()
 
-    def __init__(self, can_save, parent=None):
+    def __init__(self, can_save, parent=None, detect=None, can_scan=lambda: ""):
         super().__init__(parent)
         self.can_save = can_save
+        self.detect = detect
+        self.can_scan = can_scan
+        self.connected = []
+        self._scan = None
+        self.hand = "right"
         form = QFormLayout(self)
         self.form = form
         form.setContentsMargins(0, 0, 0, 0)
         self.fields = {}
         self.stacks = {}
+        # Which hands have saved cameras, for both hands at once (only one pair is shown below).
+        self.hand_status = QLabel()
+        self.hand_status.setObjectName("handStatus")
+        self.hand_status.setWordWrap(True)
+        form.addRow("設定狀態", self.hand_status)
         for role, view in (("front", "正面 CF"), ("side", "側面 CS")):
             stack = QStackedWidget()
             stack.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
             for hand in ("left", "right"):
-                edit = QLineEdit()
+                edit = SerialBox()
                 edit.setObjectName(f"{hand}_{role}_serial")
-                edit.setPlaceholderText("實體相機序號")
+                edit.lineEdit().setPlaceholderText("實體相機序號")
                 edit.textChanged.connect(self._mark_unsaved)
                 self.fields[hand, role] = edit
                 stack.addWidget(edit)
             form.addRow(view, stack)
             self.stacks[role] = stack
-        # 側面相機到投手（投手板與本壘連線）的水平距離：2D 跨步、出手點距離與手腕速度
-        # 用「距離 ÷ 側面內參 fx」換成公分；沒填就不顯示公分
-        self.distances = {}
-        stack = QStackedWidget()
-        stack.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        for hand in ("left", "right"):
-            spin = QDoubleSpinBox()
-            spin.setObjectName(f"{hand}_side_distance")
-            spin.setRange(0.0, 50.0)
-            spin.setDecimals(2)
-            spin.setSingleStep(0.05)
-            spin.setSuffix(" m")
-            spin.setSpecialValueText("未設定")
-            spin.setToolTip("側面相機到投手投球路線的水平距離（量到投手板中線）。\n"
-                            "2D 的跨步距離、出手點距離、手腕速度以「距離 ÷ 側面相機 fx」換算成公分；"
-                            "未設定時這些數值不顯示。")
-            spin.valueChanged.connect(self._mark_unsaved)
-            self.distances[hand] = spin
-            stack.addWidget(spin)
-        form.addRow("側面距離", stack)
-        self.stacks["distance"] = stack
         note = QLabel("尚未設定的手別可留空；同一手別的正面與側面序號須不同。\n"
-                      "側面距離用來把 2D 的距離與速度換成公分。儲存前請先關閉相機，下次開啟時套用。")
+                      "儲存前請先關閉相機，下次開啟時套用。")
         note.setWordWrap(True)
         form.addRow(note)
         self.save_button = QPushButton("儲存相機配置")
         self.save_button.clicked.connect(self.save)
-        form.addRow(self.save_button)
+        self.scan_button = QPushButton("偵測相機")
+        self.scan_button.setToolTip("列出目前連接的相機序號，選單中可直接選擇")
+        self.scan_button.clicked.connect(self.scan)
+        self.scan_button.setVisible(detect is not None)
+        buttons = QHBoxLayout()
+        buttons.addWidget(self.scan_button)
+        buttons.addWidget(self.save_button, 1)
+        form.addRow(buttons)
+        self.scan_status = QLabel()
+        self.scan_status.setWordWrap(True)
+        self.scan_status.setVisible(detect is not None)
+        form.addRow(self.scan_status)
         self.status = QLabel()
         self.status.setWordWrap(True)
         form.addRow(self.status)
         self.reload()
         self.set_hand("right")
+        if detect is not None:
+            self.scan()
+
+    def scan(self):
+        """Look for connected cameras in the background; the result arrives in _scanned."""
+        if self.detect is None or (self._scan is not None and self._scan.pending):
+            return
+        reason = self.can_scan()
+        if reason:
+            self.scan_status.setText(reason)
+            return
+        self.scan_button.setEnabled(False)
+        self.scan_status.setText("正在偵測相機…")
+        if self._scan is not None:
+            self._scan.deleteLater()
+        self._scan = CameraScan(self.detect, self)
+        self._scan.found.connect(self._scanned)
+        self._scan.start()
+
+    def stop_scan(self):
+        if self._scan is not None:
+            self._scan.stop()
+
+    def _scanned(self, serials, error):
+        self.scan_button.setEnabled(True)
+        if error:
+            self.scan_status.setText(error)
+            return
+        self.connected = list(dict.fromkeys(serials))
+        self._offer_connected()
+        self._fill_empty_hand()
+        self._update_scan_status()
+
+    def _offer_connected(self):
+        for edit in self.fields.values():
+            edit.set_choices(self.connected)
+
+    def _fill_empty_hand(self):
+        """A hand without serials gets the first two connected cameras, for the user to check and save."""
+        hand = self.hand
+        front, side = self.fields[hand, "front"], self.fields[hand, "side"]
+        if len(self.connected) >= 2 and not front.text().strip() and not side.text().strip():
+            front.setText(self.connected[0])
+            side.setText(self.connected[1])
+            self.status.setText("已自動填入偵測到的相機，請確認正面／側面後按「儲存相機配置」。")
+
+    def _update_scan_status(self):
+        if self.detect is None or self._scan is None or self._scan.pending:
+            return
+        if not self.connected:
+            self.scan_status.setText("未偵測到相機，請確認 USB 連線並關閉其他相機程式後再按「偵測相機」。")
+            return
+        lines = [f"偵測到 {len(self.connected)} 台：{'、'.join(self.connected)}"]
+        for role, view in (("front", "CF"), ("side", "CS")):
+            serial = self.fields[self.hand, role].text().strip()
+            if serial and serial not in self.connected:
+                lines.append(f"{view} {serial} 目前沒有連接。")
+        self.scan_status.setText("\n".join(lines))
 
     def set_hand(self, hand):
         """Keep edits for both hands, showing only the selected CF/CS pair."""
+        self.hand = hand
         for role, stack in self.stacks.items():
-            stack.setCurrentWidget(self.distances[hand] if role == "distance" else self.fields[hand, role])
+            stack.setCurrentWidget(self.fields[hand, role])
+        if self.connected:
+            self._fill_empty_hand()
+        self._update_scan_status()
 
     def _mark_unsaved(self):
         self.status.setText("尚未儲存")
 
-    def reload(self):
+    def reload(self, fill=True):
+        """Show the saved serials. After 儲存 nothing is filled in: a hand cleared on purpose must
+        stay empty instead of showing detected serials that were never saved."""
         try:
             profiles = {hand: get_profile(hand) or {} for hand in ("left", "right")}
         except (ValueError, OSError) as exc:
             self.status.setText(f"無法讀取相機配置：{exc}")
+            self.hand_status.setText("無法讀取")
             return
         for (hand, role), edit in self.fields.items():
             edit.setText(str(profiles[hand].get(role, "")))
-        for hand, spin in self.distances.items():
-            try:
-                spin.setValue(float(profiles[hand].get("side_distance_m") or 0))
-            except (TypeError, ValueError):
-                spin.setValue(0)
+        self._show_hand_status(profiles)
         self.status.clear()
+        if fill and self.connected:  # another venue may have no serials yet
+            self._fill_empty_hand()
+        self._update_scan_status()
+
+    def _show_hand_status(self, profiles):
+        """「右投：已設定　左投：未設定」 from the saved serials (not the unsaved edits)."""
+        parts = []
+        for hand, label in (("right", "右投"), ("left", "左投")):
+            done = bool(profiles[hand].get("front") and profiles[hand].get("side"))
+            colour = "#15803d" if done else "#b45309"
+            parts.append(f'{label}：<span style="color:{colour}; font-weight:600;">'
+                         f'{"已設定" if done else "未設定"}</span>')
+        self.hand_status.setText("　".join(parts))
 
     def save(self):
         if not self.can_save():
             return
         assignments = {
-            hand: (self.fields[hand, "front"].text(), self.fields[hand, "side"].text(),
-                   self.distances[hand].value() or None)
+            # A side distance saved earlier is kept (it is no longer edited here).
+            hand: (self.fields[hand, "front"].text(), self.fields[hand, "side"].text())
             for hand in ("left", "right")
         }
         try:
@@ -102,7 +210,7 @@ class PitchCameraAssignmentsPanel(QWidget):
         except (ValueError, OSError) as exc:
             QMessageBox.warning(self, "設定未儲存", str(exc))
             return
-        self.reload()
+        self.reload(fill=False)
         self.status.setText("相機配置已儲存，下次開啟相機時套用。")
         self.saved.emit()
 
