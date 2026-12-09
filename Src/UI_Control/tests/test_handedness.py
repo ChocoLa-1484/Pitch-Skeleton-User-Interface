@@ -47,8 +47,13 @@ def pitch(hand):
     return frames
 
 
-def run(detector, frames):
-    return [result for result in map(detector.process, frames) if result is not None]
+FPS = 30  # live skeletons arrive at a few tens of frames per second
+
+
+def run(detector, frames, fps=FPS):
+    """Feed the frames 1/fps s apart; returns the hands reported."""
+    results = [detector.process(frame, now=index / fps) for index, frame in enumerate(frames)]
+    return [result for result in results if result is not None]
 
 
 class HandednessDetectorTests(unittest.TestCase):
@@ -76,6 +81,27 @@ class HandednessDetectorTests(unittest.TestCase):
         detector.set_hand("left")
         self.assertEqual(run(detector, pitch("left")), [])
         self.assertEqual(run(detector, pitch("right")), ["right"])  # a wrong switch corrects itself
+
+    def test_a_stale_knee_lift_is_not_completed_by_later_arm_movements(self):
+        detector = HandednessDetector("right")
+        frames = pitch("right")
+        swing = standing()  # the right-hander's pivot (right) knee swings up after release
+        swing[SIDES["right"]["knee"], 1] = 520
+        idle = int(HandednessDetector.PITCH_SECONDS * FPS) + 5
+        frames += [swing] * 2 + [standing() for _ in range(idle)]
+        catch = standing()  # seconds later: feet apart, glove (left) hand above the head ...
+        catch[SIDES["left"]["ankle"], 0] = 460
+        catch[SIDES["left"]["wrist"], 1] = 300
+        rest = standing()  # ... then hanging at the side
+        rest[SIDES["left"]["wrist"], 1] = 600
+        frames += [catch] * 2 + [rest] * 2
+        self.assertEqual(run(detector, frames), [])
+
+    def test_a_slow_delivery_at_a_high_frame_rate_is_still_reported(self):
+        frames = pitch("left")
+        lift = 12  # the first knee-lift frame: hold it 1.5 s at 60 skeletons a second
+        slow = frames[:lift] + [frames[lift]] * 90 + frames[lift + 3:]
+        self.assertEqual(run(HandednessDetector("right"), slow, fps=60), ["left"])
 
     def test_unknown_hand_is_rejected(self):
         with self.assertRaises(ValueError):

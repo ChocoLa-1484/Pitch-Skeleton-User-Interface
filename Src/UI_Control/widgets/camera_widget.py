@@ -116,6 +116,7 @@ class PoseCameraTabControl(QWidget):
         self.last_frame_cf = None
         self.last_frame_cs = None
         self.photo_dir = None  # 每次開相機的照片放同一個資料夾（同一個機位）
+        self.manual_writers = []  # 手動錄影的背景寫檔執行緒（寫完前都要留著）
 
     def bindUI(self):
         """Bind UI elements to their corresponding functions."""
@@ -147,6 +148,9 @@ class PoseCameraTabControl(QWidget):
             self.photo_dir = None  # 重新開相機視為新的機位，照片放新資料夾
             self.timer.start(10)
         else:
+            if self.ui.recordCheckBox.isChecked():
+                # Save the recording first: its frames are released with the camera.
+                self.ui.recordCheckBox.setChecked(False)
             self.camera.toggleCamera(False)
             self.timer.stop()
             # A closed camera has no current image: 「拍照」 must not save the last one again.
@@ -163,15 +167,19 @@ class PoseCameraTabControl(QWidget):
                 return
             # The full-rate frames are only in memory until written; write them in the background.
             print(f"[Record] 停止手動錄影：{len(frames)} 幀，實測 {fps:.1f} FPS，背景寫檔中")
-            self.manual_writer_thread = FramesToVideoWriterThread(
+            writer = FramesToVideoWriterThread(
                 frames, self.camera.video_path, self.camera.video_path_2, fps=round(fps))
-            self.manual_writer_thread.error.connect(
-                lambda message: QMessageBox.warning(self, "錄影儲存失敗", message))
-            self.manual_writer_thread.start()
+            writer.error.connect(lambda message: QMessageBox.warning(self, "錄影儲存失敗", message))
+            # Keep every writer until it has finished: a running QThread whose last reference
+            # goes (a second recording stopped while the first is still being written) ends the
+            # whole process.
+            self.manual_writers = [w for w in self.manual_writers if not w.isFinished()] + [writer]
+            writer.start()
 
     def startRecording(self):
         """Start recording the video."""
-        current_time = datetime.now().strftime("%Y%m%d_%H%M")
+        # 到秒：同一分鐘再錄一段（前一段可能還在寫檔）不能寫進同一個資料夾與檔名
+        current_time = datetime.now().strftime("%Y%m%d_%H%M%S")
         # 手動錄影不是投球資料，放在 Record 之外；實際幀率以影片本身為準
         output_dir = f'{MANUAL_RECORD_DIR.as_posix()}/{current_time}'
         os.makedirs(output_dir, exist_ok=True)

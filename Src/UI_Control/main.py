@@ -197,10 +197,11 @@ class Main(QMainWindow):
             return
         names = {c: n for n, c in VENUE_CODES.items()}
         venue = names.get(code)
-        if venue == self.venue:
+        if venue == self.venue or not any(camera.is_opened for _, camera in self.camera_sources()):
+            # Only open cameras make set_venue refuse; with none open it is tried again.
             self._refused_venue_code = None
-        elif (venue and code != getattr(self, "_refused_venue_code", None)
-              and not self._capture_busy()):
+        if (venue and venue != self.venue and code != getattr(self, "_refused_venue_code", None)
+                and not self._capture_busy()):
             # Try a refused venue once: closing the refusal's warning brings this window back
             # to the front, which would otherwise try (and warn) again forever.
             self._refused_venue_code = code
@@ -394,13 +395,17 @@ class Main(QMainWindow):
             return f"偵測到{name}，但名冊登記 {player.get('code', '')} 為{registered}，未切換。"
         if self._capture_busy():
             return f"偵測到{name}，錄影中暫不切換。"
+        opened = [tab for tab in (self.camera_tab, self.pitch_tab) if tab.camera.is_opened]
         try:
-            if any(tab.camera.is_opened for tab in (self.camera_tab, self.pitch_tab)):
+            if opened:
                 profile_serials(hand)
         except (ValueError, OSError) as exc:
             return f"偵測到{name}，但無法切換：{exc}"
         if not self.set_pitch_hand(hand):
             return f"偵測到{name}，但無法切換。"
+        if any(not tab.camera.is_opened for tab in opened):
+            # The switch closed the cameras, but the other hand's pair did not open.
+            return f"偵測到{name}，已換成{name}的設定，但{name}的相機無法開啟，投球分析已停止。"
         return f"偵測到{name}，已換成{name}的相機與設定（這一球沒有錄影）。"
 
     def _scan_blocked(self):

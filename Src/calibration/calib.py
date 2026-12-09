@@ -952,11 +952,15 @@ class CalibWindow(QMainWindow):
         self.update_guidance()
 
     def _lens_state(self):
-        """(對焦, 焦距)：鏡頭有電子控制時從相機讀，沒有的項目是 None（手動鏡頭轉環無法偵測）。"""
+        """(對焦, 焦距)：鏡頭有電子控制或回報位置時從相機讀（唯讀的也算），沒有的項目是 None
+        （手動鏡頭轉環無法偵測）。"""
         try:
             states = self.camera.settings.describe()
-            return tuple(None if states[key].reason else round(float(states[key].value), 3)
-                         for key in ("focus", "focal_length"))
+            # A read-only node still reports its position (its reason only says it cannot be set);
+            # a missing one has no range.
+            return tuple(None if state.reason and not state.maximum > state.minimum
+                         else round(float(state.value), 3)
+                         for state in (states["focus"], states["focal_length"]))
         except Exception:
             return (None, None)
 

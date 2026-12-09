@@ -232,7 +232,7 @@ Db\                      ← 不在 git 裡
 │       ├─ *_BRandRapsodo.json        球離手與 Rapsodo 資料
 │       ├─ recording_context.json     錄影當下的選手、場地、相機序號
 │       └─ calibration*.json          錄影當下的校正值（有哪種校正就存哪種）
-├─ ManualRecord\         「2D 相機」分頁手動錄影（<日期_時分>\CF_*.mp4、CS_*.mp4）
+├─ ManualRecord\         「2D 相機」分頁手動錄影（<日期_時分秒>\CF_*.mp4、CS_*.mp4）
 └─ Rapsodo\              Rapsodo 平板擷取與 OCR 輸出
 install.bat              安裝 Pitcher 環境；start*.bat 啟動時會自動呼叫（見〈安裝〉）
 start*.bat               雙擊啟動主程式、校正中心、FLIR 預覽

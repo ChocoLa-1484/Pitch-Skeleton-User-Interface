@@ -156,6 +156,32 @@ class PitchHandUiTests(unittest.TestCase):
         self.assertFalse(ui.recordCheckBox.isChecked())
         self.assertEqual(record.text(), "開始錄影")
 
+    def test_closing_the_camera_while_recording_writes_it_and_keeps_every_writer(self):
+        import Src.UI_Control.widgets.camera_widget as camera_widget
+        import Src.UI_Control.widgets.pitch_widget as pitch_widget
+        window = self.window
+        for tab, module, kept in ((window.camera_tab, camera_widget, "manual_writers"),
+                                  (window.pitch_tab, pitch_widget, "_writers")):
+            with self.subTest(tab=type(tab).__name__):
+                self.opened_camera(tab)
+                writers = [Mock(isFinished=Mock(return_value=False)) for _ in range(2)]
+                camera_open = []
+                stop = lambda: camera_open.append(tab.camera.is_opened) or ([object()], 180.0)
+                with patch.object(tab, "startRecording"), \
+                        patch.object(tab.camera, "video_path", "CF.mp4", create=True), \
+                        patch.object(tab.camera, "video_path_2", "CS.mp4", create=True), \
+                        patch.object(tab.camera, "stop_recording", side_effect=stop), \
+                        patch.object(module, "FramesToVideoWriterThread", side_effect=writers):
+                    tab.ui.recordCheckBox.setChecked(True)
+                    tab.ui.recordCheckBox.setChecked(False)  # still being written ...
+                    tab.ui.recordCheckBox.setChecked(True)  # ... when the next one starts
+                    tab.ui.cameraCheckBox.setChecked(False)  # 中斷相機 while recording
+                self.assertEqual(camera_open, [True, True])  # frames taken before the camera closed
+                self.assertFalse(tab.ui.recordCheckBox.isChecked())
+                for writer in writers:
+                    writer.start.assert_called_once()
+                self.assertEqual(getattr(tab, kept), writers)  # neither dropped while running
+
     def test_photos_are_stored_under_the_camera_serials(self):
         import numpy as np
         tab = self.window.camera_tab

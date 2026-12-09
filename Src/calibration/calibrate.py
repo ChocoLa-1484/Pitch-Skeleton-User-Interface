@@ -102,6 +102,9 @@ def stop_worker(worker, timeout_ms=5000):
         return True
     worker.setParent(None)
     _DETACHED_WORKERS.add(worker)
+    worker.finished.connect(lambda: _DETACHED_WORKERS.discard(worker))
+    if worker.isFinished():  # it may have ended just before the connection was made
+        _DETACHED_WORKERS.discard(worker)
     return False
 
 

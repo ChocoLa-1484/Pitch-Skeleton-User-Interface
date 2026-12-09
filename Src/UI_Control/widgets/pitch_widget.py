@@ -350,6 +350,7 @@ class PosePitchTabControl(QWidget):
         self.camera_fps = 60
         self.video_writer_thread = None  # 後台寫入線程（錄影一律全幀率，存原始 Bayer，寫檔時轉色）
         self.manual_writer_thread = None
+        self._writers = []  # 所有還在寫檔的執行緒（寫完前都要留著，見 _start_writer）
         self.pitchCount = 0
         self._resolution_base_text = "(0, 0) - "
         self._perf_ema_ms = {'detect': 0.0, 'analyze': 0.0, 'draw': 0.0, 'total': 0.0}
@@ -717,6 +718,7 @@ class PosePitchTabControl(QWidget):
         detector = getattr(self, 'hand_detector', None)
         if detector is not None and detector.hand != hand:
             detector.set_hand(hand)
+        self._clear_auto_hand_status()  # an earlier detection's message no longer applies
         side = "右" if hand == "right" else "左"
         self.ui.BR_label_2.setText(f"{side}手腕速度:\n出手點距離:")
         if getattr(self, '_analysis_hand', hand) != hand:
@@ -845,6 +847,9 @@ class PosePitchTabControl(QWidget):
             self.timer.start(timer_interval_ms)
             self.videoSilder(visible=False)
         else:
+            if self.ui.recordCheckBox.isChecked():
+                # Save a manual recording first: its frames are released with the camera.
+                self.ui.recordCheckBox.setCheckState(0)
             # Analysis needs the camera; a closed camera ends it (not a recording in progress).
             self.ui.startPitchCheckBox.setCheckState(0)
             if self.camera is not None:
@@ -901,7 +906,14 @@ class PosePitchTabControl(QWidget):
                 frames, self.camera.video_path, self.camera.video_path_2, fps=write_fps)
             self.manual_writer_thread.finished.connect(self.onManualWriteFinished)
             self.manual_writer_thread.error.connect(self.onVideoWriteError)
-            self.manual_writer_thread.start()
+            self._start_writer(self.manual_writer_thread)
+
+    def _start_writer(self, writer):
+        """Start a background video writer and keep it until it has finished: a running QThread
+        whose last reference goes (the next recording stopped while this one is still being
+        written) ends the whole process."""
+        self._writers = [w for w in self._writers if not w.isFinished()] + [writer]
+        writer.start()
 
     def onManualWriteFinished(self):
         self.ui.RecordStatelabel.setText("影片已儲存")
@@ -931,6 +943,7 @@ class PosePitchTabControl(QWidget):
             self.ui.PitcherID.setText(player["code"])
         # The venue is not taken from the roster: it also selects the venue's calibration.
         if changed:
+            self._clear_auto_hand_status()  # a detection's message was about the previous pitcher
             # Replay follows the chosen player; it can still be changed there by hand.
             self.select_replay_pitcher(player["code"] if player else REPLAY_ALL)
             self.pitchCount = 0
@@ -2184,8 +2197,14 @@ class PosePitchTabControl(QWidget):
             # 手落下＝這球投完：往回取整個投球動作，再錄一小段就存檔（見 startAutoRecording）
             self.startAutoRecording()
 
-        if (self.ui.autoHandCheckBox.isChecked() and not self.ui.recordCheckBox.isChecked()
+        if not (self.ui.autoHandCheckBox.isChecked() and not self.ui.recordCheckBox.isChecked()
                 and not getattr(self, 'is_auto_recording', False)):
+            self._hand_detector_paused = True
+        else:
+            if getattr(self, '_hand_detector_paused', False):
+                # Its triggers missed the frames in between: a half-seen movement must not finish.
+                self.hand_detector.reset()
+                self._hand_detector_paused = False
             detected = self.hand_detector.process(keypoints)
             if detected is not None:
                 # Switching closes and reopens the cameras: not from inside this frame's handler.
@@ -2206,6 +2225,12 @@ class PosePitchTabControl(QWidget):
             print(f"[AutoHand] {message}")
         self.autoHandStatus.setText(message)
         self.autoHandStatus.setVisible(bool(message))
+
+    def _clear_auto_hand_status(self):
+        status = getattr(self, 'autoHandStatus', None)
+        if status is not None:
+            status.clear()
+            status.hide()
     
     def initRecorderTimer(self, duration:int):
         if self.record_timer is not None and self.record_timer.is_running():
@@ -3378,7 +3403,7 @@ class PosePitchTabControl(QWidget):
         )
         self.video_writer_thread.finished.connect(self.onVideoWriteFinished)
         self.video_writer_thread.error.connect(self.onVideoWriteError)
-        self.video_writer_thread.start()  
+        self._start_writer(self.video_writer_thread)
         print(f"[AutoRecord] STOP, writing {len(frames_copy)} frames in background...")
         self.pitchCount += 1
         self.ui.PitchCountLabel.setText(f"{self.pitchCount}")

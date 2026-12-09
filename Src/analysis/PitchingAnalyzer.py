@@ -18,8 +18,9 @@ class PitchingAnalyzer:
     ARM_DOWN = 0.08      # throwing wrist below pivot hip − 0.08 L → arm down, pitch done
     LEG_HISTORY = 30     # frames of leg length kept for the median
 
-    def __init__(self, hand='right'):
+    def __init__(self, hand='right', log=True):
         self.hand = hand
+        self.log = log  # print the state changes (the 2D tab's own trigger, which starts recordings)
         self.state = "IDLE"
         self.is_active = False
         self.frame_count = 0  # 帧计数器
@@ -83,7 +84,8 @@ class PitchingAnalyzer:
                 self.is_active = True
                 self.arm_up = self.striding = False
                 signal = "START"
-                print("[Action] 偵測到抬腿，開始錄影...")
+                if self.log:
+                    print("[Action] 偵測到抬腿，開始錄影...")
 
         elif self.state == "KNEEUP":
             # 手舉過脖子、雙腳跨開：兩者都出現過就進入投球階段（不必剛好在同一張畫面）
@@ -99,7 +101,8 @@ class PitchingAnalyzer:
                 self.follow_frame_count = 0
                 # 放球剛過（約 0.3 秒）：錄影由這裡觸發，往回取整個投球動作
                 signal = "PITCHED"
-                print("[Action] 偵測到手部落下，投球完成，往回取影片...")
+                if self.log:
+                    print("[Action] 偵測到手部落下，投球完成，往回取影片...")
 
         elif self.state == "FOLLOW":
             self.follow_frame_count += 1
@@ -107,7 +110,8 @@ class PitchingAnalyzer:
                 self.state = "IDLE"
                 self.is_active = False
                 signal = "STOP"
-                print("[Action] 投球結束，準備存檔回傳。")
+                if self.log:
+                    print("[Action] 投球結束，準備存檔回傳。")
                 self.follow_frame_count = 0
 
         return signal
