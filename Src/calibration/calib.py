@@ -264,6 +264,7 @@ class CalibWindow(QMainWindow):
         self._photo_paths = []
         self._live_saved = []         # 本次即時拍攝存下的照片（清空樣本時可一併刪除）
         self._session_date = None     # 輸出資料夾日期；讀照片時沿用照片資料夾的日期
+        self._samples_lens = (None, None)  # 拍這批樣本時的 (對焦, 焦距)，重連時比對
         self._capture_dir = None      # 本次即時拍攝的 <序號>_<日期>_<隨機碼> 資料夾（存第一張時決定）
         self.board_fixed = False      # 校正精靈固定棋盤格規格時設為 True
 
@@ -764,8 +765,9 @@ class CalibWindow(QMainWindow):
             return
         if getattr(self, "tuning", None) is not None:
             self.tuning.flush()
-        worker.requestInterruption()
-        worker.wait(5000)
+        from Src.calibration.calibrate import stop_worker
+        if not stop_worker(worker):
+            self.log("相機設定：相機仍在釋放中，請稍候再連接。")
         self.tune_capture = None
 
     def _tab_changed(self, index):
@@ -930,17 +932,33 @@ class CalibWindow(QMainWindow):
             self.camera = FlirCameraSystem(CONFIG_PATH, sn)
             self.connected_sn = sn
             self.cmb_camera.setEnabled(False)
-            if self.captured_count and str(previous) == str(sn):
+            lens = self._lens_state()
+            same_camera = bool(self.captured_count) and str(previous) == str(sn)
+            if same_camera and lens == self._samples_lens:
                 # 同一台相機重新連接（例如切到「相機設定」分頁再回來）：接著拍，照片存同一個資料夾
                 self.log(f"已重新連接 SN={sn}，保留先前的 {self.captured_count} 組樣本。")
             else:
-                self.log(f"已連接相機 SN={sn}")
+                if same_camera:
+                    # 對焦或焦距變了，內參也跟著變，舊樣本不能和新的混在一起算
+                    self.log(f"⚠ SN={sn} 的對焦或焦距與拍樣本時不同，先前的 {self.captured_count} 組樣本作廢，請重新拍攝。")
+                else:
+                    self.log(f"已連接相機 SN={sn}")
                 self.reset_samples()
+                self._samples_lens = lens
         except Exception as e:
             self.camera = None
             self.log(f"連接失敗: {e}")
         self._sync_connect_button()
         self.update_guidance()
+
+    def _lens_state(self):
+        """(對焦, 焦距)：鏡頭有電子控制時從相機讀，沒有的項目是 None（手動鏡頭轉環無法偵測）。"""
+        try:
+            states = self.camera.settings.describe()
+            return tuple(None if states[key].reason else round(float(states[key].value), 3)
+                         for key in ("focus", "focal_length"))
+        except Exception:
+            return (None, None)
 
     def disconnect_camera(self):
         self._stop_auto()

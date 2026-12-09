@@ -434,10 +434,10 @@ class CameraTuningPage(QWidget):
 
     def _toggle_open(self, checked):
         error = self.opener.set_open(checked)
-        if error:
-            self.say(error)
         self.sync()
         self.refresh()
+        if error:
+            self.say(error)  # after refresh, which would replace it with the idle text
 
     def stop(self):
         self.flush()

@@ -130,10 +130,16 @@ class Main(QMainWindow):
         self._pitch_hand_form = form
         self.camera_tab.ui.verticalLayout_7.insertWidget(1, group)
         self.pitch_tab.pitch_hand_handler = self.set_pitch_hand
+        self.pitch_tab.auto_hand_handler = self.auto_switch_pitch_hand
         self.video_tab.pitch_hand_handler = self.set_pitch_hand
         self.pitch_hand_combo.currentIndexChanged.connect(
             lambda: self.set_pitch_hand(self.pitch_hand_combo.currentData()))
+        # Opening cameras while the startup scan still lists them could disturb either side.
+        for tab in (self.camera_tab, self.pitch_tab):
+            tab.before_camera_open = self.pitch_camera_assignments.wait_for_scan
         self._sync_pitch_hand_controls()
+        # The hand shown now, not the one a previous session left in calibration_session.json.
+        self._remember_pitch_hand()
 
     @staticmethod
     def _initial_venue():
@@ -191,8 +197,15 @@ class Main(QMainWindow):
             return
         names = {c: n for n, c in VENUE_CODES.items()}
         venue = names.get(code)
-        if venue and venue != self.venue and not self._capture_busy():
-            self.set_venue(venue)
+        if venue == self.venue:
+            self._refused_venue_code = None
+        elif (venue and code != getattr(self, "_refused_venue_code", None)
+              and not self._capture_busy()):
+            # Try a refused venue once: closing the refusal's warning brings this window back
+            # to the front, which would otherwise try (and warn) again forever.
+            self._refused_venue_code = code
+            if self.set_venue(venue):
+                self._refused_venue_code = None
         shown = QDate.fromString(date, "yyyyMMdd")
         if shown.isValid() and shown != self.calib_date.date():
             self.calib_date.blockSignals(True)
@@ -261,8 +274,7 @@ class Main(QMainWindow):
             self._sync_venue_controls()
             QMessageBox.warning(self, "無法切換場地", f"{venue}：{exc}")
             return False
-        for tab in opened:
-            tab.ui.cameraCheckBox.setChecked(False)
+        analysing = self._close_for_switch(opened)
         self.venue = venue
         try:
             calib_store.save_active_venue(VENUE_CODES[venue])
@@ -271,9 +283,27 @@ class Main(QMainWindow):
         self.pitch_camera_assignments.reload()
         self._sync_venue_controls()
         self._pitch_profiles_saved()
-        for tab in opened:
-            tab.ui.cameraCheckBox.setChecked(True)
+        self._reopen_after_switch(opened, analysing)
         return True
+
+    @staticmethod
+    def _close_for_switch(tabs):
+        """Close these tabs' cameras for a hand or venue switch. Closing a camera ends its pitch
+        analysis, so the tabs that were analysing are returned to start it again afterwards."""
+        analysing = [tab for tab in tabs
+                     if getattr(tab.ui, "startPitchCheckBox", None) is not None
+                     and tab.ui.startPitchCheckBox.isChecked()]
+        for tab in tabs:
+            tab.ui.cameraCheckBox.setChecked(False)
+        return analysing
+
+    @staticmethod
+    def _reopen_after_switch(tabs, analysing):
+        for tab in tabs:
+            tab.ui.cameraCheckBox.setChecked(True)
+        for tab in analysing:
+            if tab.camera.is_opened:
+                tab.ui.startPitchCheckBox.setCheckState(2)
 
     def _align_pitch_camera_rows(self, form):
         """Give 場地, 日期, 投球手別 and the nested rows one label column and one box height."""
@@ -343,16 +373,35 @@ class Main(QMainWindow):
             return False
         self._changing_pitch_hand = True
         try:
-            for tab in opened:
-                tab.ui.cameraCheckBox.setChecked(False)
+            analysing = self._close_for_switch(opened)
             self.pitch_hand = hand
             self._sync_pitch_hand_controls()
             self._remember_pitch_hand()
-            for tab in opened:
-                tab.ui.cameraCheckBox.setChecked(True)
+            self._reopen_after_switch(opened, analysing)
         finally:
             self._changing_pitch_hand = False
         return True
+
+    def auto_switch_pitch_hand(self, hand):
+        """2D 投球分析自動偵測到另一手的投手：換成那一手的相機與設定。
+        不跳對話框（分析正在進行），回傳要顯示在分頁上的訊息。"""
+        name = "左投" if hand == "left" else "右投"
+        if hand == self.pitch_hand:
+            return ""
+        player = self.player_selector.current_player() if hasattr(self, "player_selector") else None
+        if player is not None and player.get("hand") != hand:
+            registered = "左投" if player.get("hand") == "left" else "右投"
+            return f"偵測到{name}，但名冊登記 {player.get('code', '')} 為{registered}，未切換。"
+        if self._capture_busy():
+            return f"偵測到{name}，錄影中暫不切換。"
+        try:
+            if any(tab.camera.is_opened for tab in (self.camera_tab, self.pitch_tab)):
+                profile_serials(hand)
+        except (ValueError, OSError) as exc:
+            return f"偵測到{name}，但無法切換：{exc}"
+        if not self.set_pitch_hand(hand):
+            return f"偵測到{name}，但無法切換。"
+        return f"偵測到{name}，已換成{name}的相機與設定（這一球沒有錄影）。"
 
     def _scan_blocked(self):
         """Listing cameras while they stream could disturb capture; their serials are known anyway."""

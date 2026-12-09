@@ -146,7 +146,7 @@ class PitchHandUiTests(unittest.TestCase):
         self.assertEqual(grid.getItemPosition(grid.indexOf(ui.pictureButton))[:2], (1, 0))
         self.assertEqual(grid.getItemPosition(grid.indexOf(record))[:2], (1, 1))
         self.assertEqual(type(record), type(ui.pictureButton))
-        with patch.object(tab, "startRecording") as start,                 patch.object(tab.camera, "stop_recording") as stop:
+        with patch.object(tab, "startRecording") as start,                 patch.object(tab.camera, "stop_recording", return_value=([], 0.0)) as stop:
             record.click()
             start.assert_called_once()
             self.assertTrue(ui.recordCheckBox.isChecked())

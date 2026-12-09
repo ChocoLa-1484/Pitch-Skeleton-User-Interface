@@ -122,6 +122,12 @@ class PitchCameraAssignmentsPanel(QWidget):
         if self._scan is not None:
             self._scan.stop()
 
+    def wait_for_scan(self, timeout_ms=5000):
+        """Called before a tab opens cameras: listing them while they are opened could fail
+        either side, so a scan still in the driver is waited for (briefly)."""
+        if self._scan is not None and self._scan.pending:
+            self._scan.wait(timeout_ms)
+
     def _scanned(self, serials, error):
         self.scan_button.setEnabled(True)
         if error:

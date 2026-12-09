@@ -19,7 +19,11 @@ from Src.calibration import calib_store
 from Src.UI_Control.forms.camera_ui import Ui_camera_ui
 from datetime import datetime
 from Src.cameras.video_control import Camera
+from Src.cameras.video_threads import FramesToVideoWriterThread
 from Src.cameras.pitch_profiles import save_recording_context
+
+# Manual recording keeps every raw frame in memory (about 0.7 GB per second), as on the 2D tab.
+MANUAL_RECORD_MAX_S = 15
 
 class PoseCameraTabControl(QWidget):
     def __init__(self, parent=None):
@@ -130,6 +134,9 @@ class PoseCameraTabControl(QWidget):
                 self.ui.cameraCheckBox.blockSignals(False)
                 QMessageBox.warning(self, "無法開啟相機", "「2D 投球分析」分頁正在使用相機，請先關閉。")
                 return
+            before_open = getattr(self, "before_camera_open", None)
+            if before_open is not None:
+                before_open()  # e.g. let a camera scan finish first
             try:
                 self.camera.toggleCamera(True)
             except Exception as exc:
@@ -142,6 +149,8 @@ class PoseCameraTabControl(QWidget):
         else:
             self.camera.toggleCamera(False)
             self.timer.stop()
+            # A closed camera has no current image: 「拍照」 must not save the last one again.
+            self.last_frame_cf = self.last_frame_cs = None
 
     def toggleRecord(self, state:int):
         """Start or stop video recording."""
@@ -149,7 +158,16 @@ class PoseCameraTabControl(QWidget):
             self.startRecording()
             self.ui.showSkeletonCheckBox.setChecked(False)
         else:
-            self.camera.stop_recording()
+            frames, fps = self.camera.stop_recording()
+            if not frames:
+                return
+            # The full-rate frames are only in memory until written; write them in the background.
+            print(f"[Record] 停止手動錄影：{len(frames)} 幀，實測 {fps:.1f} FPS，背景寫檔中")
+            self.manual_writer_thread = FramesToVideoWriterThread(
+                frames, self.camera.video_path, self.camera.video_path_2, fps=round(fps))
+            self.manual_writer_thread.error.connect(
+                lambda message: QMessageBox.warning(self, "錄影儲存失敗", message))
+            self.manual_writer_thread.start()
 
     def startRecording(self):
         """Start recording the video."""
@@ -174,6 +192,8 @@ class PoseCameraTabControl(QWidget):
             self.last_frame_cf, self.last_frame_cs = latest[0], latest[1]
             if getattr(self, "tuning_page", None) is None:
                 self.update_frame(self.last_frame_cf, self.last_frame_cs)
+        if self.camera.manual_record_seconds() >= MANUAL_RECORD_MAX_S:
+            self.ui.recordCheckBox.setChecked(False)  # stop and save before memory runs out
 
     def savePicture(self):
         """Save current CF/CS snapshots from latest buffered frames."""

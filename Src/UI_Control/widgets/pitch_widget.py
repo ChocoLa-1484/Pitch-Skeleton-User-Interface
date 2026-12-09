@@ -33,6 +33,7 @@ from Src.pose.detect_skeleton import PoseEstimater
 import pyqtgraph as pg
 from Src.pose.model import Model
 from Src.analysis.PitchingAnalyzer import PitchingAnalyzer
+from Src.analysis.handedness import HandednessDetector
 from Src.cameras.video_threads import FramesToVideoWriterThread
 from Src.calibration import calib_store
 from Src.cameras.pitch_profiles import save_recording_context, read_recording_context, side_cm_per_px
@@ -455,6 +456,8 @@ class PosePitchTabControl(QWidget):
         
         # 投球動作分析器
         self.pitching_analyzer = PitchingAnalyzer()
+        # 自動偵測左右投：左右手各一個投球觸發器看同一個側面骨架
+        self.hand_detector = HandednessDetector()
 
         # Click selects one pitch; Ctrl+click adds a second video (front + side).
         self.ui.videoTree.setSelectionMode(QAbstractItemView.ExtendedSelection)
@@ -482,6 +485,18 @@ class PosePitchTabControl(QWidget):
         self.pitch_button_group = QButtonGroup()
         self.pitch_button_group.addButton(self.ui.pitchInput_L, 0)  # 左投
         self.pitch_button_group.addButton(self.ui.pitchInput, 1)    # 右投
+        # 投球分析中看出是另一手的投手時，換成那一手的相機與設定（主程式的 auto_hand_handler）
+        self.ui.autoHandCheckBox = QCheckBox("自動偵測", self.ui.displayGroupBox)
+        self.ui.autoHandCheckBox.setChecked(True)
+        self.ui.autoHandCheckBox.setToolTip(
+            "投球分析中依側面骨架判斷投球手：另一手完成一整球（抬腿、手舉高跨步、手落下）時，"
+            "自動換成那一手的相機與設定（這一球不會錄影）。名冊選手以登記的手別為準。")
+        self.ui.horizontalLayout_8.addWidget(self.ui.autoHandCheckBox)
+        self.autoHandStatus = QLabel(self.ui.displayGroupBox)
+        self.autoHandStatus.setWordWrap(True)
+        self.autoHandStatus.setStyleSheet("color: #b45309;")
+        self.autoHandStatus.hide()
+        self.ui.verticalLayout_10.addWidget(self.autoHandStatus)
 
         self.spin_direction_widget = SpinDirectionWidget()
         spin_layout = QVBoxLayout(self.ui.spinDirectionWidget)
@@ -698,6 +713,9 @@ class PosePitchTabControl(QWidget):
 
     def apply_pitch_hand(self, hand):
         self.pitching_analyzer.set_hand(hand)
+        detector = getattr(self, 'hand_detector', None)
+        if detector is not None and detector.hand != hand:
+            detector.set_hand(hand)
         side = "右" if hand == "right" else "左"
         self.ui.BR_label_2.setText(f"{side}手腕速度:\n出手點距離:")
         if getattr(self, '_analysis_hand', hand) != hand:
@@ -757,6 +775,7 @@ class PosePitchTabControl(QWidget):
         """當按下 PitcherID 的 OK 按鈕時觸發（空白時錄影存到 UnNamed）"""
         self.changePitcher()
 
+    FRONT_DETECT_EVERY = 3  # 投球分析中正面骨架每幾幀偵測一次
     LIVE_TITLES = ('正面 CF', '側面 CS')
     REPLAY_TITLES = ('側面 CS', '側面骨架')
 
@@ -809,6 +828,9 @@ class PosePitchTabControl(QWidget):
             self.ui.selectKptCheckBox.setCheckState(0)
             self.is_video = False
             self._manual_keyframes = {}  # Labels belong to a loaded video, not the live camera.
+            before_open = getattr(self, "before_camera_open", None)
+            if before_open is not None:
+                before_open()  # e.g. let a camera scan finish first
             try:
                 frame_width, frame_height, fps = self.camera.toggleCamera(True)
             except Exception as exc:
@@ -852,6 +874,7 @@ class PosePitchTabControl(QWidget):
                 self.ui.showSkeletonCheckBox.setCheckState(2)
              
             self.is_pitching = True
+            self.hand_detector.reset()
             self.ui.StateLabel.setText("開始投球!")
             self.ui.StateLabel.setStyleSheet("color: white;background-color: red; font-weight: bold;")
         else:
@@ -1864,9 +1887,14 @@ class PosePitchTabControl(QWidget):
             if latest is not None:
                 frame, frame_2 = latest[0].copy(), latest[1].copy()
                 t_detect = time.perf_counter()
-                if self.ui.showSkeletonCheckBox.isChecked():
-                    # Live skeletons are shown on both views; analysis uses the side one.
-                    self.pose_estimater.detectKpt(frame, is_video=False)
+                if self.ui.showSkeletonCheckBox.isChecked() and self.is_live():
+                    # Live skeletons are shown on both views; analysis uses the side one. On the
+                    # other sidebar tabs the front view is not shown, so its detection is skipped.
+                    # While pitching is analysed the front one is redrawn only every few frames,
+                    # so the side view (the pitch trigger) keeps its full detection rate.
+                    self._front_tick = (getattr(self, '_front_tick', 0) + 1) % self.FRONT_DETECT_EVERY
+                    if not self.is_pitching or self._front_tick == 0:
+                        self.pose_estimater.detectKpt(frame, is_video=False)
                 _, _, fps = self.pose_estimater_2.detectKpt(frame_2, is_video=False)
                 detect_ms = (time.perf_counter() - t_detect) * 1000.0
                 t_analyze = time.perf_counter()
@@ -2154,6 +2182,29 @@ class PosePitchTabControl(QWidget):
         if signal == "PITCHED":
             # 手落下＝這球投完：往回取整個投球動作，再錄一小段就存檔（見 startAutoRecording）
             self.startAutoRecording()
+
+        if (self.ui.autoHandCheckBox.isChecked() and not self.ui.recordCheckBox.isChecked()
+                and not getattr(self, 'is_auto_recording', False)):
+            detected = self.hand_detector.process(keypoints)
+            if detected is not None:
+                # Switching closes and reopens the cameras: not from inside this frame's handler.
+                QTimer.singleShot(0, lambda hand=detected: self._switch_to_detected_hand(hand))
+
+    def _switch_to_detected_hand(self, hand):
+        """自動偵測到另一手的投手：換成那一手（主程式會一併換相機與設定）。"""
+        if self.is_video or not self.is_pitching:
+            return
+        name = "左投" if hand == "left" else "右投"
+        switch = getattr(self, 'auto_hand_handler', None)
+        if switch is not None:
+            message = switch(hand)
+        else:  # this tab alone: only the hand
+            (self.ui.pitchInput if hand == 'right' else self.ui.pitchInput_L).setChecked(True)
+            message = f"偵測到{name}，已切換為{name}。"
+        if message:
+            print(f"[AutoHand] {message}")
+        self.autoHandStatus.setText(message)
+        self.autoHandStatus.setVisible(bool(message))
     
     def initRecorderTimer(self, duration:int):
         if self.record_timer is not None and self.record_timer.is_running():

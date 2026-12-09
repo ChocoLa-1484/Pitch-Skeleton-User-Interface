@@ -89,6 +89,22 @@ class Job(QThread):
             self.error = str(exc)
 
 
+# Capture workers still inside the camera driver when they were stopped. Kept here so Qt never
+# destroys a running thread with its window, which would end the whole process.
+_DETACHED_WORKERS = set()
+
+
+def stop_worker(worker, timeout_ms=5000):
+    """Ask a capture worker to stop and wait for it; returns whether it stopped in time. A worker
+    stuck in the driver is detached from its window and left to finish on its own."""
+    worker.requestInterruption()
+    if worker.wait(timeout_ms):
+        return True
+    worker.setParent(None)
+    _DETACHED_WORKERS.add(worker)
+    return False
+
+
 class CaptureWorker(QThread):
     """Own both cameras in one worker; release them before the next step."""
     failed = pyqtSignal(str)
@@ -345,8 +361,8 @@ class CalibrationWindow(QMainWindow):
         if worker is None:
             return
         self.tuning.flush()
-        worker.requestInterruption()
-        worker.wait(5000)
+        if not stop_worker(worker):
+            self.log("相機參數：相機仍在釋放中，請稍候再連接。")
         self.tune_capture = None
 
     def _tab_changed(self, index):
@@ -671,10 +687,10 @@ class CalibrationWindow(QMainWindow):
         self.next_button.setText("計算{}內參並繼續".format(title))
 
     def fit_panel_log(self, panel):
-        """Laptop layout: the step's log fills the left column under the settings cards
+        """Laptop layout: the step's log fills the options column under the settings cards
         (that space was empty) instead of stacking a second log under the preview."""
-        left = panel.findChild(QWidget, "leftPane")
-        layout = left.layout() if left is not None else None
+        options = panel.findChild(QWidget, "optionsPane")
+        layout = options.layout() if options is not None else None
         if layout is not None:
             last = layout.itemAt(layout.count() - 1)
             if last is not None and last.spacerItem() is not None:

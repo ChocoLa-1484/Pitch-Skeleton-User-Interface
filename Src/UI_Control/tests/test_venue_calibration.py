@@ -192,7 +192,7 @@ class MainWindowVenueTests(TempCalibrationRoot):
         write_intrinsic(self.root / "TSG_Bullpen", "20261201", "F1", "Right", "CF", 2500)
 
     def window(self):
-        with patch.object(self.main, "Model", return_value=SimpleNamespace(setImageSize=Mock())),                 patch.object(self.main, "detect_connected_serials", return_value=[]):
+        with patch.object(self.main, "Model", return_value=SimpleNamespace(setImageSize=Mock(), clear_gpu_cache=Mock())),                 patch.object(self.main, "detect_connected_serials", return_value=[]):
             window = self.main.Main()
         self.addCleanup(self.app.processEvents)
         self.addCleanup(window.close)
@@ -284,7 +284,8 @@ class MainWindowVenueTests(TempCalibrationRoot):
         self.assertTrue(all(column.guides for column in window.tuning_tab.columns))
         record = tab.recordButton
         self.assertEqual(record.text(), "開始錄影")
-        with patch.object(tab, "startRecording"), patch.object(tab.camera, "stop_recording"):
+        with patch.object(tab, "startRecording"), \
+                patch.object(tab.camera, "stop_recording", return_value=([], 0.0)):
             record.click()
             self.assertTrue(tab.ui.recordCheckBox.isChecked())
             self.assertEqual(record.text(), "停止錄影")
@@ -307,6 +308,45 @@ class MainWindowVenueTests(TempCalibrationRoot):
         self.assertEqual(window.venue_combo.currentData(), "台鋼牛棚")
         self.assertEqual(window.pitch_tab.venueCombo.currentData(), "台鋼牛棚")
         self.assertEqual(calib_store.VENUE, "TSG_Bullpen")
+
+    def test_detected_hand_switches_the_hand_and_its_settings(self):
+        window = self.window()
+        message = window.auto_switch_pitch_hand("left")
+        self.assertIn("已換成左投", message)
+        self.assertEqual(window.pitch_hand, "left")
+        self.assertTrue(window.pitch_tab.ui.pitchInput_L.isChecked())
+        self.assertEqual(window.pitch_tab.hand_detector.hand, "left")
+        self.assertEqual(calib_store.load_main_session()["hand"], "left")
+        self.assertEqual(window.auto_switch_pitch_hand("left"), "")  # already that hand
+
+    def test_detected_hand_waits_for_recordings_and_trusts_the_roster(self):
+        window = self.window()
+        with patch.object(window, "_capture_busy", return_value=True):
+            self.assertIn("錄影中", window.auto_switch_pitch_hand("left"))
+        with patch.object(window.player_selector, "current_player",
+                          return_value={"code": "WangA", "hand": "right"}):
+            self.assertIn("名冊登記 WangA 為右投", window.auto_switch_pitch_hand("left"))
+        self.assertEqual(window.pitch_hand, "right")
+
+    def test_live_analysis_hands_a_detection_to_the_main_window(self):
+        import numpy as np
+        window = self.window()
+        tab = window.pitch_tab
+        self.assertTrue(tab.ui.autoHandCheckBox.isChecked())
+        tab.auto_hand_handler = Mock(return_value="偵測到左投，已換成左投的相機與設定。")
+        tab.is_pitching, tab.is_video = True, False
+        tab.pose_estimater_2.person_id = 1
+        with patch.object(tab.pose_estimater_2, "getPersonDf", return_value=np.ones((26, 4))),                 patch.object(tab.hand_detector, "process", return_value="left"):
+            tab.pitherAnaylze()
+            tab.ui.autoHandCheckBox.setChecked(False)
+            tab.pitherAnaylze()  # switched off: not asked
+        for _ in range(3):
+            self.app.processEvents()
+        tab.auto_hand_handler.assert_called_once_with("left")
+        self.assertEqual(tab.autoHandStatus.text(), "偵測到左投，已換成左投的相機與設定。")
+        self.assertFalse(tab.autoHandStatus.isHidden())
+        tab.is_pitching = False
+        tab.pose_estimater_2.person_id = None
 
     def test_connect_camera_is_a_button_that_turns_into_disconnect(self):
         from PyQt5.QtCore import Qt
@@ -410,6 +450,14 @@ class CalibrationCenterSessionTests(TempCalibrationRoot):
             self.window.open_window(self.center.CAL / "calib.py")
         warning.assert_called_once()
         self.assertEqual(self.sent, [])
+
+    def test_a_date_chosen_on_another_day_returns_to_today(self):
+        from datetime import datetime
+        path = self.root / calib_store.MAIN_SESSION_NAME
+        path.write_text(json.dumps({"date": "20261130", "hand": "left",
+                                    "updated_at": "2026-11-30T09:00:00"}), encoding="utf-8")
+        self.assertEqual(calib_store.load_main_session(),
+                         {"date": datetime.now().strftime("%Y%m%d"), "hand": "left"})
 
     def test_main_session_survives_a_damaged_file(self):
         (self.root / calib_store.MAIN_SESSION_NAME).write_text("{bad", encoding="utf-8")
@@ -530,6 +578,25 @@ class IntrinsicToolCameraTests(TempCalibrationRoot):
             window.cmb_camera.setCurrentIndex(window.cmb_camera.findData("222"))
             window.btn_connect.click()  # another camera starts over
         self.assertEqual((window.captured_count, window.objpoints), (0, []))
+
+    def test_a_changed_focus_discards_the_samples_of_that_camera(self):
+        from Src.cameras.settings import ControlState
+        window = self.window([("111", "BFS")])
+
+        def camera(focus):
+            states = {"focus": ControlState(value=focus), "focal_length": ControlState(reason="手動鏡頭")}
+            return Mock(**{"settings.describe.return_value": states})
+
+        with patch.object(self.calib, "FlirCameraSystem", side_effect=[camera(1.5), camera(1.5), camera(2.0)]):
+            window.btn_connect.click()
+            window.captured_count, window.objpoints, window.imgpoints = 3, [1, 2, 3], [1, 2, 3]
+            window.btn_connect.click()
+            window.btn_connect.click()  # same lens: kept
+            self.assertEqual(window.captured_count, 3)
+            window.btn_connect.click()
+            window.btn_connect.click()  # focus moved in 相機設定 meanwhile
+        self.assertEqual(window.captured_count, 0)
+        self.assertTrue(any("作廢" in call[0][0] for call in window.log.call_args_list))
 
     def test_layout_defaults_and_guides(self):
         window = self.window([("111", "BFS")])

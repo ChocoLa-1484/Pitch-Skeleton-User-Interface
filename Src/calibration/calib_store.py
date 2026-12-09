@@ -128,13 +128,17 @@ def _valid_date(text):
 
 def load_main_session():
     """主程式設定的校正日期與投球手別：{"date": YYYYMMDD, "hand": "right"|"left"}。
-    沒有記錄或檔案損壞時是今天與右投；校正中心依此（加上主程式的場地）決定存檔位置。"""
+    選的日期只在選的那一天有效，隔天（或沒有記錄、檔案損壞時）回到今天，以免幾週後的校正
+    存進舊日期的資料夾；手別沒有記錄時是右投。校正中心依此（加上場地）決定存檔位置。"""
     try:
         data = read_json(os.path.join(CALIB_ROOT, MAIN_SESSION_NAME))
     except (ValueError, OSError):
         data = None
     data = data if isinstance(data, dict) else {}
-    return {"date": _valid_date(data.get("date")) or datetime.now().strftime("%Y%m%d"),
+    today = datetime.now().strftime("%Y%m%d")
+    saved_on = str(data.get("updated_at", ""))[:10].replace("-", "")
+    date = _valid_date(data.get("date")) if saved_on == today else None
+    return {"date": date or today,
             "hand": data.get("hand") if data.get("hand") in ("right", "left") else "right"}
 
 
