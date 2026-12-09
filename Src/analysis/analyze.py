@@ -252,34 +252,31 @@ class PoseAnalyzer:
             return False
 
         ankle = pitch_joints(estimator_hand(self.pose_estimater)).ankle
-        def _extract_left_ankle(kpts):
-            if kpts is None or len(kpts) <= ankle:
-                return pd.Series({'l_ankle_x': np.nan, 'l_ankle_y': np.nan})
-            x, y = kpts[ankle][:2]
-            return pd.Series({'l_ankle_x': x, 'l_ankle_y': y})
-
         # 🚩 優先使用平滑後的數據進行分析，避免抖動影響判斷
-        joint_df = person_df[['frame_number', 'keypoints', 'smoothed_keypoints']].copy() if 'smoothed_keypoints' in person_df.columns else person_df[['frame_number', 'keypoints']].copy()
-        
-        if 'smoothed_keypoints' in joint_df.columns:
-            joint_df['keypoints'] = joint_df['smoothed_keypoints']
+        column = 'smoothed_keypoints' if 'smoothed_keypoints' in person_df.columns else 'keypoints'
+        frames = person_df['frame_number'].to_numpy()
+        keypoints = person_df[column].to_numpy()
 
-        joint_df[['l_ankle_x', 'l_ankle_y']] = joint_df['keypoints'].apply(_extract_left_ankle)
-        joint_df = joint_df.dropna(subset=['l_ankle_x', 'l_ankle_y'])
-        joint_df = joint_df.sort_values('frame_number')
-
-        if len(joint_df) < window_size:
+        # Only the last window_size frames with an ankle decide; replay asks this for every frame,
+        # so the earlier ones are not read again each time.
+        points = []
+        for row in np.argsort(frames, kind='stable')[::-1]:
+            kpts = keypoints[row]
+            if kpts is None or isinstance(kpts, float) or len(kpts) <= ankle:
+                continue
+            x, y = kpts[ankle][:2]
+            if pd.isna(x) or pd.isna(y):
+                continue
+            points.append((float(x), float(y)))
+            if len(points) == window_size:
+                break
+        if len(points) < window_size:
             return False
 
-        # 計算過去 window_size 幀 x 與 y 的變異數
-        joint_df['x_var'] = joint_df['l_ankle_x'].rolling(window=window_size).var()
-        joint_df['y_var'] = joint_df['l_ankle_y'].rolling(window=window_size).var()
-
-        # 將兩者相加，作為總體空間變動指標
-        joint_df['spatial_variance'] = joint_df['x_var'] + joint_df['y_var']
-
-        latest_spatial_var = joint_df['spatial_variance'].iloc[-1]
-        return pd.notna(latest_spatial_var) and float(latest_spatial_var) <= spatial_var_threshold
+        # 過去 window_size 幀 x 與 y 的變異數相加，作為總體空間變動指標
+        xs, ys = np.array(points).T
+        spatial_variance = np.var(xs, ddof=1) + np.var(ys, ddof=1)
+        return bool(spatial_variance <= spatial_var_threshold)
 
     def get_frame_angle_data(self, frame_num: int = None, angle_name: str = None):
         if self.analyze_df.empty:

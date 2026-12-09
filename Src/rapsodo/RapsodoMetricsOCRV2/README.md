@@ -9,6 +9,8 @@
 - 建議 NVIDIA GPU（EasyOCR 會自動使用 CUDA 加速，沒有 GPU 也能跑，只是較慢）
 - 即時模式需要擷取卡（開發環境使用 AVerMedia BU110）
 
+> 在 Pitch-Skeleton-User-Interface 裡，這套 OCR 由 2D 分頁的 Rapsodo 區呼叫，跑在 Pitcher 環境（Python 3.8），套件由專案的 `install.bat` 安裝；使用方式見專案 README〈Rapsodo〉。主程式把它放在另一個行程執行（`Src/rapsodo/ocr_process.py`），不與介面共用 Python 的 GIL；共用的 EasyOCR 一次只辨識一個欄位，多條執行緒同時進入會在 GPU 上互等卡死（見專案 docs/DEVELOPMENT.md〈切換影片卡住、白屏與閃退〉）。
+
 ## 安裝
 
 ```bash

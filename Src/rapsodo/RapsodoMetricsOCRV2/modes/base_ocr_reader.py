@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import logging
+import os
+import shutil
+import threading
 from pathlib import Path
 
 import cv2
@@ -13,7 +16,17 @@ import Src.rapsodo.RapsodoMetricsOCRV2.config as config
 _DEBUG_DIR = Path(__file__).parent.parent / "debug"
 
 # Ensure Tesseract binary is found on Windows regardless of PATH in threads
-pytesseract.pytesseract.tesseract_cmd = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
+TESSERACT_EXE = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
+
+
+def tesseract_path() -> str | None:
+    """The Tesseract program: the UB Mannheim install folder, else the one on PATH."""
+    if Path(TESSERACT_EXE).is_file():
+        return TESSERACT_EXE
+    return shutil.which("tesseract")
+
+
+pytesseract.pytesseract.tesseract_cmd = tesseract_path() or TESSERACT_EXE
 from Src.rapsodo.RapsodoMetricsOCRV2.models import BaseMetrics, RelativeROI
 
 logger = logging.getLogger(__name__)
@@ -23,16 +36,53 @@ logger = logging.getLogger(__name__)
 # Loaded once on first call, reused for the entire process lifetime.
 # GPU is used if available.
 _easyocr_reader = None
+_easyocr_lock = threading.Lock()
+
+
+class _OneAtATimeReader:
+    """The EasyOCR reader, running one readtext at a time.
+
+    PitchingOCRReader.read reads its fields in six threads. Several of them inside EasyOCR at
+    once on the GPU (the recogniser's cuDNN LSTM and its copies to and from the GPU) can wait
+    on each other forever: two threads spin at full CPU and the read never returns. Seen after
+    about 6 to 14 reads of the same screen; in the main program the 2D tab then stayed white.
+    One recognition takes tens of milliseconds, so waiting for each other costs little.
+    """
+
+    def __init__(self, reader):
+        self._reader = reader
+        self._lock = threading.Lock()
+
+    def readtext(self, *args, **kwargs):
+        with self._lock:
+            return self._reader.readtext(*args, **kwargs)
+
+    def __getattr__(self, name):
+        return getattr(self._reader, name)
+
+
+def _import_easyocr():
+    """Import easyocr in a process that already runs torch.
+
+    In the main program's conda env (Pitcher) torch brings Intel's OpenMP (libiomp5md.dll),
+    while conda's numpy uses MKL with LLVM's OpenMP (libomp.dll). easyocr's imports (skimage)
+    call numpy.linalg, which loads the second runtime, and OpenMP then ends the whole process
+    ("OMP: Error #15"). Allow both, as calib.py and calibrate.py already do.
+    """
+    os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "True")
+    import easyocr
+    return easyocr
 
 
 def _get_easyocr_reader():
     """Return the module-level EasyOCR reader, creating it on first call."""
     global _easyocr_reader
-    if _easyocr_reader is None:
-        import easyocr
-        logger.info("Initialising EasyOCR reader (one-time, GPU if available)…")
-        _easyocr_reader = easyocr.Reader(["en"], gpu=True, verbose=False)
-        logger.info("EasyOCR reader ready (device: %s)", _easyocr_reader.device)
+    with _easyocr_lock:  # the field threads must not each make one
+        if _easyocr_reader is None:
+            easyocr = _import_easyocr()
+            logger.info("Initialising EasyOCR reader (one-time, GPU if available)…")
+            _easyocr_reader = _OneAtATimeReader(easyocr.Reader(["en"], gpu=True, verbose=False))
+            logger.info("EasyOCR reader ready (device: %s)", _easyocr_reader.device)
     return _easyocr_reader
 
 
@@ -103,6 +153,10 @@ class BaseOCRReader:
     # because adding padding to total_spin_rpm hurts that field (see
     # Fix 10 measure notes in pitching.py).
     BINARISED_BORDER_PX: dict[str, int] = {}
+
+    # Save the binarised crop of a field that could not be read to debug/ (for tuning the
+    # readers on videos). The main program reads the screen live and turns this off.
+    SAVE_FAILED_CROPS: bool = True
 
     def _read_field(
         self,
@@ -301,6 +355,8 @@ class BaseOCRReader:
             )
 
         # All attempts exhausted or vote rule rejected — save debug crop
+        if not self.SAVE_FAILED_CROPS:
+            return None, votes
         field_name = next(
             (name for name, r in self.ROI_DEFINITIONS.items() if r == roi),
             "unknown",

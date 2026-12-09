@@ -76,6 +76,14 @@ pip uninstall -y opencv-python-headless
 pip install --force-reinstall --no-deps opencv-python==4.8.1.78
 ```
 
+### EasyOCR 在 torch 之後載入時 `OMP: Error #15`
+
+**症狀**：Rapsodo OCR 初始化時程式直接結束，訊息為 `OMP: Error #15: Initializing libiomp5md.dll, but found libomp.dll already initialized`。
+
+**成因**：conda 的 numpy 用 MKL（LLVM OpenMP `libomp.dll`），torch 帶 Intel OpenMP（`libiomp5md.dll`）。torch 載入後第一次呼叫 `np.linalg`（EasyOCR 透過 scikit-image 會用到）就會兩套 OpenMP 衝突而中止。
+
+**解法**：`RapsodoMetricsOCRV2/modes/base_ocr_reader.py` 的 `_import_easyocr()` 在匯入前設 `KMP_DUPLICATE_LIB_OK=True`，與 `calib.py`、`calibrate.py` 相同。另外 `pygrabber`（列出擷取卡名稱）必須用 0.1：0.2 在 Python 3.8 無法匯入。
+
 ### vispy / PySpin DLL 衝突
 
 **症狀**：`RuntimeError: Could not import backend "PyQt5": DLL load failed while importing QtOpenGL`。
@@ -402,3 +410,55 @@ python -m Src.UI_Control.main_flir_preview
 - 左投的 FC／MER／BR 時刻已共用左右對應的事件偵測；舊 2D 量測欄位仍有右手腕／右肩固定索引與舊像素比例，不能把事件時刻等價驗證當成左投數值精度驗證。
 
 本機診斷輸出保存在 `local/pose_benchmark_*.json`、`local/full_pose_comparison.json`、`local/performance_review/pitch_events_benchmark.json` 和 `local/ui_optimization/`，不寫回正式分析資料。
+
+## Rapsodo 擷取卡（2026-12-09）
+
+Rapsodo 平板經 HDMI 擷取卡（DirectShow 裝置）進電腦，2D 分頁一開就在背景讀取，不再只在錄完一球回放時才啟動。
+
+- `Src/rapsodo/rapsodo_source.py`（不含 Qt）：
+  - `list_video_devices`／`pick_device`：用 pygrabber 依 DirectShow 順序列出裝置名稱，與 `cv2.VideoCapture(index, cv2.CAP_DSHOW)` 的編號一致。使用者的選擇以名稱記在 `Db\Rapsodo\source.json`（`""`＝不使用），沒有選擇時用名稱含 capture／Live Gamer 等字樣的裝置。
+  - `find_screen_rect`：擷取影像中最大的亮區就是平板畫面。距邊緣 2% 內視為貼齊，所以填滿整張的畫面仍是整張。
+  - `screen_problem`：寬高比低於 0.9 時視為直放。橫放 iPad 約 1.44，被擷取卡壓扁（2560×1080 以 1920 寬擷取，×0.75）仍約 1.0；直放最多 0.75。
+  - `reference_frame`：裁切框與 OCR 欄位的基準是 1920×1080、橫放 iPad 置中滿高的擷取影像，平板畫面在 `REFERENCE_SCREEN = (183, 0, 1554, 1080)`。這個位置是用 OCR 欄位、球數標籤與好球帶裁切框對照實際 Rapsodo 版面推得的，三者都吻合。找到的平板畫面先重畫回這個位置、兩側補黑，再從中裁切與 OCR。因此不論 iPad 機型或擷取卡，存下的裁切圖都和以前一樣大（例如好球帶 150×249），球心座標也一致。
+  - `ScreenChangeGate`：只比對各數字欄位的縮圖，欄位變了、又連續 2 次取樣不動才讀，旋轉中的球與軌跡動畫不會觸發。
+- `capture_tablet_images.TabletImageCaptureThread`：
+  - OCR（Tesseract＋EasyOCR）在另一個行程（`Src/rapsodo/ocr_process.py`）載入與執行，載入中與讀取中裁切畫面照常送出，見下節「切換影片卡住、白屏與閃退」。
+  - 新增 `status` 訊號，告訴 2D 分頁為何沒有畫面或沒有數字。
+  - `configure_source` 可在執行中切換來源（`None`＝不讀）；舊裝置由工作執行緒自己關閉，不會在讀取中被 UI 執行緒釋放。
+  - 讀不到畫面約 2 秒就重新開啟裝置。
+  - 每次開啟都依裝置名稱重新查編號（`device_index`）。拔掉擷取卡後，原本的編號會由下一個裝置遞補（例如 OBS 虛擬鏡頭），不能沿用舊編號。
+  - 即時讀取不存失敗欄位的除錯圖（`SAVE_FAILED_CROPS = False`）。
+- `pitch_widget`：
+  - Rapsodo 區上方是來源選單與灰色狀態列，即時畫面只在「即時」分頁繪製。
+  - 球的位置要在同一處停 3 次取樣才算一球，最多保留 100 個。
+  - 匯出 `*_BRandRapsodo.json` 時，ROI 與球心只用於剛自動錄下的那一球。`metrics` 還要是觸發錄影（`_pitch_trigger_at`）之後才讀到的。
+  - 主視窗關閉時停止擷取執行緒。
+- 測試：`test_rapsodo_source.py` 用假擷取裝置跑真的執行緒，`test_pitch_replay.py` 新增即時顯示、球位、匯出與來源選單。測試不碰實體裝置，也不寫 `Db`。
+
+實機（Live Gamer Ultra，平板以直向「照片」播放 Rapsodo 錄影）：裝置列表與自動選卡正確，直放畫面會提示改橫放。把該畫面中的 Rapsodo 區手動切出來交給新的對位：所有 OCR 欄位與三個裁切框都落在正確位置，球速 69.8、轉速 1795、旋轉方向 12:58 讀對；旋轉效率與 V／H 位移因畫面只有約 500 px 寬，讀成空值。平板橫放全螢幕的實機 OCR 尚待驗證。
+
+## 切換影片卡住、白屏與閃退（2026-12-10）
+
+使用者回報 2D 分頁切換影片時畫面消失、整個視窗白屏卡住（TODO P1-014）。用真的骨架模型與擷取卡在回放每 6 秒切換一球重現，C 層 `faulthandler.dump_traceback_later` 在 UI 停住時傾印所有執行緒。Python 層的監看執行緒拿不到 GIL，在卡死時一行都寫不出來。結果是四個問題疊在一起：
+
+- **EasyOCR 多執行緒卡死**：`PitchingOCRReader.read` 用 6 條執行緒同時讀各欄位，其中幾條會同時進入同一個 EasyOCR 模型。一條在 cuDNN LSTM（`torch/nn/modules/rnn.py`），另兩條在 GPU 複製（`recognition.py` 的 `.to(device)` 與 `.cpu()`），彼此永遠等下去，兩條執行緒各吃滿一顆 CPU。同一張畫面連讀約 6～14 次就出現。修正：`base_ocr_reader._OneAtATimeReader` 包住共用的 reader，`readtext` 一次一個（每次數十毫秒），Tesseract 仍並行。修正後同一畫面連讀 60 次，結果都是 75.1／1848／12:46／95.2，每次 1.85～2.47 秒（中位數 1.98）。
+- **OCR 與 UI 搶 GIL**：OCR 在主程式的執行緒裡跑時，切換一球的 UI 停頓由約 4 秒拉長到 4～11 秒，卡死時 UI 完全停住。修正：OCR 移到另一個行程 `Src/rapsodo/ocr_process.py`（`python -m Src.rapsodo.ocr_process`，工作目錄為專案根目錄）。
+  - 兩邊經子行程的 stdin／stdout 傳 pickle 訊息，每則前面是 8 位元組長度。子行程把原本的 stdout 留給回覆，`print` 與 C 函式庫的輸出改到 stderr，不會混進回覆。
+  - `OcrProcess.start()` 等子行程回報 `ready`（Tesseract 檢查與 EasyOCR 預熱都在子行程，約 3.5 秒），失敗時帶回原因，顯示在 Rapsodo 狀態列。
+  - 擷取執行緒交出畫面後就繼續送裁切圖（`_request_ocr`），由另一條執行緒等回覆再寫 JSON、發 `ocr_data_ready`。讀取中又有新畫面時只留最新一張。
+  - 主程式結束或被強制關閉時，子行程讀到 stdin 結束就自行退出。`close()` 對載入中的子行程等 2 秒後強制結束，不會讓關閉視窗等 EasyOCR 載完。
+- **還原已存分析是 O(n²)**：`_load_saved_analysis` 對每一幀呼叫 `PoseAnalyzer.addAnalyzeInfo`，其中 `is_left_ankle_landed` 每次都把該幀之前所有列逐列建 pandas Series 再算 rolling 變異數，但結果只取決於最後 5 個有腳踝的幀。單影片模式兩個 estimator 都會還原同一份資料，所以一球 184 幀要算 368 次，約 4.1 秒，不接擷取卡也會停頓。修正後只往回取最後 5 個有效點，用 `np.var(ddof=1)` 計算（與 pandas rolling 的 var 相同）。與原寫法在 replay 複本兩手別及隨機資料（缺點、NaN、多人）逐一比對 12,646 次，結果全部相同；還原一球降到 0.5～0.8 秒。剩下的時間主要是每幀 `pd.concat`。
+- **播放中切換影片閃退**：`_open_replay_videos` 換影片前沒有停止播放計時器。`_playNextFrame` 看到影片已清空，呼叫 `playBtnClicked`，跳出「影片讀取中，請稍等」對話框。對話框自己的事件迴圈裡，新影片載入完成、`updateVideoInfo` 被執行，測試中 access violation 閃退。修正：
+  - `_stop_playback()` 在 `_open_replay_videos` 與 `resetRecordTimer` 換影片前先停止播放。
+  - 播放計時器遇到載入中或沒有幀時只停止，不跳對話框。
+  - `VideoLoader.loadVideo` 在前一支還沒讀完時，把舊執行緒放進 `_replaced_loads` 直到它結束，並以 `_video_read` 忽略它的結果。原本舊的 QThread 執行中就被回收，Qt 印「QThread: Destroyed while thread is still running」後結束程式（舊程式碼跑新測試即重現）。
+- 端到端（真的骨架模型、replay 複本每 6 秒切換一球、共 90 秒）：
+  - 擷取卡已拔除，改由假裝置不斷送出先前從擷取卡擷取的 Rapsodo 畫面。
+  - 讓 OCR 不停地讀（39 次，每次 2.0～2.45 秒），作為最壞情況。
+  - 15 次切換都準時、沒有閃退，UI 最長停頓 1.34 秒；修正前同樣情境為每次 4.6～11 秒，且會整個卡死。
+  - 停止擷取（關閉主視窗時）2.4 秒，等正在進行的那次讀取完成。
+- 測試：
+  - `test_ocr_process.py`：用假 reader 在真的子行程測訊息、讀取、錯誤、子行程意外結束、載入中關閉。
+  - `test_rapsodo_source.py`：OCR 不擋擷取、只留最新畫面，EasyOCR 一次一個。
+  - `test_video_loader.py`：讀取中換影片，只載入最後選的。
+  - `test_pitch_replay.py`：播放中切換不跳對話框，落地判斷只看有腳踝的幀。

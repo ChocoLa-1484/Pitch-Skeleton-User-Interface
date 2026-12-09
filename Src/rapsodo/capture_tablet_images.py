@@ -9,6 +9,7 @@ import argparse
 import os
 from Src.paths import RAPSODO_DATA_DIR
 import sys
+import threading
 from collections import deque
 from datetime import datetime
 from pathlib import Path
@@ -16,6 +17,10 @@ from pathlib import Path
 import cv2
 import numpy as np
 from PyQt5.QtCore import QMutex, QThread, QWaitCondition, pyqtSignal
+
+from Src.rapsodo.rapsodo_source import (REFERENCE_SIZE, ScreenChangeGate, device_index,
+                                        find_screen_rect, reference_frame, same_rect,
+                                        screen_problem)
 
 
 WINDOW_NAME = "Tablet Capture"
@@ -91,6 +96,8 @@ class TabletImageCaptureThread(QThread):
     roi_frame_ready = pyqtSignal(object)
     ocr_data_ready = pyqtSignal(dict)
     error = pyqtSignal(str)
+    # What the 2D tab shows under the source menu: why there is no image or no numbers ("" = fine).
+    status = pyqtSignal(str)
 
     def __init__(
         self,
@@ -130,15 +137,28 @@ class TabletImageCaptureThread(QThread):
         self._ocr_config = None
         self._session_manager = None
         self._writer = None
-        self._ocr_reader = None
+        self._ocr_process = None  # OcrProcess: the OCR runs in a process of its own
+        self._ocr_lock = threading.Lock()
+        self._ocr_job = None  # the thread waiting for the OCR process's answer
+        self._ocr_pending = None  # (screen, frame_index) to read once that answer is in
 
         self._source = None
+        self._source_name = None  # the device's name: its index is looked up again on reopening
         self._source_cap = None
         self._source_roi = None
         self._source_every_n_frames = 1
         self._source_width = 1920
         self._source_height = 1080
         self._source_frame_index = 0
+
+        self._status = None
+        self._ocr_status = "OCR 載入中…" if self.enable_ocr else ""
+        self._ocr_thread = None
+        self._open_failed = False
+        self._read_failures = 0
+        self._screen_rect = None  # the Rapsodo screen in the captured image (x, y, w, h)
+        self._source_changed = False  # configure_source: the worker reopens the source
+        self._gate = None  # ScreenChangeGate over the OCR fields, made with the OCR reader
 
     def submit(self, frame, roi, frame_index=None):
         if frame is None or roi is None:
@@ -168,22 +188,21 @@ class TabletImageCaptureThread(QThread):
         finally:
             self._mutex.unlock()
 
-    def configure_source(self, source, roi, capture_every_n_frames=15, width=1920, height=1080):
+    def configure_source(self, source, roi, capture_every_n_frames=15, width=1920, height=1080,
+                         device_name=None):
+        """Read from this source (None: read nothing). Safe while running: the worker, which may
+        be reading the old source right now, closes it and opens the new one. With device_name,
+        a device index is looked up again by that name whenever the device is (re)opened."""
         self._mutex.lock()
         try:
-            self._source = parse_source(str(source))
+            self._source = None if source is None else parse_source(str(source))
+            self._source_name = device_name
             self._source_roi = tuple(roi) if roi is not None else None
             self._source_every_n_frames = max(1, int(capture_every_n_frames))
             self._source_width = int(width)
             self._source_height = int(height)
-            self._source_frame_index = 0
-
-            if self._source_cap is not None:
-                try:
-                    self._source_cap.release()
-                except Exception:
-                    pass
-                self._source_cap = None
+            self._source_changed = True
+            self._wait_cond.wakeAll()
         finally:
             self._mutex.unlock()
 
@@ -284,7 +303,12 @@ class TabletImageCaptureThread(QThread):
 
     def run(self):
         if self.enable_ocr:
-            self._init_ocr_pipeline()
+            # EasyOCR takes seconds to load (minutes the first time, to download its models):
+            # the crops are shown meanwhile.
+            from Src.rapsodo.ocr_process import OcrProcess
+            self._ocr_process = OcrProcess()
+            self._ocr_thread = threading.Thread(target=self._init_ocr_pipeline, daemon=True)
+            self._ocr_thread.start()
 
         while True:
             self._mutex.lock()
@@ -301,8 +325,18 @@ class TabletImageCaptureThread(QThread):
                 source = self._source
                 source_roi = self._source_roi
                 source_every_n_frames = self._source_every_n_frames
+                source_changed, self._source_changed = self._source_changed, False
             finally:
                 self._mutex.unlock()
+
+            if source_changed:
+                self._release_source()
+                self._source_frame_index = 0
+                self._screen_rect = None
+                self._open_failed = False
+                self._read_failures = 0
+                if self._gate is not None:
+                    self._gate.reset()
 
             if not has_queued_frame:
                 if not running:
@@ -310,35 +344,73 @@ class TabletImageCaptureThread(QThread):
                     return
 
                 if source is None or source_roi is None:
-                    self.msleep(10)
+                    self._set_status("")
+                    self._idle(200)
                     continue
 
                 if not self._ensure_source_opened():
-                    self.msleep(200)
+                    self._idle(2000)  # unplugged or in use: try again later, quietly
                     continue
 
                 ok, source_frame = self._source_cap.read()
                 if not ok or source_frame is None:
-                    self.msleep(5)
+                    self._set_status("擷取卡沒有傳來畫面。")
+                    self._read_failures += 1
+                    if self._read_failures >= 40:  # about 2 s: unplugged? open it again
+                        self._read_failures = 0
+                        self._release_source()
+                    self.msleep(50)
                     continue
+                self._read_failures = 0
 
                 self._source_frame_index += 1
                 source_frame_index = self._source_frame_index
-
-                if self._ocr_inited and source_frame_index % self.ocr_sample_every_n_frames == 0:
-                    self._process_ocr_frame(source_frame, source_frame_index)
-
                 if source_frame_index % source_every_n_frames != 0:
                     continue
 
-                h, w = source_frame.shape[:2]
-                auto_rois = self._normalize_rois(source_roi, w, h, scale_from_source_config=True)
+                screen_rect = self._locate_screen(source_frame)
+                problem = screen_problem(screen_rect)
+                if problem:
+                    self._set_status(problem)
+                    continue
+                self._set_status(self._ocr_status)
+                # The screen redrawn where the crops and OCR fields were measured: the crops
+                # come out the same size whatever the iPad and the capture card.
+                screen = reference_frame(source_frame, screen_rect)
+                auto_rois = self._normalize_rois(source_roi, *REFERENCE_SIZE)
                 if not auto_rois:
                     continue
-                self._process_capture_frame(source_frame, auto_rois, source_frame_index, process_ocr=False)
+                self._process_capture_frame(screen, auto_rois, source_frame_index, process_ocr=False)
+                if self._ocr_inited and self._gate is not None and self._gate.update(screen):
+                    self._request_ocr(screen, source_frame_index)  # new numbers, settled
                 continue
 
             self._process_capture_frame(frame, rois, frame_index, process_ocr=True)
+
+    def _idle(self, ms):
+        """Sleep, but wake up at once for stop() or configure_source()."""
+        self._mutex.lock()
+        try:
+            if self._running and not self._source_changed:
+                self._wait_cond.wait(self._mutex, ms)
+        finally:
+            self._mutex.unlock()
+
+    def _set_status(self, text):
+        if text != self._status:
+            self._status = text
+            self.status.emit(text)
+
+    def _locate_screen(self, frame):
+        """The Rapsodo screen in this frame; small detection noise keeps the previous one so the
+        crops do not jitter."""
+        rect = find_screen_rect(frame)
+        h, w = frame.shape[:2]
+        if rect is not None and not same_rect(rect, self._screen_rect, (w, h)):
+            self._screen_rect = rect
+        elif rect is None:
+            self._screen_rect = None
+        return self._screen_rect
 
     def _process_capture_frame(self, frame, rois, frame_index, process_ocr=True):
         if rois is None:
@@ -364,7 +436,7 @@ class TabletImageCaptureThread(QThread):
                     })
 
         if process_ocr and self._ocr_inited and frame_index >= 0 and frame_index % self.ocr_sample_every_n_frames == 0:
-            self._process_ocr_frame(frame, frame_index)
+            self._request_ocr(frame, frame_index)
 
     def _save_crop(self, frame, roi, roi_index=None):
         x, y, w, h = roi
@@ -436,7 +508,8 @@ class TabletImageCaptureThread(QThread):
             import Src.rapsodo.RapsodoMetricsOCRV2.config as ocr_config
             from Src.rapsodo.RapsodoMetricsOCRV2.core.data_writer import DataWriter
             from Src.rapsodo.RapsodoMetricsOCRV2.core.session_manager import SessionManager
-            from Src.rapsodo.RapsodoMetricsOCRV2.modes.pitching import PitchingOCRReader
+
+            self._ocr_process.start()  # Tesseract and EasyOCR, in the OCR process
 
             self._ocr_config = ocr_config
             output_json = self.ocr_json_output or ocr_config.OUTPUT_JSON_PITCHING
@@ -446,13 +519,26 @@ class TabletImageCaptureThread(QThread):
 
             self._writer = DataWriter(str(output_json), "pitching", session_id)
             self._writer.set_player(self.ocr_player)
-            self._ocr_reader = PitchingOCRReader("kph","cm")
+            self._gate = ScreenChangeGate(list(ocr_config.PITCHING_ROI.values()))
+            self._ocr_status = ""
             self._ocr_inited = True
         except Exception as exc:
             self._ocr_inited = False
-            self.error.emit(f"OCR init failed: {exc}")
+            if self._running:  # not while stopping: closing the OCR process ends a load
+                self._ocr_status = f"OCR 無法使用：{exc}"
+                self.error.emit(f"OCR init failed: {exc}")
 
     def _shutdown_ocr_pipeline(self):
+        with self._ocr_lock:
+            self._ocr_pending = None
+            job = self._ocr_job
+        if job is not None:
+            job.join(timeout=10)  # the read in progress: its numbers are still saved
+        if self._ocr_process is not None:
+            self._ocr_process.close()  # also ends one still loading EasyOCR
+        if self._ocr_thread is not None:
+            self._ocr_thread.join(timeout=10)
+            self._ocr_thread = None
         if self._session_manager is not None:
             try:
                 self._session_manager.end_session()
@@ -460,8 +546,28 @@ class TabletImageCaptureThread(QThread):
                 pass
         self._session_manager = None
         self._writer = None
-        self._ocr_reader = None
+        self._ocr_process = None
         self._ocr_inited = False
+
+    def _request_ocr(self, screen, frame_index):
+        """Read this screen in the OCR process while the capture goes on. During a read only the
+        newest screen waits for its turn."""
+        with self._ocr_lock:
+            if self._ocr_job is not None:
+                self._ocr_pending = (screen, frame_index)
+                return
+            self._ocr_job = threading.Thread(target=self._run_ocr_jobs, args=(screen, frame_index),
+                                             daemon=True)
+            self._ocr_job.start()
+
+    def _run_ocr_jobs(self, screen, frame_index):
+        while True:
+            self._process_ocr_frame(screen, frame_index)
+            with self._ocr_lock:
+                if self._ocr_pending is None or not self._running:
+                    self._ocr_job = None
+                    return
+                (screen, frame_index), self._ocr_pending = self._ocr_pending, None
 
     def _build_ocr_base(self, frame):
         return cv2.resize(
@@ -474,11 +580,25 @@ class TabletImageCaptureThread(QThread):
         if self._source_cap is not None and self._source_cap.isOpened():
             return True
 
-        self._source_cap = cv2.VideoCapture(self._source)
+        if isinstance(self._source, int) and self._source_name:
+            index = device_index(self._source_name)
+            if index is None:
+                self._set_status("擷取卡沒有接上。")
+                return False
+            self._source = index
+        if isinstance(self._source, int):
+            # The device list (pygrabber) is in DirectShow order: open by the same index.
+            self._source_cap = cv2.VideoCapture(self._source, cv2.CAP_DSHOW)
+        else:
+            self._source_cap = cv2.VideoCapture(self._source)
         if not self._source_cap.isOpened():
-            self.error.emit(f"source open failed: {self._source}")
+            if not self._open_failed:
+                self.error.emit(f"source open failed: {self._source}")
+            self._open_failed = True
+            self._set_status("無法開啟擷取卡（沒接上，或被其他程式使用中）。")
             self._source_cap = None
             return False
+        self._open_failed = False
 
         if isinstance(self._source, int):
             self._source_cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
@@ -498,7 +618,7 @@ class TabletImageCaptureThread(QThread):
     def _process_ocr_frame(self, frame, frame_index):
         try:
             screen_crop = self._build_ocr_base(frame)
-            metrics = self._ocr_reader.read(screen_crop, frame_index=frame_index)
+            metrics = self._ocr_process.read(screen_crop, frame_index=frame_index)
             if metrics is None:
                 return
 

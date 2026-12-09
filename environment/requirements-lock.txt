@@ -10,6 +10,9 @@
 #   cython_bbox           -> pip install --no-build-isolation cython_bbox==0.1.5 (needs numpy/Cython first)
 #   mmcv-full 1.7.2       -> leftover from an old install, overwritten by mmcv 2.0.1, not used
 #   pypinyin              -> optional (roster: Chinese name to English name); install.bat installs it
+#   Tesseract OCR         -> a Windows program (Rapsodo numbers), install.bat installs it with winget
+# easyocr is listed without its opencv-python-headless (see above); pygrabber stays 0.1 because
+# 0.2 does not import on Python 3.8.
 # Keep this file ASCII-only: pip on Windows reads it with the system code page.
 --extra-index-url https://download.pytorch.org/whl/cu118
 --find-links https://download.openmmlab.com/mmcv/dist/cu118/torch2.0.0/index.html
@@ -29,6 +32,7 @@ charset-normalizer==3.5.1
 chumpy==0.70
 click==8.1.8
 colorama==0.4.6
+comtypes==1.4.12
 contourpy==1.1.1
 coverage==7.6.1
 crcmod==1.7
@@ -37,6 +41,7 @@ cycler==0.12.1
 Cython==3.2.9
 e2cnn==0.2.3
 easydict==1.13
+easyocr==1.7.2
 einops==0.8.1
 eval_type_backport==0.4.0
 exceptiongroup==1.3.1
@@ -115,6 +120,7 @@ psutil==7.2.2
 py==1.11.0
 pyasn1==0.6.4
 pyasn1_modules==0.4.2
+pyclipper==1.3.0.post6
 pycocotools==2.0.7
 pycodestyle==2.12.1
 pycparser==2.23
@@ -122,6 +128,7 @@ pycryptodome==3.23.0
 pydantic==2.10.6
 pydantic_core==2.27.2
 pyflakes==3.2.0
+pygrabber==0.1
 Pygments==2.19.2
 pyparsing==3.1.4
 PyQt5==5.15.11
@@ -129,8 +136,10 @@ PyQt5-Qt5==5.15.2
 PyQt5_sip==12.15.0
 pyqtgraph==0.13.3
 PySocks==1.7.1
+pytesseract==0.3.13
 pytest==8.3.5
 pytest-runner==6.0.1
+python-bidi==0.6.7
 python-dateutil==2.9.0.post0
 pytz==2023.4
 PyWavelets==1.4.1

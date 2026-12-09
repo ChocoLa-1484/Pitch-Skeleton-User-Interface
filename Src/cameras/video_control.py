@@ -228,7 +228,9 @@ class VideoLoader:
         self.video_name_2 = None
         self.is_loading = False
         self.frame_offset = 0  # 幀偏移：正值表示 video_path_2 延遲，負值表示 video_path 延遲
-    
+        self.v_t = None
+        self._replaced_loads = []  # still reading a video that was replaced: kept until they end
+
     def loadVideo(self, video_path:str = None, video_path_2:str = None):
         options = QFileDialog.Options()
         if video_path is None:
@@ -257,9 +259,20 @@ class VideoLoader:
         self.video_name_2 = os.path.splitext(os.path.basename(self.video_path_2))[0]
         self.folder_path = os.path.dirname(video_path)
         self.is_loading = True
-        self.v_t = VideoToImagesThread(self.video_path, self.video_path_2)
-        self.v_t.emit_signal.connect(self.video_to_frame)
-        self.v_t.start()
+        previous = self.v_t
+        if previous is not None and previous.isRunning():
+            # Another video was chosen before this one was read. Its frames are ignored, and the
+            # thread is kept until it ends: a QThread destroyed while running ends the program.
+            self._replaced_loads.append(previous)
+            previous.finished.connect(lambda thread=previous: self._replaced_loads.remove(thread))
+        thread = VideoToImagesThread(self.video_path, self.video_path_2)
+        thread.emit_signal.connect(lambda *loaded, thread=thread: self._video_read(thread, *loaded))
+        self.v_t = thread
+        thread.start()
+
+    def _video_read(self, thread, video_frames, video_frames_2, fps, count):
+        if thread is self.v_t:  # not a video replaced while it was being read
+            self.video_to_frame(video_frames, video_frames_2, fps, count)
 
     def video_to_frame(self, video_frames, video_frames_2, fps, count):
         # 若影片沒有有效幀，直接中止載入並提示

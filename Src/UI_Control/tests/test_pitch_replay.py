@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -152,6 +153,35 @@ class PitchReplayTests(unittest.TestCase):
         rows = [self.pose_row(i) for i in range(12)] + [extra]
         self.tab.pose_estimater_2.setProcessedData(self.pd.DataFrame(rows))
         self.assertFalse(self.tab.pose_analyzer_2.is_left_ankle_landed(8))
+
+    def test_landing_uses_the_last_frames_that_have_the_ankle(self):
+        self.set_poses()
+        rows = [self.pose_row(i) for i in range(12)]
+        for row in rows[9:]:
+            row['keypoints'] = None  # no ankle in the last frames
+        self.tab.pose_estimater_2.setProcessedData(self.pd.DataFrame(rows))
+        self.assertTrue(self.tab.pose_analyzer_2.is_left_ankle_landed(11))  # frames 4-8 decide
+        self.assertFalse(self.tab.pose_analyzer_2.is_left_ankle_landed(3))  # only four frames
+
+    def test_switching_videos_while_playing_stops_playback_without_a_dialog(self):
+        self.tab.is_play = True
+        self.tab.playFrame(0)
+        self.assertTrue(self.tab._play_timer.isActive())
+        with patch.object(self.tab.video_loader, 'loadVideo') as load, \
+                patch.object(self.tab, 'checkVideoLoad'), \
+                patch.object(self.tab, 'display_roi_from_json'), \
+                patch.object(self.module.QMessageBox, 'warning') as warning:
+            self.tab._open_replay_videos([str(self.folder / 'CS_test.mp4')])
+            load.assert_called_once()
+            self.assertFalse(self.tab.is_play)
+            self.assertFalse(self.tab._play_timer.isActive())
+            # The playback timer firing while the new video loads: just stop, no 「請稍等」 box
+            # (its event loop ran the new video's setup underneath it, and crashed).
+            self.tab.is_play = True
+            self.tab.video_loader.is_loading = True
+            self.tab._playNextFrame()
+        warning.assert_not_called()
+        self.assertFalse(self.tab.is_play)
 
     def test_raw_frame_fallback_and_missing_frame_guard(self):
         with patch.object(self.tab.image_drawer_2, 'drawAngleInfo', side_effect=ValueError('bad pose')):
@@ -645,6 +675,117 @@ class PitchReplayTests(unittest.TestCase):
         (self.folder / 'CF_test_BRandRapsodo.json').write_text(json.dumps(payload), encoding='utf-8')
         self.assertTrue(self.tab._load_saved_analysis())
         self.assertEqual(self.tab.wrist_speed_frame, 8)
+
+    def rapsodo_crops(self, value=90):
+        for index in range(3):
+            self.tab.onTabletCaptureRoiFrame({'roi_index': index, 'frame': self.np.full((40, 30, 3), value, self.np.uint8),
+                                              'ball_center': None})
+
+    def test_live_rapsodo_shows_only_in_the_live_tab(self):
+        metrics = {'velocity_mph': 112.3, 'total_spin_rpm': 2201, 'spin_direction': '1:15',
+                   'spin_efficiency_pct': 91.0}
+        self.rapsodo_crops()
+        self.tab.onTabletCaptureMetrics(metrics)
+        self.assertTrue(self.tab.ui.RoiLabel.pixmap() is None or self.tab.ui.RoiLabel.pixmap().isNull())
+        self.assertEqual(self.tab.ui.RapsodoDataLabel.text(), '')
+        self.show_sidebar('即時')  # what came in meanwhile is shown at once
+        self.app.processEvents()
+        label, picture = self.tab.ui.RoiLabel, self.tab.ui.RoiLabel.pixmap()
+        self.assertFalse(picture.isNull())
+        # As large as the box allows: its full width or its full height.
+        self.assertTrue(picture.width() >= label.width() - 1 or picture.height() >= label.height() - 1)
+        self.assertIn('112.3', self.tab.ui.RapsodoDataLabel.text())
+        self.assertIn('1:15', self.tab.ui.RapsodoDataLabel.text())
+        self.tab.onTabletCaptureMetrics({**metrics, 'velocity_mph': 120.0})
+        self.assertIn('120.0', self.tab.ui.RapsodoDataLabel.text())
+
+    def test_pitch_location_counts_once_the_marker_settles(self):
+        for point in [(5, 5), (9, 12), (14, 20), (20, 30), (20, 30), (21, 30), (20, 31), (20, 30)]:
+            self.tab._add_live_ball_center(point)
+        self.assertEqual(self.tab.ball_center_live, [(21, 30)])
+        for point in [(60, 10), (60, 10), (60, 10), (60, 10)]:
+            self.tab._add_live_ball_center(point)
+        self.assertEqual(self.tab.ball_center_live, [(21, 30), (60, 10)])
+
+    def test_export_takes_rapsodo_only_for_the_recorded_pitch(self):
+        self.set_events()
+        path = self.folder / 'CF_test_BRandRapsodo.json'
+        self.rapsodo_crops()
+        self.tab.ball_center_live = [(12, 20)]
+        self.tab.onTabletCaptureMetrics({'velocity_mph': 110.0})
+        # A video loaded from the list: the live screen is not its Rapsodo.
+        self.tab.exportReleasePointJson()
+        payload = json.loads(path.read_text(encoding='utf-8'))
+        self.assertIsNone(payload['roi_frame_1'])
+        self.assertIsNone(payload['metrics'])
+        self.assertIsNone(payload['ball_center'])
+        # Just recorded: the screen is; the numbers only if read after the pitch.
+        path.unlink()
+        self.tab.is_auto_recorded_video = True
+        self.tab._pitch_trigger_at = time.time() + 60
+        self.tab.exportReleasePointJson()
+        payload = json.loads(path.read_text(encoding='utf-8'))
+        self.assertTrue(payload['roi_frame_1'] and payload['roi_frame_3'])
+        self.assertEqual(payload['ball_center'], [12., 20.])
+        self.assertIsNone(payload['metrics'])
+        path.unlink()
+        self.tab._pitch_trigger_at = time.time() - 60
+        self.tab.exportReleasePointJson()
+        self.assertEqual(json.loads(path.read_text(encoding='utf-8'))['metrics'], {'velocity_mph': 110.0})
+
+    def test_rapsodo_source_menu(self):
+        devices = [(0, 'Iriun Webcam'), (1, 'Live Gamer Ultra-Video')]
+        with patch.object(self.module, 'list_video_devices', return_value=devices), \
+             patch.object(self.module, 'load_source', return_value=None), \
+             patch.object(self.tab, 'startTabletCapture') as start:
+            self.tab._init_tablet_source()
+        start.assert_called_once()
+        combo = self.tab.tabletSourceCombo
+        self.assertEqual(self.tab.tablet_source, 1)
+        self.assertEqual([combo.itemText(i) for i in range(combo.count())],
+                         ['不使用', '0：Iriun Webcam', '1：Live Gamer Ultra-Video'])
+        self.assertEqual(combo.currentText(), '1：Live Gamer Ultra-Video')
+        with patch.object(self.module, 'save_source') as save, \
+             patch.object(self.tab, 'startTabletCapture') as start:
+            self.tab._tablet_source_chosen(0)  # 「不使用」
+            save.assert_called_once_with('')
+            self.assertIsNone(self.tab.tablet_source)
+            self.tab._tablet_source_chosen(1)
+            save.assert_called_with('Iriun Webcam')
+        self.assertEqual(self.tab.tablet_source, 0)
+        self.assertEqual(start.call_count, 2)
+
+    def test_rapsodo_source_menu_without_a_card(self):
+        with patch.object(self.module, 'list_video_devices', return_value=[(0, 'Iriun Webcam')]), \
+             patch.object(self.module, 'load_source', return_value='Live Gamer Ultra-Video'), \
+             patch.object(self.tab, 'startTabletCapture') as start:
+            self.tab._init_tablet_source()
+        start.assert_not_called()
+        self.assertIsNone(self.tab.tablet_source)
+        self.assertEqual(self.tab.tabletSourceCombo.currentText(), 'Live Gamer Ultra-Video（未接上）')
+        self.assertIn('沒有找到擷取卡', self.tab.tabletStatusLabel.text())
+        self.assertTrue(self.tab.tabletStatusLabel.isHidden())  # the replay tab is open
+        self.show_sidebar('即時')
+        self.assertFalse(self.tab.tabletStatusLabel.isHidden())
+        self.assertFalse(self.tab.startTabletCapture())  # nothing to read
+
+    def test_rapsodo_header_shows_the_source_live_and_the_pitch_range_in_replay(self):
+        ui = self.tab.ui
+        self.assertTrue(ui.spinBox.isVisibleTo(self.tab))  # 回放 is open
+        self.assertFalse(self.tab.tabletSourceCombo.isVisibleTo(self.tab))
+        self.show_sidebar('即時')
+        self.assertFalse(ui.spinBox.isVisibleTo(self.tab))
+        self.assertTrue(self.tab.tabletSourceCombo.isVisibleTo(self.tab))
+
+    def test_replay_rapsodo_without_numbers(self):
+        import base64
+        png = base64.b64encode(self.module.cv2.imencode('.png', self.np.full((40, 30, 3), 90, self.np.uint8))[1]).decode()
+        path = self.folder / 'CF_test_BRandRapsodo.json'
+        path.write_text(json.dumps({'roi_frame_1': png, 'roi_frame_2': png, 'roi_frame_3': png, 'metrics': None}))
+        self.tab.display_roi_from_json(str(path), self.tab.ui.RoiLabel, self.tab.ui.RapsodoDataLabel,
+                                       self.tab.spin_direction_widget)
+        self.assertFalse(self.tab.ui.RoiLabel.pixmap().isNull())
+        self.assertIn('球速：N/A', self.tab.ui.RapsodoDataLabel.text())
 
 
 if __name__ == '__main__':

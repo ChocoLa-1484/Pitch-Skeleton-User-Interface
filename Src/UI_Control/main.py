@@ -524,6 +524,7 @@ class Main(QMainWindow):
         for _, camera in self.camera_sources():
             if camera is not None:
                 camera.close_camera()
+        self.pitch_tab.stopTabletCapture()  # releases the capture card (waits for an OCR read)
         super().closeEvent(event)
 
     def init_tabs(self):

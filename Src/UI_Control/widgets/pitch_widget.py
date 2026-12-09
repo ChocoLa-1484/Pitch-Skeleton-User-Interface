@@ -49,6 +49,7 @@ from Src.analysis.coarse_fine import coarse_step, coarse_events, dense_window
 from Src.analysis.analysis_io import atomic_json, read_optional_json
 from Src.analysis.pose_replay import pose_timeline, remap_pose_rows, saved_pose_offset, save_pose_timeline
 from Src.rapsodo.capture_tablet_images import TabletImageCaptureThread
+from Src.rapsodo.rapsodo_source import list_video_devices, load_source, pick_device, save_source
 import cv2
 import json
 import gc
@@ -135,10 +136,12 @@ class SliderColorOverlay(QWidget):
 
 
 class SpinDirectionWidget(QWidget):
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, show_title=True):
         super().__init__(parent)
         self._direction = "N/A"
-        self.setMinimumSize(180, 120)
+        # Without the 「旋轉方向」 title (shown by the caller) it is just the clock face.
+        self.show_title = show_title
+        self.setMinimumSize(180, 120) if show_title else self.setMinimumSize(48, 48)
 
     def setDirection(self, direction):
         text = str(direction).strip() if direction is not None else ""
@@ -165,12 +168,14 @@ class SpinDirectionWidget(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
 
-        text_rect = QRect(0, 0, self.width(), 28)
-        painter.setPen(QColor("#1f1f1f"))
-        painter.setFont(QFont("Arial", 11, QFont.Bold))
-        painter.drawText(text_rect, Qt.AlignCenter, f"旋轉方向: {self._direction}")
-
-        chart_rect = QRect(8, 32, max(1, self.width() - 16), max(1, self.height() - 40))
+        if self.show_title:
+            text_rect = QRect(0, 0, self.width(), 28)
+            painter.setPen(QColor("#1f1f1f"))
+            painter.setFont(QFont("Arial", 11, QFont.Bold))
+            painter.drawText(text_rect, Qt.AlignCenter, f"旋轉方向: {self._direction}")
+            chart_rect = QRect(8, 32, max(1, self.width() - 16), max(1, self.height() - 40))
+        else:
+            chart_rect = QRect(2, 2, max(1, self.width() - 4), max(1, self.height() - 4))
         diameter = max(30, min(chart_rect.width(), chart_rect.height()) - 6)
         cx = chart_rect.center().x()
         cy = chart_rect.center().y()
@@ -239,6 +244,15 @@ class SingleVideoKeyframeWorker(QThread):
             "total_frames": total_frames if total_frames > 0 else len(frames),
         })
 
+class RefreshingComboBox(QComboBox):
+    """A combo box that asks for its items again just before its list opens."""
+    aboutToShowPopup = pyqtSignal()
+
+    def showPopup(self):
+        self.aboutToShowPopup.emit()
+        super().showPopup()
+
+
 class TaskThread(QThread):
     """Run one callable off the UI thread; ``done`` carries its return value."""
     done = pyqtSignal(object)
@@ -296,6 +310,8 @@ class PosePitchTabControl(QWidget):
         }
         self.ui.tabWidget.currentChanged.connect(self._sidebar_changed)
         self.apply_view_mode()
+        if QApplication.platformName() != "offscreen":  # tests never open the capture card
+            QTimer.singleShot(0, self._init_tablet_source)
         self.setFocusPolicy(Qt.StrongFocus)
         app = QApplication.instance()
         if app is not None:
@@ -357,10 +373,15 @@ class PosePitchTabControl(QWidget):
         self._perf_sample_count = 0
         self._perf_update_interval = 5
         self.tablet_capture_thread = None
-        self.tablet_capture_latest_roi_frames = {}
         self.tablet_capture_latest_roi_frames_save = {}
+        self._rapsodo_pixmap = None  # the Rapsodo crops side by side, refitted when the box resizes
         self.tablet_capture_latest_metrics = None
-        self.tablet_source = "0"
+        self._tablet_metrics_at = None  # time.time() of the latest OCR numbers
+        self._pitch_trigger_at = 0.0  # time.time() of the latest auto-recorded pitch
+        self.tablet_source = None  # DirectShow index of the Rapsodo capture card (None: none)
+        self.tablet_source_name = None
+        self._tablet_devices = []
+        self._ball_candidate = None  # (point, samples): a ball has to settle before it counts
         self.tablet_capture_roi = (772, 638, 150, 249)
         self.tablet_capture_roi_2 = (908, 281, 272, 336)
         self.tablet_capture_roi_3 = (507, 312, 270, 254)
@@ -500,10 +521,103 @@ class PosePitchTabControl(QWidget):
         self.autoHandStatus.hide()
         self.ui.verticalLayout_10.addWidget(self.autoHandStatus)
 
-        self.spin_direction_widget = SpinDirectionWidget()
+        self.spin_direction_widget = SpinDirectionWidget(show_title=False)
         spin_layout = QVBoxLayout(self.ui.spinDirectionWidget)
         spin_layout.setContentsMargins(0, 0, 0, 0)
         spin_layout.addWidget(self.spin_direction_widget)
+        self._build_rapsodo_box()
+
+    def _build_rapsodo_box(self):
+        """The Rapsodo box gives its height to the picture: one header row (title, then the
+        capture card while live or the replayed pitch range), the picture, and one compact row of
+        numbers beside the spin-direction clock. A gray line under the header says why nothing
+        shows (hidden when all is well)."""
+        box = self.ui.groupBox_2
+        layout = self.ui.verticalLayout_12
+        box.setTitle("")
+        font = QFont()
+        font.setPointSize(11)
+        row = QHBoxLayout()
+        title = QLabel("Rapsodo", box)
+        title_font = QFont(font)
+        title_font.setBold(True)
+        title.setFont(title_font)
+        row.addWidget(title)
+        row.addSpacing(6)
+        label = self.tabletSourceLabel = QLabel("來源", box)
+        label.setFont(font)
+        self.tabletSourceCombo = RefreshingComboBox(box)
+        self.tabletSourceCombo.setFont(font)
+        self.tabletSourceCombo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.tabletSourceCombo.setMinimumContentsLength(10)
+        self.tabletSourceCombo.setToolTip("Rapsodo 平板的畫面從哪個擷取卡進來（選擇會記住）")
+        self.tabletSourceCombo.addItem("不使用", "")
+        self.tabletSourceCombo.aboutToShowPopup.connect(self._refresh_tablet_sources)
+        self.tabletSourceCombo.activated.connect(self._tablet_source_chosen)
+        row.addWidget(label)
+        row.addWidget(self.tabletSourceCombo, 1)
+        # 「第 N 球到第__球」 (replay only) moves into the header row.
+        layout.removeItem(self.ui.horizontalLayout_21)
+        for widget in (self.ui.label_3, self.ui.spinBox, self.ui.label_4):
+            self.ui.horizontalLayout_21.removeWidget(widget)
+            row.addWidget(widget)
+        row.addStretch()
+        self.tabletStatusLabel = QLabel(box)
+        self.tabletStatusLabel.setWordWrap(True)
+        self.tabletStatusLabel.setStyleSheet("color: gray;")
+        self.tabletStatusLabel.hide()
+        layout.insertLayout(0, row)
+        layout.insertWidget(1, self.tabletStatusLabel)
+        layout.setStretchFactor(self.ui.RoiLabel, 1)
+        self.ui.RoiLabel.setAlignment(Qt.AlignCenter)  # refitted on resize, see eventFilter
+        self.ui.spinDirectionWidget.setFixedSize(84, 84)
+        self.ui.RapsodoDataLabel.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
+
+    def _apply_rapsodo_mode(self, live):
+        """Live: the capture card and its status. Replay: which pitches are drawn."""
+        for widget in (self.tabletSourceLabel, self.tabletSourceCombo):
+            widget.setVisible(live)
+        self.tabletStatusLabel.setVisible(live and bool(self.tabletStatusLabel.text()))
+        for widget in (self.ui.label_3, self.ui.spinBox, self.ui.label_4):
+            widget.setVisible(not live)
+
+    @staticmethod
+    def _rapsodo_text(metrics):
+        def number(key, form):
+            value = metrics.get(key)
+            return form.format(value) if isinstance(value, (int, float)) else "N/A"
+        return (f"球速：{number('velocity_mph', '{:.1f}')} kph\n"
+                f"轉速：{number('total_spin_rpm', '{:.0f}')} rpm\n"
+                f"旋轉效率：{number('spin_efficiency_pct', '{:.1f}')}%\n"
+                f"旋轉方向：{metrics.get('spin_direction') or 'N/A'}")
+
+    def _set_rapsodo_preview(self, frames):
+        """The Rapsodo crops side by side at one height, as large as the box allows."""
+        frames = [frame for frame in frames if frame is not None and frame.size]
+        if not frames:
+            self._rapsodo_pixmap = None
+            self.ui.RoiLabel.clear()
+            return
+        height = max(frame.shape[0] for frame in frames)
+        parts = []
+        for frame in frames:
+            if frame.shape[0] != height:
+                width = max(1, round(frame.shape[1] * height / frame.shape[0]))
+                frame = cv2.resize(frame, (width, height), interpolation=cv2.INTER_LINEAR)
+            if parts:
+                parts.append(np.full((height, 6, 3), 240, np.uint8))
+            parts.append(frame)
+        preview = np.ascontiguousarray(np.hstack(parts))
+        h, w = preview.shape[:2]
+        image = QImage(preview.data, w, h, preview.strides[0], QImage.Format_RGB888).rgbSwapped().copy()
+        self._rapsodo_pixmap = QPixmap.fromImage(image)
+        self._fit_rapsodo_preview()
+
+    def _fit_rapsodo_preview(self):
+        label = self.ui.RoiLabel
+        if self._rapsodo_pixmap is not None and label.width() > 1 and label.height() > 1:
+            label.setPixmap(self._rapsodo_pixmap.scaled(label.size(), Qt.KeepAspectRatio,
+                                                        Qt.SmoothTransformation))
 
     def resizeEvent(self, event):
         new_size = event.size()
@@ -608,6 +722,8 @@ class PosePitchTabControl(QWidget):
                 self._play_timer.stop()
 
     def eventFilter(self, obj, event):
+        if event.type() == QEvent.Resize and obj is self.ui.RoiLabel:
+            self._fit_rapsodo_preview()  # the box grew or shrank (window, rows shown or hidden)
         # Application-wide filters also see typing in other tabs and dialogs.
         focus = QApplication.focusWidget()
         editing = isinstance(focus, (QLineEdit, QTextEdit, QPlainTextEdit, QAbstractSpinBox, QComboBox))
@@ -633,6 +749,12 @@ class PosePitchTabControl(QWidget):
         self._current_play_frame = start_num
         self._play_timer.start(self._get_play_interval_ms())
 
+    def _stop_playback(self):
+        if hasattr(self, "_play_timer"):
+            self._play_timer.stop()
+        self.is_play = False
+        self.ui.playBtn.setText("▶︎")
+
     def _playNextFrame(self):
         """Internal method to play the next frame."""
         total_frames = self.video_loader.total_frames if self.video_loader.total_frames is not None else 0
@@ -640,7 +762,12 @@ class PosePitchTabControl(QWidget):
             if hasattr(self, "_play_timer"):
                 self._play_timer.stop()
             if self.is_play and not self._video_end_pending:
-                self.playBtnClicked()
+                if total_frames <= 0 or self.video_loader.is_loading:
+                    # Another video is loading: no 「請稍等」 box, whose event loop would run
+                    # the new video's setup underneath it.
+                    self._stop_playback()
+                else:
+                    self.playBtnClicked()
             return
 
         if self.ui.frameSlider.value() == self._current_play_frame:
@@ -796,6 +923,10 @@ class PosePitchTabControl(QWidget):
             self.updateFrame(frame_num=self.ui.frameSlider.value())
         elif not self.is_video and hasattr(self, '_last_display_frames'):
             self.updateFrame(*self._last_display_frames)
+        if self.is_live():
+            self._show_live_tablet()
+        elif self.video_loader.video_name and not self.is_auto_recorded_video:
+            self.onRapsodoSpinChanged(self.ui.spinBox.value())  # the replayed pitch's Rapsodo
 
     def apply_view_mode(self):
         """「即時」 tab: front CF left, side CS right, skeletons optional (on, both views, while
@@ -804,6 +935,7 @@ class PosePitchTabControl(QWidget):
         live = self.is_live()
         for label, text in zip(self.ui.view_titles, self.LIVE_TITLES if live else self.REPLAY_TITLES):
             label.setText(text)
+        self._apply_rapsodo_mode(live)
         box = self.ui.showSkeletonCheckBox
         analysing = live and self.ui.startPitchCheckBox.isChecked()
         box.setEnabled(live and not analysing)
@@ -1030,16 +1162,15 @@ class PosePitchTabControl(QWidget):
         self,
         output_dir: str = None,
         prefix: str = "tablet",
-        enable_ocr: bool = False,
+        enable_ocr: bool = True,
         ocr_json_output: str = None,
         ocr_player: str = "1",
         ocr_sample_every_n_frames: int = 10,
     ):
-        """啟動平板畫面擷取背景線程。"""
-        if self._isTabletCaptureRunning():
+        """啟動平板畫面擷取背景線程（來源是 tablet_source；沒有來源就不啟動）。"""
+        if self._isTabletCaptureRunning() or self.tablet_source is None:
             return False
 
-        self.tablet_capture_latest_roi_frames = {}
         self.tablet_capture_latest_roi_frames_save = {}
 
         output_dir = output_dir or str(RAPSODO_DATA_DIR)
@@ -1055,17 +1186,14 @@ class PosePitchTabControl(QWidget):
         self.tablet_capture_thread.roi_frame_ready.connect(self.onTabletCaptureRoiFrame)
         self.tablet_capture_thread.ocr_data_ready.connect(self.onTabletCaptureMetrics)
         self.tablet_capture_thread.error.connect(lambda e: print(f"[TabletCapture] error: {e}"))
+        self.tablet_capture_thread.status.connect(self._show_tablet_status)
         self.tablet_capture_thread.start()
 
-        source_rois = [self.tablet_capture_roi]
-        if self.tablet_capture_roi_2 is not None and self.tablet_capture_roi_3 is not None:
-            source_rois.append(self.tablet_capture_roi_2)
-            source_rois.append(self.tablet_capture_roi_3)
-        source_roi_arg = source_rois[0] if len(source_rois) == 1 else source_rois
         self.tablet_capture_thread.configure_source(
             source=self.tablet_source,
-            roi=source_roi_arg,
+            roi=self._tablet_rois(),
             capture_every_n_frames=self.tablet_capture_every_n_frames,
+            device_name=self.tablet_source_name,
         )
         print(f"[TabletCapture] started: {output_dir}, OCR={'ON' if enable_ocr else 'OFF'}")
         return True
@@ -1079,98 +1207,115 @@ class PosePitchTabControl(QWidget):
         self.tablet_capture_thread = None
         print("[TabletCapture] stopped")
 
-    def onTabletCaptureRoiFrame(self, roi_frame):
-        """接收背景擷取的 ROI 影像。"""
-        if roi_frame is None:
-            if hasattr(self.ui, 'RoiLabel') and self.ui.RoiLabel is not None:
-                self.ui.RoiLabel.clear()
-            return
+    def _init_tablet_source(self):
+        """At start: the card chosen last time, or else the first capture card plugged in."""
+        self._tablet_devices = list_video_devices()
+        remembered = load_source()
+        choice = pick_device(self._tablet_devices, remembered)
+        self.tablet_source, self.tablet_source_name = choice if choice else (None, remembered or None)
+        self._fill_tablet_sources()
+        if choice:
+            self.startTabletCapture()
+        elif remembered != "":
+            self._show_tablet_status("沒有找到擷取卡：接上後在「來源」選擇。")
 
-        roi_index = 0
-        frame = roi_frame
-        frame_for_save = None
+    def _refresh_tablet_sources(self):
+        self._tablet_devices = list_video_devices()
+        self._fill_tablet_sources()
+
+    def _fill_tablet_sources(self):
+        """「不使用」 and the video devices, the one in use selected; a remembered card that is
+        not plugged in stays listed as such."""
+        combo = self.tabletSourceCombo
+        combo.blockSignals(True)
+        try:
+            combo.clear()
+            combo.addItem("不使用", "")
+            for index, name in self._tablet_devices:
+                combo.addItem(f"{index}：{name}", name)
+            name = self.tablet_source_name or ""
+            if name and combo.findData(name) < 0:
+                combo.addItem(f"{name}（未接上）", name)
+            combo.setCurrentIndex(max(0, combo.findData(name)))
+        finally:
+            combo.blockSignals(False)
+
+    def _tablet_source_chosen(self, position):
+        name = self.tabletSourceCombo.itemData(position) or ""
+        save_source(name)
+        choice = next(((index, device) for index, device in self._tablet_devices if device == name), None)
+        self.tablet_source, self.tablet_source_name = choice if choice else (None, name or None)
+        self.tablet_capture_latest_roi_frames_save = {}
+        self.tablet_capture_latest_metrics = None
+        self._ball_candidate = None
+        if self.is_live():
+            self._set_rapsodo_preview([])
+            self._show_tablet_metrics(None)
+        if not self._isTabletCaptureRunning():
+            self.startTabletCapture()
+        else:  # switch without waiting for the thread (it may be in the middle of an OCR read)
+            self.tablet_capture_thread.configure_source(
+                source=self.tablet_source, roi=self._tablet_rois(),
+                capture_every_n_frames=self.tablet_capture_every_n_frames,
+                device_name=self.tablet_source_name)
+        if self.tablet_source is None:
+            self._show_tablet_status("擷取卡沒有接上。" if name else "")
+
+    def _tablet_rois(self):
+        rois = [self.tablet_capture_roi]
+        if self.tablet_capture_roi_2 is not None and self.tablet_capture_roi_3 is not None:
+            rois += [self.tablet_capture_roi_2, self.tablet_capture_roi_3]
+        return rois[0] if len(rois) == 1 else rois
+
+    def _show_tablet_status(self, text):
+        self.tabletStatusLabel.setText(text)
+        self.tabletStatusLabel.setVisible(bool(text) and self.is_live())
+
+    def _add_live_ball_center(self, center):
+        """Keep where Rapsodo's pitch marker settles: a point counts once it has stayed put for
+        3 samples (the ball flying in is not a pitch location), and only when it moved."""
+        try:
+            point = (int(center[0]), int(center[1]))
+        except (TypeError, ValueError, IndexError):
+            return
+        near = lambda a, b: abs(a[0] - b[0]) <= 4 and abs(a[1] - b[1]) <= 4
+        candidate, samples = self._ball_candidate or (point, 0)
+        samples = samples + 1 if near(candidate, point) else 1
+        self._ball_candidate = (point, samples)
+        if samples == 3 and not (self.ball_center_live and near(self.ball_center_live[-1], point)):
+            self.ball_center_live.append(point)
+            del self.ball_center_live[:-100]
+
+    def onTabletCaptureRoiFrame(self, roi_frame):
+        """A crop of the Rapsodo screen from the background capture: kept for the pitch JSON,
+        shown while the 「即時」 tab is open (the other tabs show the replayed pitch)."""
+        if roi_frame is None:
+            return
+        roi_index, frame = 0, roi_frame
         if isinstance(roi_frame, dict):
             roi_index = int(roi_frame.get('roi_index', 0))
             frame = roi_frame.get('frame')
-            if frame is not None:
-                frame_for_save = frame.copy()
-            if roi_index == 0 and self.is_auto_recorded_video:
-                ball_center = roi_frame.get('ball_center')
-                if frame is not None:
-                    if ball_center is not None:
-                        try:
-                            cx, cy = int(ball_center[0]), int(ball_center[1])
-                            self.ball_center_live.append((cx, cy))
-                        except (TypeError, ValueError, IndexError):
-                            pass
-
-                    for cx, cy in self.ball_center_live[:-1]:
-                        if 0 <= cx < frame.shape[1] and 0 <= cy < frame.shape[0]:
-                            # cv2.circle(frame, (cx, cy), 6, (128, 128, 128), -1)
-                            cv2.circle(frame, (cx, cy), 6, (0, 255, 0), 2)
-            elif roi_index == 0 and not self.is_auto_recorded_video and self.ball_center is not None:
-                for cx, cy in self.ball_center[self.ROIidx:-1]:
-                    if frame is not None and 0 <= cx < frame.shape[1] and 0 <= cy < frame.shape[0]:
-                        cv2.circle(frame, (cx, cy), 6, (0, 0, 255), 2)
-                        # cv2.circle(frame, (cx, cy), 6, (0, 255, 0), 2)
-                cx, cy = self.ball_center[-1]
-                if frame is not None and 0 <= cx < frame.shape[1] and 0 <= cy < frame.shape[0]:
-                    cv2.circle(frame, (cx, cy), 8, (255, 0, 0), 2)
-        elif frame is not None:
-            frame_for_save = frame.copy()
-
+            if roi_index == 0 and roi_frame.get('ball_center') is not None:
+                self._add_live_ball_center(roi_frame['ball_center'])
         if frame is None:
             return
+        self.tablet_capture_latest_roi_frames_save[roi_index] = frame
+        # Draw once a whole set of crops has arrived.
+        if self.is_live() and roi_index == max(self.tablet_capture_latest_roi_frames_save):
+            self._show_live_tablet()
 
-        if frame_for_save is None:
-            frame_for_save = frame.copy()
-
-        self.tablet_capture_latest_roi_frames[roi_index] = frame
-        self.tablet_capture_latest_roi_frames_save[roi_index] = frame_for_save
-
-        if not hasattr(self.ui, 'RoiLabel') or self.ui.RoiLabel is None:
+    def _show_live_tablet(self):
+        """The latest Rapsodo crops (earlier pitch locations circled green) and numbers."""
+        frames = dict(self.tablet_capture_latest_roi_frames_save)
+        if not frames and self.tablet_capture_latest_metrics is None:
             return
-
-        preview = self._build_tablet_roi_preview()
-        if preview is None:
-            return
-
-        preview = np.ascontiguousarray(preview)
-        h, w = preview.shape[:2]
-        bytes_per_line = preview.strides[0]
-        qimg = QImage(preview.data, w, h, bytes_per_line, QImage.Format_RGB888).rgbSwapped().copy()
-        pixmap = QPixmap.fromImage(qimg)
-        self.ui.RoiLabel.setPixmap(
-            pixmap.scaled(self.ui.RoiLabel.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation)
-        )
-        self.ui.RoiLabel.setAlignment(Qt.AlignCenter)
-
-    def _build_tablet_roi_preview(self):
-        if not self.tablet_capture_latest_roi_frames:
-            return None
-
-        indexes = sorted(self.tablet_capture_latest_roi_frames.keys())
-        frames = [self.tablet_capture_latest_roi_frames[i] for i in indexes if self.tablet_capture_latest_roi_frames[i] is not None]
-        if not frames:
-            return None
-        if len(frames) == 1:
-            return frames[0]
-
-        max_h = max(frame.shape[0] for frame in frames)
-        padded_frames = []
-        for frame in frames:
-            h, _ = frame.shape[:2]
-            if h < max_h:
-                top = (max_h - h) // 2
-                bottom = max_h - h - top
-                frame = cv2.copyMakeBorder(frame, top, bottom, 0, 0, cv2.BORDER_CONSTANT, value=(0, 0, 0))
-            padded_frames.append(frame)
-
-        gap = np.full((max_h, 6, 3), 80, dtype=np.uint8)
-        preview = padded_frames[0]
-        for frame in padded_frames[1:]:
-            preview = np.hstack((preview, gap, frame))
-        return preview
+        if 0 in frames:
+            frame = frames[0] = frames[0].copy()
+            for cx, cy in self.ball_center_live[:-1]:
+                if 0 <= cx < frame.shape[1] and 0 <= cy < frame.shape[0]:
+                    cv2.circle(frame, (cx, cy), 6, (0, 255, 0), 2)
+        self._show_tablet_metrics(self.tablet_capture_latest_metrics)
+        self._set_rapsodo_preview([frames[index] for index in sorted(frames)])
 
     def onRapsodoSpinChanged(self, selected_pitch_idx: int):
         """依 spinBox 的球次更新回放 ROI：顯示第 N 球到 current_idx。
@@ -1188,9 +1333,8 @@ class PosePitchTabControl(QWidget):
 
         # 實時錄制模式：使用平板實時 ROI 帧
         if self.is_auto_recorded_video:
-            frame0 = self.tablet_capture_latest_roi_frames_save.get(0)
-            if frame0 is not None:
-                self.onTabletCaptureRoiFrame({'roi_index': 0, 'frame': frame0.copy()})
+            if self.is_live():
+                self._show_live_tablet()
         else:
             # 回放模式：從 JSON 加載 ROI 圖像和軌跡點
             try:
@@ -1215,25 +1359,15 @@ class PosePitchTabControl(QWidget):
                 print(f"[onRapsodoSpinChanged] Error loading ROI from JSON: {e}")
 
     def onTabletCaptureMetrics(self, metrics: dict):
-        """接收背景 OCR 數據。"""
+        """接收背景 OCR 數據（「即時」分頁才顯示）。"""
         self.tablet_capture_latest_metrics = metrics
-        velocity = metrics.get('velocity_mph')
-        spin = metrics.get('total_spin_rpm')
-        direction = metrics.get('spin_direction')
-        efficiency = metrics.get('spin_efficiency_pct')
-        frame_index = metrics.get('frame_index')
-        if hasattr(self, 'spin_direction_widget') and self.spin_direction_widget is not None:
-            self.spin_direction_widget.setDirection(direction)
+        self._tablet_metrics_at = time.time()
+        if self.is_live():
+            self._show_tablet_metrics(metrics)
 
-        velocity_text = f"{velocity:.1f}" if isinstance(velocity, (int, float)) else "N/A"
-        spin_text = f"{int(spin)}" if isinstance(spin, (int, float)) else "N/A"
-        efficiency_text = f"{efficiency:.1f}" if isinstance(efficiency, (int, float)) else "N/A"
-        self.ui.RapsodoDataLabel.setText(
-            f"球速:{velocity_text} kph\n轉速:{spin_text} rpm\n旋轉效率:{efficiency_text}%"
-            # f"球速:{velocity*1.60934:.1f} kph\n轉速:{spin} rpm"
-            # f"球速:{velocity} kph\n轉速:{spin} rpm\n垂直偏移:{metrics.get('vB')} inches\n水平偏移:{metrics.get('hB')} inches"
-        )
-        # print(f"[TabletCapture][OCR] {metrics}")
+    def _show_tablet_metrics(self, metrics):
+        self.ui.RapsodoDataLabel.setText(self._rapsodo_text(metrics) if metrics else "")
+        self.spin_direction_widget.setDirection(metrics.get('spin_direction') if metrics else None)
 
     def _isTabletCaptureRunning(self) -> bool:
         return self.tablet_capture_thread is not None and self.tablet_capture_thread.isRunning()
@@ -1521,38 +1655,11 @@ class PosePitchTabControl(QWidget):
             except Exception:
                 pass
 
-        max_h = max(frame.shape[0] for frame in frames)
-        padded_frames = []
-        for frame in frames:
-            h, _ = frame.shape[:2]
-            if h < max_h:
-                top = (max_h - h) // 2
-                bottom = max_h - h - top
-                frame = cv2.copyMakeBorder(frame, top, bottom, 0, 0, cv2.BORDER_CONSTANT, value=(0, 0, 0))
-            padded_frames.append(frame)
+        self._set_rapsodo_preview(frames)  # same look as the live picture
 
-        preview = padded_frames[0]
-        for frame in padded_frames[1:]:
-            preview = np.hstack((preview, frame))
-
-        preview = np.ascontiguousarray(preview)
-        h, w = preview.shape[:2]
-        bytesPerline = preview.strides[0]
-        qImg = QImage(preview.data, w, h, bytesPerline, QImage.Format_RGB888).rgbSwapped().copy()
-        pixmap = QPixmap.fromImage(qImg)
-
-        label_widget.setPixmap(pixmap)
-        label_widget.setScaledContents(True) # 讓圖片自動適應 Label 大小
-
-        metrics = data.get("metrics", {})
+        metrics = data.get("metrics") or {}  # null when the numbers were not read
         if text_label:
-            velocity = metrics.get('velocity_mph')
-            spin = metrics.get('total_spin_rpm')
-            efficiency = metrics.get('spin_efficiency_pct')
-            velocity_text = f"{velocity:.1f}" if isinstance(velocity, (int, float)) else "N/A"
-            spin_text = f"{int(spin)}" if isinstance(spin, (int, float)) else "N/A"
-            efficiency_text = f"{efficiency:.1f}" if isinstance(efficiency, (int, float)) else "N/A"
-            text_label.setText(f"球速:{velocity_text} kph\n轉速:{spin_text} rpm\n旋轉效率:{efficiency_text}%")
+            text_label.setText(self._rapsodo_text(metrics))
             if direction_widget:
                 direction_widget.setDirection(metrics.get('spin_direction', 'N/A'))
 
@@ -1885,7 +1992,6 @@ class PosePitchTabControl(QWidget):
             
             if (self.is_play and frame_num == self.video_loader.total_frames - 1
                     and not self._video_end_pending and not self._analysis_finalized and self.is_auto_recorded_video):
-                self.stopTabletCapture()
                 self._video_end_pending = True
                 if self.timer is not None and self.timer.isActive():
                     self.timer.stop()
@@ -2106,14 +2212,19 @@ class PosePitchTabControl(QWidget):
         latest_point = release_point(self.pose_estimater, self.wrist_speed_frame)
         if latest_point is not None and len(latest_point) >= 2:
             latest_point = [float(latest_point[0]), float(latest_point[1])]
-        ball_center = self.ball_center_live[-1] if self.ball_center_live else None
+        # The Rapsodo screen belongs to the pitch just recorded, never to a video loaded later;
+        # its numbers only if read after that pitch (otherwise they are the previous pitch's).
+        live_pitch = self.is_auto_recorded_video
+        ball_center = self.ball_center_live[-1] if live_pitch and self.ball_center_live else None
         if ball_center is not None and len(ball_center) >= 2:
             ball_center = [float(ball_center[0]), float(ball_center[1])]
+        metrics_read = self._tablet_metrics_at is not None and self._tablet_metrics_at >= self._pitch_trigger_at
+        metrics = self.tablet_capture_latest_metrics if live_pitch and metrics_read else None
 
         roi_frame_1 = None
         roi_frame_2 = None
         roi_frame_3 = None
-        if isinstance(self.tablet_capture_latest_roi_frames_save, dict):
+        if live_pitch and isinstance(self.tablet_capture_latest_roi_frames_save, dict):
             if 0 in self.tablet_capture_latest_roi_frames_save:
                 roi_frame_1 = encode_image_to_base64(self.tablet_capture_latest_roi_frames_save.get(0))
             if 1 in self.tablet_capture_latest_roi_frames_save:
@@ -2129,7 +2240,7 @@ class PosePitchTabControl(QWidget):
             "roi_frame_2": roi_frame_2,
             "roi_frame_3": roi_frame_3,
             "ball_center": ball_center,
-            "metrics": self.tablet_capture_latest_metrics,
+            "metrics": metrics,
             "Analysis": {
                 "schema": "pitch_2d_analysis_v1",
                 "event_detection": EVENT_METHOD,
@@ -2313,6 +2424,7 @@ class PosePitchTabControl(QWidget):
         self.ui.cameraCheckBox.setCheckState(0)
         
         # 徹底清理舊視頻數據後再加載新視頻
+        self._stop_playback()
         if hasattr(self, 'video_loader') and self.video_loader is not None:
             self.video_loader.reset()
         
@@ -2334,7 +2446,7 @@ class PosePitchTabControl(QWidget):
         if not self.video_loader.video_name and not self.video_loader.video_name_2:
             return
         if self.is_auto_recorded_video:
-            self.startTabletCapture(enable_ocr=True)
+            self.startTabletCapture()  # normally running since start-up; this restarts it if not
         # 若影片正在讀取中，定時檢查讀取狀況
         if self.video_loader.is_loading:
             # self.ui.videoNameLabel.setText("讀取影片中")
@@ -2620,12 +2732,10 @@ class PosePitchTabControl(QWidget):
             video_path1, video_path2 = video_paths
             self.output_dir = os.path.dirname(video_path1) 
             self.play2videos = not self.single_video_mode
-            self.is_auto_recorded_video = False
-            self.tablet_capture_latest_roi_frames_save = {}
-            self.tablet_capture_latest_metrics = None
-            self.ball_center_live = []
-            
-            # 清理舊數據
+            self.is_auto_recorded_video = False  # the live Rapsodo state stays for the 「即時」 tab
+
+            # 清理舊數據（先停止播放：播放計時器不能讀到正在換掉的影片）
+            self._stop_playback()
             self.video_loader.reset()
             # 清理舊影片的追踪狀態、濾波器、GPU 內存
             if hasattr(self, 'pose_estimater') and self.pose_estimater is not None:
@@ -3367,6 +3477,7 @@ class PosePitchTabControl(QWidget):
         first_frame_time = self.camera.start_auto_recording()
         self._prepare_recording_paths(datetime.fromtimestamp(first_frame_time))
         self.is_auto_recording = True
+        self._pitch_trigger_at = time.time()  # Rapsodo numbers read from now on are this pitch's
         self.ui.RecordStatelabel.setText("投球完成，錄影中...")
         actual_fps = self.camera.video_thread.camera2.get_fps() if self.camera.video_thread else None
         print(f"[AutoRecord] PITCHED, 往回取 {self.camera.recorded_frame_count()} 幀, 相機FPS: {actual_fps}")

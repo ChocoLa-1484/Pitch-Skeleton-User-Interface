@@ -442,6 +442,7 @@
 - **症狀**：`AttributeError: 'NoneType' object has no attribute 'get'`（`video_widget_2.py:638`）
 - **成因**：`BRandRapsodo.json` 的 `metrics` 在所有錄影中皆為 `null`（球速轉速靠 Rapsodo 平板 OCR 取得，而 OCR 初始化一直失敗，見 P3-002）。`data.get("metrics", {})` 在鍵存在但值為 null 時回傳 None；即使有 dict，`'N/A'` 也無法套用 `:.1f` 格式
 - **建議修正**：`metrics = data.get("metrics") or {}`，球速/轉速缺值時顯示 N/A（約 3 行）
+- **2026-12-09**：P3-002 修好後，新錄影只要讀到數字就有 `metrics`。但舊錄影、沒讀到數字的球仍是 null，這裡仍需修正
 - **附帶**：欄位為 `velocity_mph`，畫面標示卻是 `kph`，單位不一致，有資料後會差 1.6 倍
 - **連帶待驗證**：錄影校正快照的「3D 分頁讀取」端尚未實機驗證（崩潰發生在 `applyCalibration` 之前）。錄影端已驗證：5 球皆有 `calibration.json`
 
@@ -486,6 +487,24 @@
 - 「找不到抬腿」：要求膝蓋抬到接近髖部高度（髖 y − 膝 y > −0.2 × 腿長），快投或抬腿較低的投法不符合。
 - 錄影 fps 記錄為 64～78（P2-003），判定的時間門檻依 fps 換算。
 - 逐球結果：本機 `local/extrinsic/out/events_survey.csv`；統計程式 `local/extrinsic/events_survey.py`。
+
+### [P1-014] 2D 分頁切換影片時畫面消失、卡住白屏或閃退
+
+- **登記日期**：2026-12-10（使用者回報「影片切換會造成畫面不見及直接卡頓白屏」）
+- **狀態**：`FIXED`（2026-12-10，待使用者實機確認）
+- **重現**：真的骨架模型＋擷取卡，在 2D 回放每 6 秒切換一球（`P07`、`P08`、`P09` 的複本）。
+- **成因**（四個，互相疊加）：
+  1. **Rapsodo OCR 卡死**：每次讀取用 6 條執行緒同時讀各欄位，多條同時進入 EasyOCR（同一個 GPU 模型的 LSTM 與 GPU 複製）時會互相等待、永不返回，兩條執行緒各吃滿一顆 CPU。同一張畫面連讀約 6～14 次就出現。OCR 原本在主程式內執行，UI 執行緒跟著停住，視窗變白，Windows 判定「沒有回應」。
+  2. **OCR 與 UI 搶 Python GIL**：沒卡死時，6 條 OCR 執行緒也讓切換一球時的 UI 停頓由約 4 秒拉長到 4～11 秒。
+  3. **還原已存分析是 O(n²)**：`_load_saved_analysis` 對每一幀呼叫 `is_left_ankle_landed`，每次都把之前所有幀逐列建 pandas Series。一球 180 幀約 4 秒，影片越長越久，不接擷取卡也會停頓。
+  4. **播放中切換影片**：播放計時器沒停，載入中呼叫 `playBtnClicked` 跳出「影片讀取中」對話框，對話框的事件迴圈裡又執行新影片的設定，測試中 access violation 閃退。快速連點時，舊的讀檔執行緒還沒讀完就被丟掉（「QThread: Destroyed while thread is still running」，程式結束）。
+- **修正**：
+  1. `base_ocr_reader._OneAtATimeReader`：EasyOCR 一次只辨識一個欄位（每次數十毫秒），Tesseract 仍並行。同一畫面連讀 60 次都讀對、每次 1.9～2.5 秒，未再卡住。
+  2. OCR 移到另一個行程（`Src/rapsodo/ocr_process.py`，`python -m Src.rapsodo.ocr_process`，經 stdin／stdout 傳 pickle）。擷取執行緒交出畫面後繼續送裁切圖；讀取中又有新畫面時只留最新一張。
+  3. `is_left_ankle_landed` 只取最後 5 個有腳踝的幀，與原寫法逐一比對 12,646 次結果相同；還原一球約 4.1 秒降到 0.7 秒。
+  4. 切換前先停止播放；播放計時器遇到載入中只停止、不跳對話框；`VideoLoader` 換影片時保留未讀完的舊執行緒到它結束，並忽略它的結果。
+- **驗證**：同一重現情境讓 OCR 不停地讀（擷取卡已拔除，以假裝置送先前擷取的 Rapsodo 畫面），90 秒內 15 次切換都準時、沒有閃退，UI 最長停頓 1.34 秒。
+- **測試**：`test_ocr_process.py`、`test_video_loader.py`，`test_rapsodo_source.py`、`test_pitch_replay.py` 新增項目。
 
 ### [P1-013] 沒有 `Db\Record` 時主程式開啟即崩潰
 
@@ -547,7 +566,13 @@
 ### [P3-002] 平板擷取 OCR 初始化失敗
 
 - **登記日期**：2026-10-07
-- **狀態**：`OPEN`
+- **狀態**：`FIXED`（2026-12-09，待平板橫放的實機 OCR 驗證）
+- **修正（2026-12-09）**：
+  - OCR V2 的 `config.py` 加上 `from __future__ import annotations`，可在 Python 3.8 載入。
+  - 補裝 easyocr、pytesseract、pygrabber 0.1 等套件，並加入鎖定清單；install.bat 用 winget 安裝 Tesseract。
+  - EasyOCR 在 torch 之後載入的 OpenMP 衝突以 `KMP_DUPLICATE_LIB_OK` 解決。
+  - 來源改為擷取卡（可選、會記住），程式一開就讀取。裁切與 OCR 依偵測到的平板畫面對位。
+  - 詳見 DEVELOPMENT.md〈Rapsodo 擷取卡〉。
 - **優先序**：低（不影響錄影與分析）
 - **症狀**：每次錄完都印 `[TabletCapture] error: OCR init failed: 'type' object is not subscriptable`。
 - **推測成因**：此訊息通常是 Python 3.9+ 型別寫法（如 `list[str]`）在 Python 3.8 執行所致，待查是 `capture_tablet_images.py` 還是其相依套件。

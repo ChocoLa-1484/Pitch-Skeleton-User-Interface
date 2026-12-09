@@ -98,8 +98,13 @@ for %%m in (mmpose_main mmyolo_main mmpretrain_main) do (
 )
 
 echo.
-echo === 4/6 pypinyin (roster: Chinese name to English name) ===
+echo === 4/6 pypinyin (roster names) and Tesseract OCR (Rapsodo numbers) ===
 python -m pip install --no-deps "pypinyin>=0.44" || echo [WARNING] pypinyin not installed: type English names by hand.
+if exist "%ProgramFiles%\Tesseract-OCR\tesseract.exe" (
+    echo Tesseract OCR is already installed.
+) else (
+    call :install_tesseract
+)
 
 echo.
 echo === 5/6 install package: model weights and PySpin ===
@@ -147,6 +152,8 @@ if errorlevel 1 (
 python -c "import torch, mmcv, mmdet, mmpose, mmyolo, mmpretrain; print('torch', torch.__version__, 'CUDA', torch.cuda.is_available(), 'mmcv', mmcv.__version__)" || goto :fail
 python -c "import PySpin; print('PySpin OK')" || echo [WARNING] PySpin cannot be imported: install Spinnaker 4.0.0.116 (README step 5).
 python -c "import pypinyin; print('pypinyin OK')" || echo [WARNING] pypinyin missing: English names must be typed by hand.
+python -c "import pytesseract, pygrabber; print('Rapsodo OCR packages OK')" || echo [WARNING] Rapsodo OCR packages missing: the 2D tab cannot list capture cards or read the numbers.
+if not exist "%ProgramFiles%\Tesseract-OCR\tesseract.exe" echo [WARNING] Tesseract OCR missing: the Rapsodo numbers cannot be read, the Rapsodo images still show.
 REM The pose model and the default person detector (YOLO26m, see Src\pose\person_detector.py).
 for %%f in (epoch_210.pth yolo26m.pt) do (
     if not exist "Db\pretrain\%%f" echo [WARNING] Missing model weight Db\pretrain\%%f
@@ -169,6 +176,19 @@ if "%MODE%"=="install" (
     echo Start the program with start.bat.
     pause
 )
+exit /b 0
+
+:install_tesseract
+REM Reads the Rapsodo numbers. A failure only warns: everything else works without it.
+where winget >nul 2>&1
+if errorlevel 1 (
+    echo [WARNING] winget not found: install Tesseract OCR by hand from
+    echo           https://github.com/UB-Mannheim/tesseract/wiki to read the Rapsodo numbers.
+    exit /b 0
+)
+echo Installing Tesseract OCR with winget, Windows may ask for administrator rights ...
+winget install --id UB-Mannheim.TesseractOCR -e --silent --accept-package-agreements --accept-source-agreements
+if not exist "%ProgramFiles%\Tesseract-OCR\tesseract.exe" echo [WARNING] Tesseract OCR not installed: the Rapsodo numbers cannot be read.
 exit /b 0
 
 :no_package

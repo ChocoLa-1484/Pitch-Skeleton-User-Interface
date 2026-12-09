@@ -1,3 +1,7 @@
+# Annotations stay unevaluated: dict[...] / list[...] / tuple[...] below need Python 3.9 at
+# run time, and the main program runs on Python 3.8 (conda env Pitcher).
+from __future__ import annotations
+
 from pathlib import Path
 
 # ---------------------------------------------------------------------------

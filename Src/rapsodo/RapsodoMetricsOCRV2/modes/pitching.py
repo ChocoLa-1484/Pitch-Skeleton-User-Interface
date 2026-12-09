@@ -631,6 +631,8 @@ class PitchingOCRReader(BaseOCRReader):
             return tess_val
 
         # Both null — save debug crop
+        if not self.SAVE_FAILED_CROPS:
+            return None
         try:
             _DEBUG_DIR.mkdir(exist_ok=True)
             debug_path = _DEBUG_DIR / f"debug_spin_direction_{frame_index}.png"
