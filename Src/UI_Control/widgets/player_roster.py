@@ -5,7 +5,7 @@ from PyQt5.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QFormLayout, 
     QSizePolicy)
 
 from Src.common.players import (load_roster, save_roster, normalize_player, unique_code, name_to_code,
-                                romanize, has_recordings, player_label, ROSTER_FILE, VENUES)
+                                romanize, has_recordings, player_label, ROSTER_FILE, VENUES, HANDS)
 
 
 class PlayerEditDialog(QDialog):
@@ -33,8 +33,10 @@ class PlayerEditDialog(QDialog):
         self.folder = QLabel()
         self.folder.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.hand = QComboBox()
-        self.hand.addItem("右投", "right")
-        self.hand.addItem("左投", "left")
+        for hand, label in HANDS.items():
+            self.hand.addItem("兩手（左右都投）" if hand == "both" else label, hand)
+        self.hand.setToolTip("右投／左投：選這位選手時換成該手的相機與設定，自動偵測不會切走。\n"
+                             "兩手：選這位選手時不改目前的左右投，投球分析中由「自動偵測」切換。")
         if player:
             self.hand.setCurrentIndex(self.hand.findData(player["hand"]))
         self.venue = QComboBox()

@@ -347,6 +347,20 @@ class MainWindowVenueTests(TempCalibrationRoot):
             self.assertIn("名冊登記 WangA 為右投", window.auto_switch_pitch_hand("left"))
         self.assertEqual(window.pitch_hand, "right")
 
+    def test_players_who_throw_with_both_hands_follow_the_detection(self):
+        window = self.window()
+        both = {"code": "ShuangTou", "name": "雙投", "english_name": "Shuang Tou", "hand": "both",
+                "venue": "", "note": ""}
+        with patch.object(window, "set_pitch_hand") as set_hand:
+            window._player_changed(both)  # choosing the player keeps the current hand
+        set_hand.assert_not_called()
+        self.assertEqual(window.pitch_tab.current_player["code"], "ShuangTou")
+        with patch.object(window.player_selector, "current_player", return_value=both):
+            self.assertIn("已換成左投", window.auto_switch_pitch_hand("left"))
+            self.assertEqual(window.pitch_hand, "left")
+            self.assertIn("已換成右投", window.auto_switch_pitch_hand("right"))
+        self.assertEqual(window.pitch_hand, "right")
+
     def test_live_analysis_hands_a_detection_to_the_main_window(self):
         import numpy as np
         window = self.window()

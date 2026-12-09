@@ -490,7 +490,8 @@ class PosePitchTabControl(QWidget):
         self.ui.autoHandCheckBox.setChecked(True)
         self.ui.autoHandCheckBox.setToolTip(
             "投球分析中依側面骨架判斷投球手：另一手完成一整球（抬腿、手舉高跨步、手落下）時，"
-            "自動換成那一手的相機與設定（這一球不會錄影）。名冊選手以登記的手別為準。")
+            "自動換成那一手的相機與設定（這一球不會錄影）。名冊登記右投或左投的選手以登記為準，"
+            "登記「兩手」的選手照偵測結果切換。")
         self.ui.horizontalLayout_8.addWidget(self.ui.autoHandCheckBox)
         self.autoHandStatus = QLabel(self.ui.displayGroupBox)
         self.autoHandStatus.setWordWrap(True)

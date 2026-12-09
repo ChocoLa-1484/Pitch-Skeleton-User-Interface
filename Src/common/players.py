@@ -25,6 +25,9 @@ CODE_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
 ENGLISH_PATTERN = re.compile(r"^[A-Za-z][A-Za-z .'-]*$")
 # Folder of recordings whose pitcher is not known (old data, or nobody chosen).
 UNNAMED = "UnNamed"
+# 投球手別。「兩手」的選手被選到時不改目前的左右投，由 2D 分析的自動偵測切換；
+# 右投／左投的選手選到時切到該手，自動偵測也不會切走。
+HANDS = {"right": "右投", "left": "左投", "both": "兩手"}
 
 
 def is_unnamed(code):
@@ -70,8 +73,8 @@ def normalize_player(player):
         raise ValueError("選手資料夾名稱只能用英數字、- 或 _（1–40 字）：" + repr(player["code"]))
     if is_unnamed(player["code"]):
         raise ValueError(f"{UNNAMED} 保留給沒有名字的舊錄影，請換一個英文名字。")
-    if player["hand"] not in ("right", "left"):
-        raise ValueError("投球手別必須是右投或左投。")
+    if player["hand"] not in HANDS:
+        raise ValueError("投球手別必須是右投、左投或兩手。")
     return player
 
 
@@ -158,7 +161,7 @@ def romanize(name):
 
 
 def player_label(player):
-    hand = "右投" if player.get("hand") == "right" else "左投"
+    hand = HANDS.get(player.get("hand"), "")
     english = f" {player['english_name']}" if player.get("english_name") else ""
     return f"{player['name']}{english}（{hand}，資料夾 {player['code']}）"
 

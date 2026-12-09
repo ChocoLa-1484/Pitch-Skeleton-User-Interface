@@ -109,8 +109,8 @@ class Main(QMainWindow):
         return True
 
     def _player_changed(self, player):
-        if player is not None:
-            self.set_pitch_hand(player["hand"])
+        if player is not None and player["hand"] in ("right", "left"):
+            self.set_pitch_hand(player["hand"])  # 「兩手」的選手：保留目前手別，交給自動偵測
         self.pitch_tab.set_current_player(player)
 
     def configure_pitch_hand(self):
@@ -389,7 +389,7 @@ class Main(QMainWindow):
         if hand == self.pitch_hand:
             return ""
         player = self.player_selector.current_player() if hasattr(self, "player_selector") else None
-        if player is not None and player.get("hand") != hand:
+        if player is not None and player.get("hand") in ("right", "left") and player.get("hand") != hand:
             registered = "左投" if player.get("hand") == "left" else "右投"
             return f"偵測到{name}，但名冊登記 {player.get('code', '')} 為{registered}，未切換。"
         if self._capture_busy():

@@ -36,13 +36,19 @@ class RosterTests(unittest.TestCase):
     def test_rejects_bad_code_duplicate_and_missing_name(self):
         good = {"code": "Amy", "name": "A", "english_name": "Amy", "hand": "right"}
         for bad in ({**good, "code": "王"}, {**good, "code": "a/b"}, {**good, "name": " "},
-                    {**good, "hand": "both"}, {**good, "english_name": "王小明"},
+                    {**good, "hand": "lefty"}, {**good, "english_name": "王小明"},
                     {**good, "code": "", "english_name": "Un Named"}):
             with self.assertRaises(ValueError):
                 players.save_roster([bad], self.file)
         with self.assertRaises(ValueError):
             players.save_roster([good, {**good, "name": "B"}], self.file)
         self.assertFalse(self.file.exists())
+
+    def test_players_who_throw_with_both_hands(self):
+        saved = players.save_roster([{"name": "雙投", "english_name": "Shuang Tou", "hand": "both"}],
+                                    self.file)
+        self.assertEqual(players.load_roster(self.file)[0]["hand"], "both")
+        self.assertIn("兩手", players.player_label(saved[0]))
 
     def test_venue_replaces_team_and_old_rosters_keep_their_value(self):
         self.file.write_text(json.dumps({"schema": players.SCHEMA, "players": [
@@ -311,6 +317,18 @@ class PlayerEditorTests(unittest.TestCase):
         free.english.setText("Lin Tzu-Wei Jr")
         free.accept()
         self.assertEqual(free.result_player["code"], "LinTzuWeiJr")
+
+    def test_editor_offers_both_hands(self):
+        dialog = self.make([])
+        self.assertEqual([dialog.hand.itemData(i) for i in range(dialog.hand.count())],
+                         ["right", "left", "both"])
+        self.assertIn("自動偵測", dialog.hand.toolTip())
+        player = {"code": "ShuangTou", "name": "雙投", "english_name": "Shuang Tou",
+                  "hand": "both", "venue": "", "note": ""}
+        edit = self.make([player], player)
+        self.assertEqual(edit.hand.currentData(), "both")
+        edit.accept()
+        self.assertEqual(edit.result_player["hand"], "both")
 
     def test_editor_refuses_missing_english_name(self):
         dialog = self.make([])
