@@ -946,7 +946,7 @@ class PosePitchTabControl(QWidget):
         self.venue_handler = None  # set by the main window, which keeps every venue menu in step
         self.venueCombo.currentIndexChanged.connect(self._venue_menu_changed)
         row = QHBoxLayout()
-        self.venueLabel = QLabel("場地:")
+        self.venueLabel = QLabel("場地")
         row.addWidget(self.venueLabel)
         row.addWidget(self.venueCombo, 1)
         self.ui.verticalLayout_10.insertLayout(0, row)  # above the player row

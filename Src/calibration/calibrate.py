@@ -346,7 +346,7 @@ class CalibrationWindow(QMainWindow):
 
     def _tuning_failed(self, message):
         self.log("相機參數：{}".format(message))
-        self.tuning.status.setText(message)
+        self.tuning.say(message)
 
     def _tuning_stopped(self):
         worker = self.sender()

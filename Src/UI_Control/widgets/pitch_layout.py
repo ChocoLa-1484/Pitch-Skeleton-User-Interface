@@ -8,8 +8,15 @@ def align_pitch_layout(ui):
     # Hardware settings have a single owner in the camera tab.
     ui.groupBox.hide()
     ui.camerSettingGroupBox.setTitle("拍攝操作")
-    ui.verticalLayout_6.setSpacing(8)
+    # 即時 uses the same insets as 回放 / 關鍵幀標註 (the style's default margins
+    # and spacing, -1), so the group boxes line up when switching sidebar tabs.
+    for layout in (ui.verticalLayout_6, ui.verticalLayout_9, ui.gridLayout):
+        layout.setContentsMargins(-1, -1, -1, -1)
+        layout.setSpacing(-1)
     ui.verticalLayout_6.addStretch()
+    # Row labels without colons, like 回放's 選手 / 回放速率.
+    ui.pitchLabel.setText("投手")
+    ui.PLabel.setText("投球數")
 
     root = ui.verticalLayout_11
     root.setContentsMargins(8, 8, 8, 8)

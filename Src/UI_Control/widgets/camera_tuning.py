@@ -23,7 +23,6 @@ ROLES = (("front", "正面 CF"), ("side", "側面 CS"))
 SLIDER_STEPS = 1000
 APPLY_INTERVAL_MS = 80
 PREVIEW_INTERVAL_MS = 40
-READY_TEXT = "調整後畫面立即更新，數值會自動儲存。"
 SYNC_INTERVAL_MS = 500
 
 
@@ -86,12 +85,21 @@ class TuningSpinBox(WheelGuard, QDoubleSpinBox):
 
 
 class CameraColumn(QGroupBox):
-    """One camera: live image on top, its controls below."""
+    """One camera: live image on top, its controls below.
 
-    def __init__(self, title, page):
-        super().__init__(title)
+    With heading=True the title (正面 CF　SN…　FPS) is a separate label, self.heading, that the
+    page puts in its title row; the box itself is then a frame without a title."""
+
+    def __init__(self, title, page, heading=False):
+        super().__init__("" if heading else title)
         self.role_title = title
         self.page = page
+        self.heading = None
+        if heading:
+            self.heading = QLabel(title)
+            self.heading.setStyleSheet("font-weight: 600; color: #365474;")
+            self.setObjectName("headedColumn")
+            self.setStyleSheet("QGroupBox#headedColumn { margin-top: 0px; padding-top: 7px; }")
         layout = QVBoxLayout(self)
         layout.setContentsMargins(8, 8, 8, 8)
         self.view = PreviewLabel("尚未連接相機")
@@ -176,7 +184,10 @@ class CameraColumn(QGroupBox):
             parts.append(f"SN{serial}")
         if self.camera is not None and self.fps:
             parts.append(f"{self.fps:.1f} FPS")
-        self.setTitle("　".join(parts))
+        if self.heading is not None:
+            self.heading.setText("　".join(parts))
+        else:
+            self.setTitle("　".join(parts))
 
     def _show_value(self, key, value):
         state = self.states[key]
@@ -278,36 +289,52 @@ class CameraTuningPage(QWidget):
         self._identity = None
         self._pending = {}
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(8, 8, 8, 8)
-        header = self.header = QHBoxLayout()  # 開啟相機, then any extra switch, then the status
+        if opener is not None:
+            layout.setContentsMargins(8, 8, 8, 8)
+        else:
+            # Main program: the camera boxes start and end level with the settings panel beside them.
+            layout.setContentsMargins(8, 0, 8, 0)
+        self.header = None
         self.open_box = None
+        # Shown under the images only while it has something to say (a failure, the lock),
+        # so normally the images take the height.
         self.status = QLabel()
         self.status.setWordWrap(True)
-        if opener is not None:
-            self.open_box = CheckButton()  # 連接相機 / 中斷相機
-            self.open_box.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
-            self.open_box.toggled.connect(self._toggle_open)
-            header.addWidget(self.open_box)
-            header.addWidget(self.status, 1)
-            layout.addLayout(header)
-        columns = QHBoxLayout()
-        self.columns = [CameraColumn(title, self) for _, title in ROLES]
-        for column in self.columns:
-            columns.addWidget(column, 1)
-        layout.addLayout(columns, 1)
+        self.status.hide()
+        self.columns = [CameraColumn(title, self, heading=opener is not None) for _, title in ROLES]
         note = ("拖動或輸入數值會立即套用到相機並儲存。焦距與對焦需鏡頭支援電子控制，"
                 "手動鏡頭請轉動鏡頭環；更動焦距或對焦後請重新校正內參。")
         if opener is not None:
+            # One title row: 正面 CF … | 側面 CS … [extra switches] [連接相機] at the top right.
+            self.open_box = CheckButton()  # 連接相機 / 中斷相機
+            self.open_box.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+            self.open_box.toggled.connect(self._toggle_open)
+            header = self.header = QHBoxLayout()
+            header.setSpacing(12)
+            header.addWidget(self.columns[1].heading)
+            header.addStretch(1)
+            header.addWidget(self.open_box)
+            grid = QGridLayout()
+            grid.setVerticalSpacing(4)
+            grid.addWidget(self.columns[0].heading, 0, 0)
+            grid.addLayout(header, 0, 1)
+            for index, column in enumerate(self.columns):
+                grid.addWidget(column, 1, index)
+                grid.setColumnStretch(index, 1)
+            grid.setRowStretch(1, 1)
+            layout.addLayout(grid, 1)
+            layout.addWidget(self.status)
             label = QLabel(note)
             label.setWordWrap(True)
             label.setStyleSheet("color: #6b7280;")
             layout.addWidget(label)
         else:
-            # The main program's tab: the note becomes the cameras' tooltip and the status shows
-            # under the images only when it has something to say, leaving the height to the images.
+            # The main program's tab: the note becomes the cameras' tooltip.
+            columns = QHBoxLayout()
             for column in self.columns:
+                columns.addWidget(column, 1)
                 column.setToolTip(note)
-            self.status.hide()
+            layout.addLayout(columns, 1)
             layout.addWidget(self.status)
         self.apply_timer = QTimer(self)
         self.apply_timer.setSingleShot(True)
@@ -364,14 +391,16 @@ class CameraTuningPage(QWidget):
             for column in self.columns:
                 column.clear_image("尚未連接相機")
         else:
-            self.say(locked or (READY_TEXT if self.opener is not None else ""))
+            self.say(locked)
 
     def say(self, message):
-        """The page's status. Under the main program's images it shows only when there is
-        something to say (locked, a failure), so normally the images reach the bottom."""
+        """The page's status under the images; hidden while empty, so the images reach the bottom."""
         self.status.setText(message)
-        if self.opener is None:
-            self.status.setVisible(bool(message))
+        self.status.setVisible(bool(message))
+
+    def add_header_widget(self, widget):
+        """Put an extra switch (e.g. 輔助線) in the title row, just left of 「連接相機」."""
+        self.header.insertWidget(self.header.indexOf(self.open_box), widget)
 
     def request_apply(self, column, key, value):
         # Remember the camera the controls were read from; the edit goes to that one or nowhere.

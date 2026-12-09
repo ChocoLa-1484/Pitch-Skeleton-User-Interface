@@ -170,6 +170,26 @@ class PitchHandUiTests(unittest.TestCase):
         self.assertTrue((tab.photo_dir / "cf_111" / "01.jpg").exists())
         self.assertTrue((tab.photo_dir / "cs_222" / "01.jpg").exists())
 
+    def test_camera_boxes_are_level_with_the_settings_panel(self):
+        from PyQt5.QtCore import QPoint
+        window = self.window
+        window.ui.Two_d_Tab.setCurrentIndex(0)  # 相機設定
+        window.show()
+        panel = window.camera_tab.ui.settingGroupBox
+        scroll = panel.parentWidget().parentWidget()  # the panel's scroll area viewport
+        for size in ((1920, 1040), (1366, 768)):
+            window.resize(*size)
+            for _ in range(5):
+                self.app.processEvents()
+
+            def top_bottom(widget):
+                top = widget.mapTo(window, QPoint(0, 0)).y()
+                return top, top + widget.height()
+
+            for column in window.tuning_tab.columns:
+                self.assertEqual(top_bottom(column)[0], top_bottom(panel)[0], size)  # titles in one line
+                self.assertEqual(top_bottom(column)[1], top_bottom(scroll)[1], size)  # same bottom edge
+
     def test_clicking_the_parameter_previews_never_raises(self):
         import sys
         from PyQt5.QtCore import Qt

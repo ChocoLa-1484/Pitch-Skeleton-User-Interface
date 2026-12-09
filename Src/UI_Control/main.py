@@ -92,7 +92,7 @@ class Main(QMainWindow):
         ui = self.pitch_tab.ui
         self.player_selector = PlayerSelector(self._can_change_player)
         self.player_selector.set_venue(self.venue)  # only this venue's players
-        ui.label_2.setText("選手:")
+        ui.label_2.setText("選手")
         ui.horizontalLayout_12.insertWidget(0, self.player_selector, 1)
         ui.PitcherID.setMaximumWidth(110)
         ui.PitcherID.setPlaceholderText("UnNamed")

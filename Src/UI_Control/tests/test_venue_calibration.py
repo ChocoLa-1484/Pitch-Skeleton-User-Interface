@@ -275,6 +275,25 @@ class MainWindowVenueTests(TempCalibrationRoot):
         self.assertFalse([text for text in texts if "含外參" in text])
         self.assertEqual(window.tuning_tab.idle_text, "")  # no 「勾選右側開啟相機…」 hint
 
+    def test_live_sidebar_groups_line_up_with_replay_and_labelling(self):
+        window = self.window()
+        window.resize(1920, 1040)
+        window.show()
+        window.ui.Two_d_Tab.setCurrentIndex(1)
+        ui = window.pitch_tab.ui
+        boxes = {}
+        for index, group in ((0, ui.camerSettingGroupBox), (1, ui.kptAdjustGroupbox),
+                             (2, window.pitch_tab.label_panel)):
+            ui.tabWidget.setCurrentIndex(index)
+            for _ in range(3):
+                self.app.processEvents()
+            boxes[index] = (group.mapTo(ui.tabWidget, group.rect().topLeft()), group.width())
+        self.assertEqual(boxes[0], boxes[1])  # same inset, title position and width
+        self.assertEqual(boxes[0], boxes[2])
+        self.assertEqual(ui.displayGroupBox.x(), ui.camerSettingGroupBox.x())
+        self.assertEqual([window.pitch_tab.venueLabel.text(), ui.label_2.text(), ui.pitchLabel.text(),
+                          ui.PLabel.text()], ["場地", "選手", "投手", "投球數"])  # no colons, as in 回放
+
     def test_guides_and_record_button(self):
         from Src.UI_Control.widgets.appearance import STYLESHEET
         window = self.window()
@@ -615,6 +634,31 @@ class IntrinsicToolCameraTests(TempCalibrationRoot):
         board_text = " ".join(label.text() for label in window.board_card.findChildren(self.calib.QLabel))
         self.assertIn("9 × 6 格的板子填 8 × 5", board_text)
         self.assertEqual(window.tuning.idle_text, "")
+
+    def test_camera_settings_buttons_share_the_title_row_at_the_top_right(self):
+        window = self.window([("111", "BFS")])
+        window.resize(1366, 768)
+        window.show()
+        window.tabs.setCurrentIndex(0)  # 相機設定
+        for _ in range(3):
+            self.app.processEvents()
+        tuning = window.tuning
+        front, side = tuning.columns
+        self.assertEqual((front.heading.text(), side.heading.text()), ("正面 CF", "側面 CS"))
+        self.assertEqual(front.title(), "")  # the title is in the row above the box
+
+        from PyQt5.QtCore import QPoint, QRect
+
+        def box(widget):
+            return QRect(widget.mapTo(window, QPoint(0, 0)), widget.size())
+
+        button, guides, heading = box(tuning.open_box), box(window.tuning_guides), box(side.heading)
+        for widget in (button, guides):
+            self.assertLess(abs(widget.center().y() - heading.center().y()), 4)  # same row
+            self.assertLessEqual(widget.bottom(), box(side).top())  # above the camera boxes
+        self.assertLess(guides.right(), button.left())  # 輔助線, then 連接相機 at the right end
+        self.assertLess(abs(button.right() - box(side).right()), 4)
+        self.assertGreater(guides.left(), heading.right())
 
     def test_camera_settings_tab_waits_for_the_main_programs_cameras(self):
         window = self.window([("111", "BFS")])

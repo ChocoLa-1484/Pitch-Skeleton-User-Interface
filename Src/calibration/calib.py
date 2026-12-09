@@ -690,7 +690,7 @@ class CalibWindow(QMainWindow):
         self.tuning_guides = QCheckBox("輔助線")
         self.tuning_guides.setToolTip("在正面、側面畫面上顯示三等分線與中心十字")
         self.tuning_guides.toggled.connect(self.tuning.set_guides)
-        self.tuning.header.insertWidget(1, self.tuning_guides)  # beside 「連接相機」
+        self.tuning.add_header_widget(self.tuning_guides)  # top right, beside 「連接相機」
         layout.addWidget(self.tuning, 1)
         self.tabs.insertTab(0, page, "相機設定")   # first tab, but the window opens on 內參校正
         self.tabs.setCurrentWidget(self.intrinsic_page)
@@ -749,7 +749,7 @@ class CalibWindow(QMainWindow):
 
     def _tuning_failed(self, message):
         self.log("相機設定：{}".format(message))
-        self.tuning.status.setText(message)
+        self.tuning.say(message)
 
     def _tuning_stopped(self):
         worker = self.sender()
