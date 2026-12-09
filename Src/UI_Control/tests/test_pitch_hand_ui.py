@@ -181,6 +181,38 @@ class PitchHandUiTests(unittest.TestCase):
                 for writer in writers:
                     writer.start.assert_called_once()
                 self.assertEqual(getattr(tab, kept), writers)  # neither dropped while running
+                for writer in writers:
+                    writer.isFinished.return_value = True  # or closing the window waits for them
+
+    def test_closing_the_window_saves_the_recording_and_waits_until_it_is_written(self):
+        import Src.UI_Control.widgets.camera_widget as camera_widget
+        window, tab = self.window, self.window.camera_tab
+        self.opened_camera(tab)
+        writer = Mock(isFinished=Mock(return_value=False))
+        with patch.object(tab, "startRecording"), \
+                patch.object(tab.camera, "video_path", "CF.mp4", create=True), \
+                patch.object(tab.camera, "video_path_2", "CS.mp4", create=True), \
+                patch.object(tab.camera, "stop_recording", return_value=([object()], 180.0)) as stop, \
+                patch.object(camera_widget, "FramesToVideoWriterThread", return_value=writer):
+            tab.ui.recordCheckBox.setChecked(True)
+            window.show()
+            self.assertFalse(window.close())  # still writing: the window stays
+        stop.assert_called_once()  # the recording in progress was saved, not dropped
+        writer.start.assert_called_once()
+        self.assertFalse(tab.ui.cameraCheckBox.isChecked())
+        self.assertTrue(window.isVisible())
+        dialog, timer = window._write_wait
+        self.assertTrue(dialog.isVisible())
+        self.assertTrue(timer.isActive())
+        window.close()  # closing again keeps the same wait
+        self.assertEqual(window._write_wait, (dialog, timer))
+        window._check_writes_before_close()
+        self.assertTrue(window.isVisible())
+        writer.isFinished.return_value = True
+        window._check_writes_before_close()  # what the timer runs
+        self.assertFalse(window.isVisible())
+        self.assertIsNone(window._write_wait)
+        self.assertFalse(timer.isActive())
 
     def test_photos_are_stored_under_the_camera_serials(self):
         import numpy as np

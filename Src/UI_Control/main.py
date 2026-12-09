@@ -16,9 +16,9 @@ os.environ.setdefault("CONDA_PREFIX", conda_prefix)
 qt_plugin_path = os.path.join(conda_prefix, "Library", "plugins", "platforms")
 if os.path.isdir(qt_plugin_path):
     os.environ["QT_QPA_PLATFORM_PLUGIN_PATH"] = qt_plugin_path
-from PyQt5.QtCore import QDate, QEvent
+from PyQt5.QtCore import QDate, QEvent, Qt, QTimer
 from PyQt5.QtWidgets import (QApplication, QMainWindow, QComboBox, QDateEdit, QGroupBox,
-    QFormLayout, QMessageBox, QLabel)
+    QFormLayout, QMessageBox, QLabel, QProgressDialog)
 
 # vispy 必須在 PySpin 等第三方 DLL 被載入前鎖定 Qt 後端，
 # 否則 PySpin 附帶的 DLL 會與 Qt 的 QtOpenGL 衝突，導致載入失敗。
@@ -463,7 +463,49 @@ class Main(QMainWindow):
     def _tuning_lock(self):
         return "錄影中暫停調整，停止錄影後即可使用。" if self._capture_busy() else ""
 
+    def _pending_writers(self):
+        """Background threads still writing a recording's videos."""
+        writers = [*getattr(self.camera_tab, "manual_writers", ()), *getattr(self.pitch_tab, "_writers", ())]
+        return [writer for writer in writers if not writer.isFinished()]
+
+    def _close_after_writing(self):
+        """Keep the window (and the process) until the videos are written, then close it. The
+        window stays responsive meanwhile; a dialog says why it has not closed yet."""
+        if getattr(self, "_write_wait", None) is not None:
+            return
+        print("[Record] 影片寫入中，寫完後自動關閉程式")
+        dialog = QProgressDialog("影片寫入中，寫完後會自動關閉程式…", None, 0, 0, self)
+        dialog.setWindowTitle("請稍候")
+        dialog.setWindowModality(Qt.WindowModal)
+        dialog.setWindowFlag(Qt.WindowCloseButtonHint, False)
+        dialog.setMinimumDuration(0)
+        timer = QTimer(self)
+        timer.timeout.connect(self._check_writes_before_close)
+        self._write_wait = (dialog, timer)
+        timer.start(200)
+        dialog.show()
+
+    def _check_writes_before_close(self):
+        dialog, timer = self._write_wait
+        if self._pending_writers():
+            if not dialog.isVisible():
+                dialog.show()  # Esc hides it, but the window is still waiting to close
+            return
+        timer.stop()
+        dialog.hide()
+        dialog.deleteLater()
+        self._write_wait = None
+        self.close()
+
     def closeEvent(self, event):
+        # Closing the cameras first saves a manual recording in progress (written in the
+        # background); the process must not end before every video is written.
+        for tab in (self.camera_tab, self.pitch_tab):
+            tab.ui.cameraCheckBox.setChecked(False)
+        if self._pending_writers():
+            event.ignore()
+            self._close_after_writing()
+            return
         # Destroying a combo box removes its items, which moves the current item and emits
         # currentIndexChanged; that must not switch (and remember) another venue.
         self._closing = True
