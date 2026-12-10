@@ -54,7 +54,7 @@ from Src.cameras.single_camera.flir_camera_system import FlirCameraSystem
 from Src.calibration import calib_store
 from Src.calibration.board_defaults import WIZARD_PATTERN, WIZARD_SQUARE_MM
 from Src.common.guides import draw_guides
-from Src.UI_Control.widgets.toggle_button import CheckButton
+from Src.UI_Control.widgets.toggle_button import CheckButton, busy
 from Src.UI_Control.widgets.appearance import STYLESHEET as MAIN_STYLESHEET
 
 from Src.paths import CAMERA_CONFIG_DIR, DB_DIR
@@ -390,7 +390,7 @@ class CalibWindow(QMainWindow):
         cam_row = QHBoxLayout(self.live_camera_row)
         cam_row.setContentsMargins(0, 0, 0, 0)
         self.btn_refresh = self._button("重新掃描")
-        # One button: 連接相機, and 中斷相機 while connected.
+        # One button: 連接相機, and 中斷連接 while connected.
         self.btn_connect = CheckButton()
         self.btn_connect.setFocusPolicy(Qt.NoFocus)   # 空白鍵留給「手動擷取」
         self.btn_refresh.clicked.connect(self.refresh_cameras)
@@ -414,8 +414,9 @@ class CalibWindow(QMainWindow):
         self.btn_open_dir.clicked.connect(self.open_output_dir)
         self.target_card, lay = self._card(3, "儲存至", extra=self.btn_open_dir)
         row, self.hand_group, self.hand_buttons = self._segmented([("right", "右投"), ("left", "左投")])
-        self.hand_buttons["right"].setChecked(True)
-        self.hand_group.buttonClicked.connect(lambda _: self._update_paths())
+        # 預設是校正中心（或主程式）選的手別；「相機設定」分頁的右投／左投與這裡同步
+        self.hand_buttons[calib_store.session_hand()].setChecked(True)
+        self.hand_group.buttonClicked.connect(lambda _: self._set_hand(self.hand()))
         lay.addLayout(row)
         row, self.view_group, self.view_buttons = self._segmented(
             [("CF", "CF 正面"), ("CS", "CS 側面")])
@@ -687,6 +688,15 @@ class CalibWindow(QMainWindow):
                                  set_open=self._set_tuning_open, blocked=self._tuning_blocked)
         self.tuning = CameraTuningPage(self._tuning_cameras, self._tuning_frames, opener=opener,
                                        fps=self._tuning_fps, idle_text="")
+        # 右投／左投：連接哪一手的正面 CF、側面 CS（與「內參校正」的「儲存至」同步）
+        self.tuning_hand = QComboBox()
+        self.tuning_hand.addItem("右投", "right")
+        self.tuning_hand.addItem("左投", "left")
+        self.tuning_hand.setCurrentIndex(self.tuning_hand.findData(self.hand()))
+        self.tuning_hand.setToolTip("連接這一手的正面 CF、側面 CS 相機（主程式「場地與左右投相機」設定的序號）；"
+                                    "連接中切換會改連另一手的相機。")
+        self.tuning_hand.currentIndexChanged.connect(lambda _: self._set_hand(self.tuning_hand.currentData()))
+        self.tuning.add_header_widget(self.tuning_hand)
         self.tuning_guides = QCheckBox("輔助線")
         self.tuning_guides.setToolTip("在正面、側面畫面上顯示三等分線與中心十字")
         self.tuning_guides.toggled.connect(self.tuning.set_guides)
@@ -696,14 +706,54 @@ class CalibWindow(QMainWindow):
         self.tabs.setCurrentWidget(self.intrinsic_page)
         self.tabs.currentChanged.connect(self._tab_changed)
 
-    def _tuning_serials(self):
-        """主程式「場地與左右投相機」目前手別的 (正面, 側面) 序號。"""
+    def _hand_serials(self):
+        """選的手別的 (正面, 側面) 序號：與校正中心同一手時用它傳來的，否則用這個場地
+        「場地與左右投相機」設定的；沒有設定的是 None。"""
         from Src.cameras.pitch_profiles import profile_serials
-        hand = calib_store.load_main_session()["hand"]
-        serials = profile_serials(hand)
-        if not serials:
-            raise ValueError("主程式尚未設定{}的正面／側面相機。".format("左投" if hand == "left" else "右投"))
-        return serials
+        hand = self.hand()
+        if hand == calib_store.session_hand():
+            front, side = calib_store.session_serials()
+            if front or side:
+                return front, side
+        try:
+            serials = profile_serials(hand)
+        except (ValueError, OSError):
+            serials = None
+        return (str(serials[0]), str(serials[1])) if serials else (None, None)
+
+    def _tuning_serials(self):
+        """選的手別（右上角右投／左投）的 (正面, 側面) 序號。"""
+        front, side = self._hand_serials()
+        if not (front and side):
+            raise ValueError("主程式尚未設定{}的正面／側面相機。".format("左投" if self.hand() == "left" else "右投"))
+        return front, side
+
+    def _set_hand(self, hand):
+        """右投／左投（「相機設定」右上角或「儲存至」）：兩處一起顯示；內參校正選這一手的相機，
+        「相機設定」已連接時改連這一手的正面、側面。"""
+        if hand not in ("right", "left"):
+            return
+        combo = getattr(self, "tuning_hand", None)
+        if self.captured_count > 0 and hand != self.hand():
+            # 內參樣本屬於「儲存至」的手別；清空樣本前不換（同 _update_lock_state）
+            hand = self.hand()
+            self.log("已有內參樣本，清空樣本或完成校正後才能換手別。")
+            if getattr(self, "tuning", None) is not None:
+                self.tuning.say("已有內參樣本，清空樣本或完成校正後才能換手別。")
+        self.hand_buttons[hand].setChecked(True)
+        if combo is not None and combo.currentData() != hand:
+            combo.blockSignals(True)
+            combo.setCurrentIndex(combo.findData(hand))
+            combo.blockSignals(False)
+        self._update_paths()
+        self._select_session_camera()
+        if self.tune_capture is not None:
+            self.stop_tuning_capture()
+            error = self._set_tuning_open(True)
+            self.tuning.sync()
+            self.tuning.refresh()
+            if error:
+                self.tuning.say(error)
 
     def _tuning_cameras(self):
         worker = self.tune_capture
@@ -723,7 +773,7 @@ class CalibWindow(QMainWindow):
 
     def _tuning_blocked(self):
         if self.camera is not None:
-            return "「內參校正」已連接相機，請先在該分頁按「中斷相機」再連接。"
+            return "「內參校正」已連接相機，請先在該分頁按「中斷連接」再連接。"
         return ""
 
     def _set_tuning_open(self, checked):
@@ -881,8 +931,9 @@ class CalibWindow(QMainWindow):
         self._select_session_camera()
 
     def _select_session_camera(self):
-        """校正中心指定了正面／側面序號時，依 CF／CS 自動選對應的相機（讀照片時填入序號）。"""
-        front, side = calib_store.session_serials()
+        """依手別的正面／側面序號（校正中心指定的，或場地設定的），依 CF／CS 自動選對應的相機
+        （讀照片時填入序號）。"""
+        front, side = self._hand_serials()
         view = self.view()
         sn = front if view == "CF" else side
         if not sn:
@@ -890,7 +941,7 @@ class CalibWindow(QMainWindow):
         if self.camera is not None:
             if str(self.connected_sn) != sn:
                 self.log(f"⚠ 校正中心指定 {view} 是 SN {sn}，但目前連接的是 SN {self.connected_sn}；"
-                         "請先按「中斷相機」再換相機，否則內參會存成錯的相機。")
+                         "請先按「中斷連接」再換相機，否則內參會存成錯的相機。")
             return
         if self.method() == "photo":
             self.txt_photo_sn.setText(sn)
@@ -906,7 +957,8 @@ class CalibWindow(QMainWindow):
 
     def _connect_clicked(self, checked):
         if checked:
-            self.connect_camera()
+            with busy(self.btn_connect):
+                self.connect_camera()
         else:
             self.disconnect_camera()
         self._sync_connect_button()
@@ -919,7 +971,7 @@ class CalibWindow(QMainWindow):
 
     def connect_camera(self):
         if self.camera is not None:
-            self.log("已有相機連接中，請先按「中斷相機」。")
+            self.log("已有相機連接中，請先按「中斷連接」。")
             return
 
         sn = self.cmb_camera.currentData()
@@ -1418,6 +1470,10 @@ class CalibWindow(QMainWindow):
                 self.log(f"注意：資料夾名稱的序號是 {folder_sn}，與填入的 {sn} 不同；以填入的序號存檔。")
             self._session_date = date
             self.hand_buttons[hand].setChecked(True)
+            if getattr(self, "tuning_hand", None) is not None:
+                self.tuning_hand.blockSignals(True)
+                self.tuning_hand.setCurrentIndex(self.tuning_hand.findData(hand))
+                self.tuning_hand.blockSignals(False)
             self.view_buttons[view].setChecked(True)
         else:
             self._session_date = calib_store.session_date()

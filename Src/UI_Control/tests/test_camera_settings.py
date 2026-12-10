@@ -156,6 +156,41 @@ class CameraSettingsTests(unittest.TestCase):
             self.camera.settings.apply("exposure", 1000)
         self.assertEqual(self.nodes["ExposureTime"].value, 1500)  # still rolled back on a real failure
 
+    def test_each_camera_keeps_its_own_values_whatever_its_role(self):
+        """The front YAML is shared by the right- and left-handed front cameras; tuning one of
+        them must not move its exposure to the other."""
+        from Src.cameras.settings import load_serial_settings
+        own = Path(self.temp.name) / "camera_settings" / "front.yaml"
+        self.camera.settings_path = str(own)
+        role_before = Path(self.camera.config_yaml_path).read_bytes()
+        self.camera.settings.apply("exposure", 1500)
+        self.camera.settings.apply("red", 2.1)
+        self.assertEqual(role_before, Path(self.camera.config_yaml_path).read_bytes())
+        saved = yaml.safe_load(own.read_text(encoding="utf-8"))
+        self.assertEqual(saved["serial_number"], "front")
+        self.assertEqual(saved["exposure_settings"]["exposure_time"], 1500)
+        self.assertEqual(saved["white_balance_settings"]["white_balance_red_ratio"], 2.1)
+        self.assertNotIn("gpio_secondary", saved)  # only what the page tunes
+        # Opening this camera again (in either role) starts from its own values ...
+        config = yaml.safe_load(Path(self.camera.config_yaml_path).read_text(encoding="utf-8"))
+        load_serial_settings(config, str(own))
+        self.assertEqual(config["exposure_settings"]["exposure_time"], 1500)
+        self.assertEqual(config["gpio_secondary"]["trigger_source"], "Line3")
+        # ... and a camera never tuned keeps the role's.
+        config = yaml.safe_load(Path(self.camera.config_yaml_path).read_text(encoding="utf-8"))
+        load_serial_settings(config, str(Path(self.temp.name) / "camera_settings" / "other.yaml"))
+        self.assertEqual(config["exposure_settings"]["exposure_time"], 2000)
+        own.write_text("{bad", encoding="utf-8")
+        self.assertEqual(load_serial_settings({"a": 1}, str(own)), {"a": 1})  # damaged: role values
+
+    def test_settings_file_is_per_venue_and_serial(self):
+        from Src.calibration import calib_store
+        self.addCleanup(calib_store.restore_state, calib_store.state())
+        calib_store.CALIB_ROOT = self.temp.name
+        calib_store.set_venue("Lab")
+        self.assertEqual(Path(calib_store.camera_settings_path("25462483")),
+                         Path(self.temp.name) / "Lab" / "camera_settings" / "25462483.yaml")
+
     def test_disconnected_camera_is_rejected(self):
         self.camera._released = True
         with self.assertRaisesRegex(RuntimeError, "關閉"): self.camera.settings.describe()
@@ -284,15 +319,38 @@ class CameraTuningPageTests(unittest.TestCase):
             column.show_image(image)
         resize.assert_not_called()
 
-    def test_empty_status_lines_leave_the_height_to_the_images(self):
+    def test_messages_never_change_the_image_size(self):
+        """A message coming or going (a saved value, the recording lock, an error) must not take
+        height from the images: recording used to shrink the previews."""
+        from PyQt5.QtWidgets import QLabel
         self.page.refresh()
         self.assertTrue(self.page.status.isHidden())  # open and unlocked: nothing to say
-        self.assertTrue(self.front_column.status.isHidden())
+        self.assertFalse(self.front_column.status.isHidden())  # an empty line that keeps its room
         self.assertIn("立即套用", self.front_column.toolTip())
-        self.locked = "錄影中，請先停止錄影。"
-        self.page.refresh()
-        self.assertFalse(self.page.status.isHidden())
-        self.assertEqual(self.page.status.text(), self.locked)
+        self.page.resize(1000, 700)
+        self.page.show()
+        self.addCleanup(self.page.hide)
+
+        def sizes():
+            for _ in range(3):
+                self.app.processEvents()
+            return [column.view.size() for column in self.page.columns]
+        before = sizes()
+        self.locked = "錄影中暫停調整，停止錄影後即可使用。這一行很長，" * 4
+        self.page.sync()
+        self.assertEqual(sizes(), before)
+        self.assertTrue(self.page.status.isHidden())  # said once per camera, not under the page
+        self.assertEqual(self.front_column.status.text(), self.locked)
+        shown = QLabel.text(self.front_column.status)  # one line, cut short; the rest in the tooltip
+        self.assertLess(len(shown), len(self.locked))
+        self.assertTrue(self.locked.startswith(shown.rstrip(".…")))
+        self.assertEqual(self.front_column.status.toolTip(), self.locked)
+        self.locked = ""
+        self.page.sync()
+        self.front_column.rows["gain"][2].setValue(8)
+        self.page.flush()
+        self.assertIn("已儲存", self.front_column.status.text())
+        self.assertEqual(sizes(), before)
 
     def test_guides_are_drawn_on_the_preview_not_the_frame(self):
         import numpy as np

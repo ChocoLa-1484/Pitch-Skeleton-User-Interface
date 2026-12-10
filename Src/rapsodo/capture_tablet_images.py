@@ -18,9 +18,25 @@ import cv2
 import numpy as np
 from PyQt5.QtCore import QMutex, QThread, QWaitCondition, pyqtSignal
 
-from Src.rapsodo.rapsodo_source import (REFERENCE_SIZE, ScreenChangeGate, device_index,
-                                        find_screen_rect, reference_frame, same_rect,
+from Src.rapsodo.rapsodo_source import (REFERENCE_SIZE, VELOCITY_UNITS,
+                                        ScreenChangeGate, ScreenReadings, device_index,
+                                        find_screen_rect, reference_frame, same_pitch, same_rect,
                                         screen_problem)
+from Src.rapsodo.RapsodoMetricsOCRV2.config import CM_PER_INCH, KPH_PER_MPH
+
+
+def in_metric(pitch, velocity_unit):
+    """The pitch ({field: value} as the screen shows it) in km/h and cm: the program's units
+    (the 2D tab, replay and compare show km/h)."""
+    if velocity_unit != "mph":
+        return dict(pitch)
+    pitch = dict(pitch)
+    if pitch.get("velocity_mph") is not None:
+        pitch["velocity_mph"] = round(pitch["velocity_mph"] * KPH_PER_MPH, 1)
+    for field in ("v_break_in", "h_break_in"):
+        if pitch.get(field) is not None:
+            pitch[field] = round(pitch[field] * CM_PER_INCH, 1)
+    return pitch
 
 
 WINDOW_NAME = "Tablet Capture"
@@ -110,6 +126,7 @@ class TabletImageCaptureThread(QThread):
         ocr_json_output=None,
         ocr_player="1",
         ocr_sample_every_n_frames=15,
+        velocity_unit="kph",
         parent=None,
     ):
         super().__init__(parent)
@@ -131,7 +148,10 @@ class TabletImageCaptureThread(QThread):
         self.ocr_json_output = ocr_json_output
         self.ocr_player = str(ocr_player)
         self.ocr_sample_every_n_frames = max(1, int(ocr_sample_every_n_frames))
-        self._last_ocr_signature = None
+        if velocity_unit not in VELOCITY_UNITS:
+            raise ValueError(f"velocity unit must be one of {VELOCITY_UNITS}, got {velocity_unit!r}")
+        self._velocity_unit = velocity_unit  # what the Rapsodo screen shows, see set_velocity_unit
+        self._gate_restart = False
 
         self._ocr_inited = False
         self._ocr_config = None
@@ -140,7 +160,20 @@ class TabletImageCaptureThread(QThread):
         self._ocr_process = None  # OcrProcess: the OCR runs in a process of its own
         self._ocr_lock = threading.Lock()
         self._ocr_job = None  # the thread waiting for the OCR process's answer
-        self._ocr_pending = None  # (screen, frame_index) to read once that answer is in
+        self._ocr_pending = None  # (screen, frame_index, screen_number) to read after that
+        # The screen being read until its readings agree on a pitch (ScreenReadings), and its
+        # number: a reading of an earlier screen, which changed while it was read, is dropped.
+        self._readings = None
+        self._screen_number = 0
+        self._more_wanted = False  # the capture loop sends the next settled sample to read
+        self._recorded = []  # the pitches written in this session ({field: value}, km/h)
+        # (screen number, entry id, index in _recorded) of the last pitch written.
+        self._last_written = None
+        # A unit change while the screen still shows the pitch just written (in the wrong unit):
+        # that entry, corrected by the first screen read after the change (see _feed_gate).
+        self._unit_fix = None
+        self._replace = None  # (screen number, entry) the pitch read from that screen replaces
+        self._first_after_restart = False  # capture thread: the gate was just reset
 
         self._source = None
         self._source_name = None  # the device's name: its index is looked up again on reopening
@@ -187,6 +220,27 @@ class TabletImageCaptureThread(QThread):
             return True
         finally:
             self._mutex.unlock()
+
+    def set_velocity_unit(self, unit):
+        """The velocity unit the Rapsodo screen shows ("kph" or "mph"); safe while running.
+        The screen is read in it and the numbers given in km/h (see in_metric)."""
+        if unit not in VELOCITY_UNITS:
+            raise ValueError(f"velocity unit must be one of {VELOCITY_UNITS}, got {unit!r}")
+        with self._ocr_lock:
+            if unit == self._velocity_unit:
+                return
+            self._velocity_unit = unit
+            # The pitch written from the screen shown now was in the other unit: the screen,
+            # read again in this unit, replaces it instead of being written as a new pitch.
+            last = self._last_written
+            if last is not None and last[0] == self._screen_number:
+                self._unit_fix = last
+            # Readings taken (or being taken) in the other unit are dropped, and the gate starts
+            # over: the screen shown now is read again, in this unit.
+            self._readings = None
+            self._screen_number += 1
+            self._more_wanted = False
+            self._gate_restart = True
 
     def configure_source(self, source, roi, capture_every_n_frames=15, width=1920, height=1080,
                          device_name=None):
@@ -337,6 +391,7 @@ class TabletImageCaptureThread(QThread):
                 self._read_failures = 0
                 if self._gate is not None:
                     self._gate.reset()
+                self._forget_screen()
 
             if not has_queued_frame:
                 if not running:
@@ -381,8 +436,8 @@ class TabletImageCaptureThread(QThread):
                 if not auto_rois:
                     continue
                 self._process_capture_frame(screen, auto_rois, source_frame_index, process_ocr=False)
-                if self._ocr_inited and self._gate is not None and self._gate.update(screen):
-                    self._request_ocr(screen, source_frame_index)  # new numbers, settled
+                if self._ocr_inited and self._gate is not None:
+                    self._feed_gate(screen, source_frame_index)
                 continue
 
             self._process_capture_frame(frame, rois, frame_index, process_ocr=True)
@@ -517,7 +572,9 @@ class TabletImageCaptureThread(QThread):
             self._session_manager = SessionManager()
             session_id = self._session_manager.start_session("pitching", self.ocr_player, json_path=str(output_json))
 
-            self._writer = DataWriter(str(output_json), "pitching", session_id)
+            # The numbers are written in km/h and cm (in_metric), whatever the screen shows.
+            self._writer = DataWriter(str(output_json), "pitching", session_id,
+                                      velocity_source_unit="kph", break_source_unit="cm")
             self._writer.set_player(self.ocr_player)
             self._gate = ScreenChangeGate(list(ocr_config.PITCHING_ROI.values()))
             self._ocr_status = ""
@@ -549,25 +606,54 @@ class TabletImageCaptureThread(QThread):
         self._ocr_process = None
         self._ocr_inited = False
 
+    def _feed_gate(self, screen, frame_index):
+        """One settled sample of the screen: read it when it shows new numbers, or again when
+        the readings of the screen shown so far do not agree yet."""
+        with self._ocr_lock:
+            restart, self._gate_restart = self._gate_restart, False
+        if restart:
+            self._gate.reset()
+            self._first_after_restart = True
+        if self._gate.update(screen):
+            first, self._first_after_restart = self._first_after_restart, False
+            self._forget_screen()  # new numbers: a new screen to read
+            with self._ocr_lock:
+                # The first screen read after a unit change is the one shown at the change.
+                fix, self._unit_fix = self._unit_fix, None
+                self._replace = (self._screen_number, fix) if first and fix else None
+            self._request_ocr(screen, frame_index)
+        elif self._gate.settled:
+            with self._ocr_lock:
+                again, self._more_wanted = self._more_wanted, False
+            if again:
+                self._request_ocr(screen, frame_index)
+
+    def _forget_screen(self):
+        """The screen changed: the readings of the last one (also one being taken) are dropped."""
+        with self._ocr_lock:
+            self._screen_number += 1
+            self._readings = None
+            self._more_wanted = False
+
     def _request_ocr(self, screen, frame_index):
         """Read this screen in the OCR process while the capture goes on. During a read only the
         newest screen waits for its turn."""
         with self._ocr_lock:
+            request = (screen, frame_index, self._screen_number)
             if self._ocr_job is not None:
-                self._ocr_pending = (screen, frame_index)
+                self._ocr_pending = request
                 return
-            self._ocr_job = threading.Thread(target=self._run_ocr_jobs, args=(screen, frame_index),
-                                             daemon=True)
+            self._ocr_job = threading.Thread(target=self._run_ocr_jobs, args=request, daemon=True)
             self._ocr_job.start()
 
-    def _run_ocr_jobs(self, screen, frame_index):
+    def _run_ocr_jobs(self, screen, frame_index, screen_number):
         while True:
-            self._process_ocr_frame(screen, frame_index)
+            self._process_ocr_frame(screen, frame_index, screen_number)
             with self._ocr_lock:
                 if self._ocr_pending is None or not self._running:
                     self._ocr_job = None
                     return
-                (screen, frame_index), self._ocr_pending = self._ocr_pending, None
+                (screen, frame_index, screen_number), self._ocr_pending = self._ocr_pending, None
 
     def _build_ocr_base(self, frame):
         return cv2.resize(
@@ -615,38 +701,56 @@ class TabletImageCaptureThread(QThread):
             pass
         self._source_cap = None
 
-    def _process_ocr_frame(self, frame, frame_index):
+    def _process_ocr_frame(self, frame, frame_index, screen_number):
+        """Read one sample of the screen; once the screen's readings agree on a pitch that was
+        not written yet, write it and hand it to the 2D tab."""
         try:
+            with self._ocr_lock:
+                unit = self._velocity_unit
             screen_crop = self._build_ocr_base(frame)
-            metrics = self._ocr_process.read(screen_crop, frame_index=frame_index)
-            if metrics is None:
-                return
-
-            signature = (
-                metrics.velocity_mph,
-                metrics.total_spin_rpm,
-                metrics.spin_direction,
-                metrics.spin_efficiency_pct,
-                metrics.v_break_in,
-                metrics.h_break_in,
-            )
-            if all(v is None for v in signature):
-                return
-            if self._last_ocr_signature == signature:
-                return
-
-            entry_id = self._writer.write_entry(self._session_manager.current_player, metrics)
-            self._last_ocr_signature = signature
-
+            metrics = self._ocr_process.read(screen_crop, frame_index=frame_index, velocity_unit=unit)
+            with self._ocr_lock:
+                if screen_number != self._screen_number or unit != self._velocity_unit:
+                    return  # the screen (or its unit) changed while it was read
+                if self._readings is None:
+                    self._readings = ScreenReadings()
+                self._readings.add(metrics)
+                if not self._readings.done:
+                    self._more_wanted = True  # read the next settled sample too
+                    return
+                pitch, self._readings = self._readings.pitch(), None
+            if pitch is None:
+                return  # no velocity read twice alike: a screen being redrawn, no pitch
+            pitch = in_metric(pitch, unit)
+            with self._ocr_lock:
+                replace = None
+                if self._replace is not None and self._replace[0] == screen_number:
+                    replace, self._replace = self._replace[1], None
+            from Src.rapsodo.RapsodoMetricsOCRV2.modes.pitching import PitchMetrics
+            player = self._session_manager.current_player
+            if replace is not None:
+                # The same screen read again in the right unit: correct its entry.
+                _, entry_id, index = replace
+                self._recorded[index] = pitch
+                entry_id = self._writer.replace_entry(entry_id, player, PitchMetrics(**pitch))
+            else:
+                # Rapsodo shows an earlier pitch again when it is tapped in its list.
+                if any(same_pitch(pitch, earlier) for earlier in self._recorded):
+                    return
+                index = len(self._recorded)
+                self._recorded.append(pitch)
+                entry_id = self._writer.write_entry(player, PitchMetrics(**pitch))
+            with self._ocr_lock:
+                self._last_written = (screen_number, entry_id, index)
             payload = {
                 "entry_id": entry_id,
                 "frame_index": frame_index,
-                "velocity_mph": metrics.velocity_mph,
-                "total_spin_rpm": metrics.total_spin_rpm,
-                "spin_direction": metrics.spin_direction,
-                "spin_efficiency_pct": metrics.spin_efficiency_pct,
-                "vB": metrics.v_break_in,
-                "hB": metrics.h_break_in,
+                "velocity_mph": pitch["velocity_mph"],  # km/h, as the 2D tab shows it
+                "total_spin_rpm": pitch["total_spin_rpm"],
+                "spin_direction": pitch["spin_direction"],
+                "spin_efficiency_pct": pitch["spin_efficiency_pct"],
+                "vB": pitch["v_break_in"],
+                "hB": pitch["h_break_in"],
             }
             self.ocr_data_ready.emit(payload)
         except Exception as exc:

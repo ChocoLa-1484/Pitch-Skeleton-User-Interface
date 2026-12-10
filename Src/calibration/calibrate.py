@@ -52,6 +52,7 @@ from types import SimpleNamespace
 from Src.UI_Control.widgets.camera_tuning import CameraTuningPage
 
 from Src.calibration import calib_store
+from Src.cameras.pitch_profiles import profile_serials
 from Src.calibration.board_defaults import WIZARD_PATTERN, WIZARD_SQUARE_MM
 from Src.calibration.calibration_workflow import (
     MIN_PAIRS, estimate_wand_fundamental, match_image_pairs,
@@ -242,6 +243,7 @@ class CalibrationWindow(QMainWindow):
         self.after_capture = None
         self.last_capture_time = None
         self.tune_capture = None
+        self.hand = calib_store.session_hand()  # 右投／左投：選哪一手的正面、側面相機
         self.tabs = QTabWidget()
         self.setCentralWidget(self.tabs)
         central = QWidget()
@@ -290,8 +292,56 @@ class CalibrationWindow(QMainWindow):
         self.tuning = CameraTuningPage(self._tuning_cameras, self._tuning_frames, opener=opener,
                                        fps=self._tuning_fps,
                                        idle_text="按「連接相機」連接正面與側面相機（序號依「校正流程」的設定）。")
+        # 右投／左投 beside 「連接相機」, the same choice as on the setup page.
+        self.tuning_hand = self._hand_combo()
+        self.tuning.add_header_widget(self.tuning_hand)
         self.tabs.addTab(self.tuning, "相機參數")
         self.tabs.currentChanged.connect(self._tab_changed)
+
+    def _hand_combo(self):
+        combo = QComboBox()
+        combo.addItem("右投", "right")
+        combo.addItem("左投", "left")
+        combo.setCurrentIndex(combo.findData(self.hand))
+        combo.setToolTip("選這一手的正面 CF、側面 CS 相機（主程式「場地與左右投相機」設定的序號）。")
+        combo.currentIndexChanged.connect(lambda _, box=combo: self.set_hand(box.currentData()))
+        return combo
+
+    def set_hand(self, hand):
+        """右投／左投（設定頁或「相機參數」）：填入這一手的正面、側面序號；「相機參數」已連接時
+        改連這一手的相機。開始校正後序號固定，不再更換。"""
+        if hand not in ("right", "left"):
+            return
+        if self.state != "setup" and hand != self.hand:
+            self.log("校正進行中，正面、側面相機已固定；取消或完成這次校正後再換手別。")
+            hand = self.hand
+        self.hand = hand
+        for combo in (getattr(self, "setup_hand", None), getattr(self, "tuning_hand", None)):
+            if combo is not None and combo.currentData() != hand:
+                combo.blockSignals(True)
+                combo.setCurrentIndex(combo.findData(hand))
+                combo.blockSignals(False)
+        if self.state != "setup":
+            return
+        name = "左投" if hand == "left" else "右投"
+        try:
+            serials = profile_serials(hand)
+        except (ValueError, OSError) as exc:
+            self.log(str(exc))
+            return
+        if not serials:
+            self.log("此場地尚未設定{}的正面／側面相機序號，請自行選擇。".format(name))
+            return
+        for combo, sn in zip((self.front_combo, self.side_combo), serials):
+            combo.setCurrentText(str(sn))
+        self.log("{}相機：正面 SN{}、側面 SN{}".format(name, *serials))
+        if self.tune_capture is not None:
+            self.stop_tuning_capture()
+            error = self._set_tuning_open(True)
+            self.tuning.sync()
+            self.tuning.refresh()
+            if error:
+                self.tuning.say(error)
 
     def _tuning_worker(self):
         # During the photo step the wizard's own pair is adjusted; otherwise the page's pair.
@@ -390,6 +440,8 @@ class CalibrationWindow(QMainWindow):
             combo.setEditable(True)
             combo.setMinimumWidth(150)
             combo.setToolTip("下拉選單先列出目前連接的相機，其次是已有內參的序號；也可以直接輸入。")
+        self.setup_hand = self._hand_combo()
+        form.addRow("投球手別", self.setup_hand)
         form.addRow("正面 CF 序號", self.front_combo)
         form.addRow("側面 CS 序號", self.side_combo)
         self.scan_button = QPushButton("偵測相機")
@@ -532,9 +584,18 @@ class CalibrationWindow(QMainWindow):
         self.scan_status.setText(message)
         self.log(message)
 
+        # The hand shown (投球手別) comes with its own pair: the venue's front and side cameras
+        # for that hand, before camera_roles.json.
+        try:
+            hand_pair = profile_serials(self.hand)
+        except (ValueError, OSError):
+            hand_pair = None
+        if hand_pair:
+            serials.update(str(sn) for sn in hand_pair)
+        preferred = [str(sn) for sn in hand_pair] if hand_pair else saved
         # Connected devices come first; stored serials remain available for imports.
         choices = connected + sorted(serials.difference(connected))
-        selected = [combo.currentText().strip() or (saved[i] if saved else "")
+        selected = [combo.currentText().strip() or (preferred[i] if preferred else "")
                     for i, combo in enumerate((self.front_combo, self.side_combo))]
         if connected and not self.reuse.isChecked():
             # A fresh capture must not default to a disconnected, historical rig.
@@ -547,6 +608,12 @@ class CalibrationWindow(QMainWindow):
         for i in range(len(selected)):
             if not selected[i]:
                 selected[i] = next((sn for sn in defaults if sn not in selected), "")
+        if hand_pair and connected:
+            name = "左投" if self.hand == "left" else "右投"
+            missing = [sn for sn in preferred if sn not in connected]
+            if missing:
+                self.log("{}相機 SN{} 沒有連接，請確認正面、側面序號。".format(
+                    name, "、SN".join(missing)))
         for i, combo in enumerate((self.front_combo, self.side_combo)):
             combo.clear()
             combo.addItems(choices)

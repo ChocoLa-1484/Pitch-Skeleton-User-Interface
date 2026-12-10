@@ -84,22 +84,45 @@ def pick_device(devices, remembered=None):
     return None
 
 
-def load_source():
-    """The device name chosen in the 2D tab ("" = none), or None if never chosen."""
+def _load_settings():
     try:
         data = json.loads(SOURCE_FILE.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return None
-    device = data.get("device") if isinstance(data, dict) else None
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _save_settings(**changes):
+    data = _load_settings()
+    data.update(changes)
+    SOURCE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    temporary = SOURCE_FILE.with_suffix(".tmp")
+    temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    temporary.replace(SOURCE_FILE)
+
+
+def load_source():
+    """The device name chosen in the 2D tab ("" = none), or None if never chosen."""
+    device = _load_settings().get("device")
     return device if isinstance(device, str) else None
 
 
 def save_source(name):
-    SOURCE_FILE.parent.mkdir(parents=True, exist_ok=True)
-    temporary = SOURCE_FILE.with_suffix(".tmp")
-    temporary.write_text(json.dumps({"device": name or ""}, ensure_ascii=False, indent=2),
-                         encoding="utf-8")
-    temporary.replace(SOURCE_FILE)
+    _save_settings(device=name or "")
+
+
+# The velocity unit the Rapsodo iPad shows, chosen in the 2D tab: the OCR reads the screen in it
+# (its label cannot be read reliably off the captured screen: EasyOCR reads "MPH" as "KPH").
+VELOCITY_UNITS = ("kph", "mph")
+
+
+def load_velocity_unit():
+    unit = _load_settings().get("velocity_unit")
+    return unit if unit in VELOCITY_UNITS else "kph"
+
+
+def save_velocity_unit(unit):
+    _save_settings(velocity_unit=unit)
 
 
 def find_screen_rect(frame, dark=24, min_fraction=0.08, min_fill=0.5, work_width=960):
@@ -195,6 +218,9 @@ class ScreenChangeGate:
         self._previous = None
         self._read = None
         self._still = 0
+        # The screen holds still and still shows the numbers last read: another reading of the
+        # same screen can be taken now (see ScreenReadings).
+        self.settled = False
 
     def _signature(self, screen):
         gray = screen if screen.ndim == 2 else cv2.cvtColor(screen, cv2.COLOR_BGR2GRAY)
@@ -218,9 +244,79 @@ class ScreenChangeGate:
                   and self._difference(signature, self._previous) > self.moving)
         self._previous = signature
         self._still = 0 if moving else self._still + 1
+        self.settled = False
         if self._still < self.still_samples:
             return False
         if self._read is not None and self._difference(signature, self._read) <= self.changed:
+            self.settled = True
             return False
         self._read = signature
+        self.settled = True
         return True
+
+
+PITCH_FIELDS = ("velocity_mph", "total_spin_rpm", "spin_direction", "spin_efficiency_pct",
+                "v_break_in", "h_break_in")
+
+
+class ScreenReadings:
+    """The OCR readings of one Rapsodo screen, until they agree on its pitch.
+
+    One reading can be wrong: a screen still being drawn or faded over, a captured frame the OCR
+    misreads. Every pitch on the screen shows its velocity; a screen counts as a pitch once
+    `agree` readings give it the same velocity, after at most `most` readings (otherwise it is
+    no pitch). Each other field takes the value read most often; a value read once counts unless
+    another reading of the screen read that field differently (then it stays empty)."""
+
+    def __init__(self, agree=2, most=3):
+        self.agree = agree
+        self.most = most
+        self.readings = []
+
+    def add(self, metrics):
+        """One more reading (None: nothing read)."""
+        self.readings.append(metrics)
+
+    @property
+    def done(self):
+        return self._agreed_velocity() is not None or len(self.readings) >= self.most
+
+    def _values(self, field):
+        values = {}
+        for metrics in self.readings:
+            value = getattr(metrics, field, None) if metrics is not None else None
+            if value is not None:
+                values[value] = values.get(value, 0) + 1
+        return values
+
+    def _agreed_velocity(self):
+        values = self._values("velocity_mph")
+        best = max(values, key=values.get) if values else None
+        return best if best is not None and values[best] >= self.agree else None
+
+    def pitch(self):
+        """{field: value} of the screen's pitch, or None if the readings did not agree on one."""
+        if self._agreed_velocity() is None:
+            return None
+        pitch = {}
+        for field in PITCH_FIELDS:
+            values = self._values(field)
+            if not values:
+                pitch[field] = None
+                continue
+            best = max(values, key=values.get)
+            ties = [value for value, count in values.items() if count == values[best]]
+            pitch[field] = best if len(ties) == 1 and (values[best] >= 2 or len(values) == 1) else None
+        return pitch
+
+
+def same_pitch(a, b):
+    """Whether two pitches ({field: value}) are the same one: the same velocity, another field
+    read on both and equal, and no field that both have differs. Rapsodo shows an earlier pitch
+    again when the operator taps it in its list: that is not a new pitch. The velocity alone
+    (0.1 km/h steps) often repeats in a session, so it is not enough to call two pitches one."""
+    if a.get("velocity_mph") is None or a.get("velocity_mph") != b.get("velocity_mph"):
+        return False
+    both = [field for field in PITCH_FIELDS[1:]
+            if a.get(field) is not None and b.get(field) is not None]
+    return bool(both) and all(a[field] == b[field] for field in both)

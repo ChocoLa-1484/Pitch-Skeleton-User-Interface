@@ -205,7 +205,13 @@ class CalibrationCenter(QMainWindow):
         self.date_edit = QDateEdit()
         self.date_edit.setCalendarPopup(True)
         self.date_edit.setDisplayFormat('yyyy/MM/dd')
-        for label, widget in (('場地', self.venue_combo), ('日期', self.date_edit)):
+        # The pitching hand decides which cameras are front and side (pitch camera profiles).
+        self.hand_combo = QComboBox()
+        self.hand_combo.addItem('右投', 'right')
+        self.hand_combo.addItem('左投', 'left')
+        self.hand_combo.setToolTip('正面 CF／側面 CS 用這一手的相機序號；與主程式的投球手別共用。')
+        for label, widget in (('場地', self.venue_combo), ('日期', self.date_edit),
+                              ('投球手別', self.hand_combo)):
             name = QLabel(label)
             name.setObjectName('section')
             row.addWidget(name)
@@ -214,8 +220,9 @@ class CalibrationCenter(QMainWindow):
         # Shared with the main program (active_venue.json, calibration_session.json).
         self.venue_combo.currentIndexChanged.connect(self._choice_changed)
         self.date_edit.dateChanged.connect(self._choice_changed)
-        hint = QLabel('場地與日期和主程式「相機設定 → 場地與左右投相機」共用，任一邊修改都會同步。'
-                      '正面 CF／側面 CS 序號依主程式目前的手別。')
+        self.hand_combo.currentIndexChanged.connect(self._choice_changed)
+        hint = QLabel('場地、日期、投球手別和主程式「相機設定 → 場地與左右投相機」共用，任一邊修改都會同步。'
+                      '正面 CF／側面 CS 序號依這裡的投球手別。')
         hint.setObjectName('savepath')
         hint.setWordWrap(True)
         layout.addWidget(hint)
@@ -234,9 +241,9 @@ class CalibrationCenter(QMainWindow):
         problem = ''
         try:
             calib_store.save_active_venue(code)
-            calib_store.save_main_session(date=date)
+            calib_store.save_main_session(date=date, hand=self.hand_combo.currentData())
         except (OSError, ValueError) as exc:
-            problem = f'無法儲存場地或日期：{exc}'
+            problem = f'無法儲存場地、日期或手別：{exc}'
         self.reload_session()
         if problem:
             self._session_note = problem
@@ -245,18 +252,21 @@ class CalibrationCenter(QMainWindow):
     def _show_main_choice(self, main):
         code = calib_store.load_active_venue() or VENUE_CODES[DEFAULT_VENUE]
         index = self.venue_combo.findData(code)
-        for widget in (self.venue_combo, self.date_edit):
+        widgets = (self.venue_combo, self.date_edit, self.hand_combo)
+        for widget in widgets:
             widget.blockSignals(True)
         if index < 0:  # a venue folder not in the list
             self.venue_combo.addItem(code, code)
             index = self.venue_combo.count() - 1
         self.venue_combo.setCurrentIndex(index)
         self.date_edit.setDate(QDate.fromString(main['date'], 'yyyyMMdd'))
-        for widget in (self.venue_combo, self.date_edit):
+        self.hand_combo.setCurrentIndex(self.hand_combo.findData(main['hand']))
+        for widget in widgets:
             widget.blockSignals(False)
 
     def reload_session(self):
-        """The chosen venue and date, and the CF/CS serials of the main program's pitching hand."""
+        """The chosen venue, date and pitching hand (shared with the main program), and that
+        hand's CF/CS serials."""
         main = calib_store.load_main_session()
         self._show_main_choice(main)
         code = self.venue_combo.currentData()
@@ -271,6 +281,7 @@ class CalibrationCenter(QMainWindow):
         except (ValueError, OSError) as exc:
             problem = f'相機配置讀取失敗：{exc}'
         self._session = (code, date, front, side)
+        self._hand = main['hand']
         self._session_note = problem
         self._update_save_path()
 
@@ -312,9 +323,11 @@ class CalibrationCenter(QMainWindow):
         if problem:
             self.save_path.setText('⚠ ' + problem)
             return
-        _, date, _, _ = self.session()
+        _, date, front, side = self.session()
         base = self.session_dir()
-        self.save_path.setText(f'存檔位置：{base}\n'
+        hand = '左投' if getattr(self, '_hand', 'right') == 'left' else '右投'
+        self.save_path.setText(f'{hand}相機：正面 CF {front or "未設定"}、側面 CS {side or "未設定"}\n'
+                               f'存檔位置：{base}\n'
                                f'內參 → Intrinsics/Intrinsic_{date}/　'
                                f'外參 → chessboard、wood_frame、two_rods/{self.session_label()}/，'
                                f'F 矩陣 → extrinsic/')
@@ -323,7 +336,8 @@ class CalibrationCenter(QMainWindow):
         """傳給校正工具的環境變數；空白的序號不傳。"""
         code, date, front, side = self.session()
         values = {calib_store.ENV_VENUE: code, calib_store.ENV_DATE: date,
-                  calib_store.ENV_FRONT: front, calib_store.ENV_SIDE: side}
+                  calib_store.ENV_FRONT: front, calib_store.ENV_SIDE: side,
+                  calib_store.ENV_HAND: getattr(self, '_hand', 'right')}
         env = QProcessEnvironment.systemEnvironment()
         for name, value in values.items():
             env.remove(name)

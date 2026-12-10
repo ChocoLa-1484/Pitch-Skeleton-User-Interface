@@ -69,6 +69,124 @@ def _is_dash_field(crop_bgr: np.ndarray) -> bool:
     return dark_ratio < _DASH_DARK_PIXEL_THRESHOLD
 
 
+def _clean_field(crop_bgr: np.ndarray) -> np.ndarray:
+    """The field crop with only its number left (see _isolate_number)."""
+    return _isolate_number(crop_bgr)[0]
+
+
+def _isolate_number(crop_bgr: np.ndarray) -> tuple[np.ndarray, bool]:
+    """
+    (the field crop with only its number left, whether the field's edge cuts
+    the number). Every mark but the number is painted over with the
+    background colour.
+
+    A number touching the crop's edge is cut off: the field rectangle sits
+    off the screen's number (another iPad or capture card framing it a
+    little differently). Read anyway, what is left of it reads as another
+    number (95.2 cut at the top: EasyOCR 49.2 / 93.2).
+
+    The field rectangles also take in the unit written upright beside the
+    number (MPH / RPM / %) and, at their top, the bottom of the label above
+    it (VELOCITY ...). Read on a captured screen, EasyOCR takes the upright
+    unit for one or two trailing 1s ("75.11", "7511", "75.411"), and a
+    label stroke can come out as a leading 1.
+
+    The number is found as its digits: the tallest dark mark and every mark
+    with about the same top and bottom. Everything outside their box (and a
+    small margin) is painted over: also the faint grey of the small marks,
+    which a threshold does not pick up but EasyOCR still reads. A crop with
+    no mark tall enough to be a digit is returned unchanged.
+    """
+    if crop_bgr.size == 0:
+        return crop_bgr, False
+    gray = (
+        cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY)
+        if crop_bgr.ndim == 3
+        else crop_bgr
+    )
+    _, dark = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+    count, _, stats, _ = cv2.connectedComponentsWithStats(dark, connectivity=8)
+    if count <= 1 or not (dark == 0).any():
+        return crop_bgr, False
+    left = stats[1:, cv2.CC_STAT_LEFT]
+    top = stats[1:, cv2.CC_STAT_TOP]
+    right = left + stats[1:, cv2.CC_STAT_WIDTH]
+    bottom = top + stats[1:, cv2.CC_STAT_HEIGHT]
+    tallest = int(np.argmax(stats[1:, cv2.CC_STAT_HEIGHT]))
+    digit_top, digit_bottom = int(top[tallest]), int(bottom[tallest])
+    size = digit_bottom - digit_top
+    height, width = gray.shape[:2]
+    if size < 0.25 * height:
+        return crop_bgr, False
+    tolerance = 0.15 * size
+    digits = (np.abs(top - digit_top) <= tolerance) & (np.abs(bottom - digit_bottom) <= tolerance)
+    cut = bool(
+        left[digits].min() <= 0 or right[digits].max() >= width
+        or top[digits].min() <= 0 or bottom[digits].max() >= height
+    )
+    margin = max(2, int(round(0.06 * size)))
+    x1 = max(0, int(left[digits].min()) - margin)
+    x2 = min(width, int(right[digits].max()) + margin)
+    y1 = max(0, int(top[digits].min()) - margin)
+    y2 = min(height, int(bottom[digits].max()) + margin)
+    cleaned = np.empty_like(crop_bgr)
+    cleaned[...] = np.median(crop_bgr[dark == 0], axis=0).astype(crop_bgr.dtype)
+    cleaned[y1:y2, x1:x2] = crop_bgr[y1:y2, x1:x2]
+    return cleaned, cut
+
+
+def _upright(crop_bgr: np.ndarray, stretch: float = 1.0) -> np.ndarray:
+    """
+    The field crop for Tesseract: widened by `stretch` (back to the screen's
+    real proportions) and its italic digits sheared upright.
+
+    Tesseract reads the condensed italic Rapsodo digits badly: on a captured
+    screen 95.2 came out as 99.0 / 99.2 / 9.2 and 1848 as 1840. Upright and
+    at their real width it read them right. The slant is measured on the
+    crop (the shear giving the sharpest column profile), so it holds
+    whatever the iPad and capture card.
+    """
+    if crop_bgr.size == 0:
+        return crop_bgr
+    if abs(stretch - 1.0) > 0.02:
+        crop_bgr = cv2.resize(
+            crop_bgr,
+            (max(1, int(round(crop_bgr.shape[1] * stretch))), crop_bgr.shape[0]),
+            interpolation=cv2.INTER_CUBIC,
+        )
+    gray = (
+        cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY)
+        if crop_bgr.ndim == 3
+        else crop_bgr
+    )
+    _, dark = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+    height, width = dark.shape
+    if not (dark == 0).any() or not dark.any():
+        return crop_bgr
+    best_shear, best_sharpness = 0.0, -1.0
+    for shear in np.arange(0.0, 0.36, 0.01):
+        sheared = cv2.warpAffine(
+            dark, np.float32([[1, shear, -shear * height / 2], [0, 1, 0]]), (width, height)
+        )
+        profile = sheared.sum(axis=0, dtype=np.float64)
+        sharpness = float(np.dot(profile, profile))
+        if sharpness > best_sharpness:
+            best_shear, best_sharpness = float(shear), sharpness
+    if best_shear == 0.0:
+        return crop_bgr
+    background = np.median(crop_bgr[dark == 0], axis=0)
+    fill = tuple(float(v) for v in np.atleast_1d(background))
+    pad = int(np.ceil(best_shear * height / 2)) + 2
+    padded = cv2.copyMakeBorder(crop_bgr, 0, 0, pad, pad, cv2.BORDER_CONSTANT, value=fill)
+    return cv2.warpAffine(
+        padded,
+        np.float32([[1, best_shear, -best_shear * height / 2], [0, 1, 0]]),
+        (width + 2 * pad, height),
+        borderMode=cv2.BORDER_CONSTANT,
+        borderValue=fill,
+    )
+
+
 class PitchingOCRReader(BaseOCRReader):
     """
     Extract the four pitching metrics from a perspective-corrected screen
@@ -119,6 +237,11 @@ class PitchingOCRReader(BaseOCRReader):
 
     # Pre-compiled regex for clock-format validation.
     _CLOCK_RE = re.compile(config.PITCHING_CLOCK_REGEX)
+
+    # PITCHING_ROI was measured on 16:9 frames. A screen crop of another
+    # shape is that frame squeezed (the capture thread reads a 1200×900
+    # copy): Tesseract gets its fields widened back by this much.
+    _REFERENCE_ASPECT: float = 16 / 9
 
     def __init__(
         self,
@@ -291,10 +414,22 @@ class PitchingOCRReader(BaseOCRReader):
                 field_name, frame_index,
             )
             return None
+        # V/H keep their 'V:' / 'H:' text: _read_easyocr finds the number by it.
+        tess_crop = crop
+        if field_name not in ("v_break_in", "h_break_in"):
+            crop, cut = _isolate_number(crop)
+            if cut:
+                logger.debug(
+                    "%s: the field's edge cuts the number (frame %d) — field → null",
+                    field_name, frame_index,
+                )
+                return None
+            height, width = screen_crop.shape[:2]
+            tess_crop = _upright(crop, self._REFERENCE_ASPECT * height / width)
 
         # ── Track 1: Tesseract (binarised pipeline) ──────────────────
         tess_val = self._read_field(
-            screen_crop, self.ROI_DEFINITIONS[field_name], frame_index
+            screen_crop, self.ROI_DEFINITIONS[field_name], frame_index, crop=tess_crop
         )
 
         # ── Track 2: EasyOCR (grayscale pipeline) ────────────────────
@@ -337,17 +472,18 @@ class PitchingOCRReader(BaseOCRReader):
                     field_name, tess_val, easy_val,
                 )
                 return tess_val
-            else:
-                # Engines disagree — trust EasyOCR (Fix 13).
-                # Diagnostic evidence: Tesseract's italic-bold failure
-                # modes (leading-digit eat, 8↔6) cause every observed
-                # disagreement; EasyOCR (CNN) is immune to these.
-                logger.info(
-                    "%s CROSS-VALIDATION DISAGREE (frame %d): "
-                    "tess=%.1f easy=%.1f → trust EasyOCR",
-                    field_name, frame_index, tess_val, easy_val,
-                )
-                return easy_val
+            # Engines disagree → null. Fix 13 trusted EasyOCR here, because
+            # every disagreement on the GT video was a Tesseract misread
+            # of the italic digits. Tesseract now reads them upright
+            # (_upright), and on a captured screen EasyOCR was the one
+            # wrong (spin efficiency 95.2 → 49.2 / 93.2, Tesseract 95.2):
+            # an honest null beats a silent wrong value.
+            logger.info(
+                "%s CROSS-VALIDATION DISAGREE (frame %d): "
+                "tess=%.1f easy=%.1f → null",
+                field_name, frame_index, tess_val, easy_val,
+            )
+            return None
 
         if tess_val is not None and easy_val is None:
             # EasyOCR failed but Tesseract has a value. Since Tesseract
@@ -368,6 +504,53 @@ class PitchingOCRReader(BaseOCRReader):
             return easy_val
 
         # Both null
+        return None
+
+    # How each numeric field is written on the screen. velocity and spin
+    # efficiency always show exactly one decimal: "75." is not 75.0 but a
+    # misread, and digits alone are the number with its dot lost (EasyOCR
+    # often misses the dot squeezed between the italic digits: "751").
+    _ONE_DECIMAL_RE = re.compile(r"^\d{1,3}\.\d$")
+    _DOT_LOST_RE = re.compile(r"^\d{2,4}$")
+    _SPIN_RE = re.compile(r"^\d{4,5}$")
+    _BREAK_RE = re.compile(r"-?\d+\.\d+")
+    # EasyOCR pieces less sure than this are specks, not digits ("95." "1" "2").
+    _EASYOCR_PIECE_MIN_CONF: float = 0.5
+
+    @classmethod
+    def _easyocr_texts(cls, results, field_name: str) -> list[tuple[str, float]]:
+        """(text, confidence) to parse from EasyOCR's detections: each one, and
+        for a field EasyOCR split into pieces ("75." "1", "95." "2") its sure
+        pieces joined left to right, as sure as the least sure of them."""
+        texts = [(det[1], det[2]) for det in results]
+        pieces = [det for det in results if det[2] >= cls._EASYOCR_PIECE_MIN_CONF]
+        if len(pieces) > 1 and field_name not in ("v_break_in", "h_break_in"):
+            pieces.sort(key=lambda det: min(point[0] for point in det[0]))
+            texts.append(("".join(det[1] for det in pieces), min(det[2] for det in pieces)))
+        return texts
+
+    @classmethod
+    def _parse_number(cls, text: str, field_name: str) -> float | None:
+        """The value of one EasyOCR text for this field, or None if the text is
+        not written the way the field shows its number."""
+        text = text.strip().replace(" ", "")
+        if field_name in ("v_break_in", "h_break_in"):
+            # 從 raw text (含 "V:", "H:", 引號 ' / ", "cm" 尾綴) 抽出數值。
+            # Fix 33 — EasyOCR 系統性把數字 0 讀成字母 O/o（V3 影片
+            # "41.0cm" → "41.Ocm"，regex 原本抓不到）。在 regex 前
+            # 先把 O/o 還原成 0，再抽取「-?\d+\.\d+」。
+            normalised = text.replace("O", "0").replace("o", "0")
+            m = cls._BREAK_RE.search(normalised)
+            return float(m.group()) if m else None
+        if field_name == "total_spin_rpm":
+            if not cls._SPIN_RE.match(text):
+                return None
+            # A 5-digit read has a trailing digit from the next line: keep 4.
+            return float(text[:4])
+        if cls._ONE_DECIMAL_RE.match(text):
+            return float(text)
+        if cls._DOT_LOST_RE.match(text):
+            return float(text[:-1] + "." + text[-1])
         return None
 
     def _read_easyocr(
@@ -422,33 +605,9 @@ class PitchingOCRReader(BaseOCRReader):
 
         # Parse all detections and collect in-range values
         valid_candidates: list[tuple[float, float]] = []  # (value, conf)
-        for det in results:
-            text, conf = det[1], det[2]
-
-            if field_name in ("v_break_in", "h_break_in"):
-                # 從 raw text (含 "V:", "H:", 引號 ' / ", "cm" 尾綴) 抽出數值。
-                # Fix 33 — EasyOCR 系統性把數字 0 讀成字母 O/o（V3 影片
-                # "41.0cm" → "41.Ocm"，regex 原本抓不到）。在 regex 前
-                # 先把 O/o 還原成 0，再抽取「-?\d+\.\d+」。
-                normalised = text.replace("O", "0").replace("o", "0")
-                m = re.search(r"-?\d+\.\d+", normalised)
-                if not m:
-                    continue
-                try:
-                    value = float(m.group())
-                except ValueError:
-                    continue
-            else:
-                try:
-                    value = float(text)
-                except ValueError:
-                    continue
-
-            # For total_spin_rpm, truncate 5-digit reads to 4 digits
-            if field_name == "total_spin_rpm" and value > 9999:
-                value = float(str(int(value))[:4])
-
-            if lo <= value <= hi:
+        for text, conf in self._easyocr_texts(results, field_name):
+            value = self._parse_number(text, field_name)
+            if value is not None and lo <= value <= hi:
                 valid_candidates.append((round(value, 1), conf))
 
         if not valid_candidates:

@@ -11,7 +11,8 @@ import PySpin
 
 from Src.common.file_utils import parse_yaml_config
 from Src.cameras.single_camera.single_camera_system import SingleCameraSystem
-from Src.cameras.settings import CameraSettings, choose_frame_rate
+from Src.cameras.settings import CameraSettings, choose_frame_rate, load_serial_settings
+from Src.calibration import calib_store
 
 class FlirCameraSystem(SingleCameraSystem):
     """
@@ -55,10 +56,17 @@ class FlirCameraSystem(SingleCameraSystem):
         """
         super().__init__()
         self.settings_lock = RLock()
+        # Times acquisition was restarted after a failed grab: the other camera's queued images
+        # are not restarted with it, so a pair taken after it may no longer be one moment.
+        self.restarts = 0
         self.config_yaml_path = config_yaml_path
         self.full_config = parse_yaml_config(config_yaml_path)
         if self.full_config is None:
             self.full_config = self._get_default_config()
+        # This camera's own exposure, gain, white balance and lens values, saved by the
+        # camera-parameter page, replace the role YAML's (shared by every camera in that role).
+        self.settings_path = calib_store.camera_settings_path(serial_number)
+        load_serial_settings(self.full_config, self.settings_path)
 
         # Get camera and nodemap
         self.system: PySpin.System = PySpin.System.GetInstance()
@@ -117,6 +125,7 @@ class FlirCameraSystem(SingleCameraSystem):
                 if self.cam.IsStreaming():
                     self.cam.EndAcquisition()
                     self.cam.BeginAcquisition()
+                    self.restarts += 1
                     logging.info('SN %s: Restarted acquisition after error', serial_number)
             except Exception as recovery_error:
                 logging.error('SN %s: Failed to recover: %s', serial_number, str(recovery_error))

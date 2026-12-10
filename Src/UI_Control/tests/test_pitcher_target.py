@@ -137,6 +137,18 @@ class PitcherInferenceTests(unittest.TestCase):
             self.assertTrue(self.estimator.person_df.empty)
             self.assertTrue(self.estimator.pre_person_df.empty)
 
+    def test_live_throwing_wrist_with_nobody_in_view(self):
+        # A pitching hand chosen while the camera is open sets the wrist to follow; frames
+        # without a pitcher used to raise KeyError on every frame.
+        self.estimator.setKptId(10)
+        pred = self.pose([400, 200, 600, 800])
+        with patch.object(self.estimator, 'processImage', side_effect=[(None, []), (pred, [1]), (None, [])]):
+            for _ in range(3):
+                self.estimator.detectKpt(self.image)
+        self.assertEqual(len(self.estimator.kpt_buffer), 1)
+        np.testing.assert_array_equal(self.estimator.kpt_buffer[0], [300, 300])
+        self.assertIsNone(self.estimator.getPersonDf(is_select=True, is_kpt=True))
+
     def test_video_dropout_preserves_history_but_has_no_current_pose(self):
         pred = self.pose([400, 200, 600, 800])
         with patch.object(self.estimator, 'processImage', side_effect=[(pred, [1]), (None, [])]):

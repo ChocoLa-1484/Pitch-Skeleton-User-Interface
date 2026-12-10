@@ -163,9 +163,10 @@ class BaseOCRReader:
         screen_crop: np.ndarray,
         roi: RelativeROI,
         frame_index: int = -1,
+        crop: np.ndarray | None = None,
     ) -> float | None:
         """Convenience wrapper — returns only the winner value."""
-        winner, _ = self._read_field_full(screen_crop, roi, frame_index)
+        winner, _ = self._read_field_full(screen_crop, roi, frame_index, crop)
         return winner
 
     def _read_field_full(
@@ -173,12 +174,14 @@ class BaseOCRReader:
         screen_crop: np.ndarray,
         roi: RelativeROI,
         frame_index: int = -1,
+        crop: np.ndarray | None = None,
     ) -> tuple[float | None, dict[float, int]]:
         """
         Extract a single numeric field from the screen crop.
 
         Pipeline:
-            1. Crop ROI using relative coordinates
+            1. Crop ROI using relative coordinates (or read `crop`: the field
+               already cut out, e.g. cleaned by the subclass)
             2. Convert to grayscale
             3. Upscale by OCR_UPSCALE_FACTOR with INTER_LANCZOS4
             4. Adaptive threshold binarisation (replaces contrast enhancement)
@@ -188,19 +191,22 @@ class BaseOCRReader:
         On complete failure (all attempts exhausted), saves the preprocessed
         crop to debug/{field}_{frame_index}.png for post-hoc diagnosis.
         """
-        h, w = screen_crop.shape[:2]
+        if crop is None:
+            h, w = screen_crop.shape[:2]
 
-        x1 = int(roi.x * w)
-        y1 = int(roi.y * h)
-        x2 = int((roi.x + roi.w) * w)
-        y2 = int((roi.y + roi.h) * h)
+            x1 = int(roi.x * w)
+            y1 = int(roi.y * h)
+            x2 = int((roi.x + roi.w) * w)
+            y2 = int((roi.y + roi.h) * h)
 
-        # Guard against degenerate crops
-        if x2 <= x1 or y2 <= y1:
-            logger.debug("Degenerate ROI crop: (%d,%d,%d,%d)", x1, y1, x2, y2)
-            return None
+            # Guard against degenerate crops
+            if x2 <= x1 or y2 <= y1:
+                logger.debug("Degenerate ROI crop: (%d,%d,%d,%d)", x1, y1, x2, y2)
+                return None, {}
 
-        crop = screen_crop[y1:y2, x1:x2]
+            crop = screen_crop[y1:y2, x1:x2]
+        if crop.size == 0:
+            return None, {}
 
         # Step 2 – grayscale
         if len(crop.shape) == 3:

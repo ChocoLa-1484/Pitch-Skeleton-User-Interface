@@ -46,33 +46,45 @@ def _read_exactly(stream, size):
     return b"".join(chunks)
 
 
+# The velocity unit Rapsodo shows → the break unit it shows with it (one units setting on the
+# iPad: metric km/h and cm, or mph and inches). The reader's ranges must fit the screen's unit:
+# read as km/h an mph screen let a misread 164.0 through and dropped a real 64.0.
+UNITS = {"kph": "cm", "mph": "in"}
+
+
 def make_reader():
+    """{velocity unit: PitchingOCRReader} for the screen's units (see UNITS)."""
     from Src.rapsodo.RapsodoMetricsOCRV2.modes.base_ocr_reader import tesseract_path, warm_up_easyocr
     from Src.rapsodo.RapsodoMetricsOCRV2.modes.pitching import PitchingOCRReader
 
     if tesseract_path() is None:
         raise RuntimeError("找不到 Tesseract（C:\\Program Files\\Tesseract-OCR），請執行 install.bat")
     warm_up_easyocr()  # first time: downloads the EasyOCR models (about 100 MB)
-    reader = PitchingOCRReader("kph", "cm")
-    reader.SAVE_FAILED_CROPS = False  # read live: no debug image per failed field
-    return reader
+    readers = {}
+    for velocity_unit, break_unit in UNITS.items():
+        reader = PitchingOCRReader(velocity_unit, break_unit)
+        reader.SAVE_FAILED_CROPS = False  # read live: no debug image per failed field
+        readers[velocity_unit] = reader
+    return readers
 
 
 def serve(requests, replies, make_reader=make_reader):
     """The OCR process: ("ready", None) or ("error", text) once loaded, then for each
-    (frame, frame_index) request ("ok", metrics) or ("error", text). Ends when requests end."""
+    (frame, frame_index, velocity_unit) request ("ok", metrics) or ("error", text). Ends when
+    requests end. make_reader gives {velocity unit: reader}, or one reader for every unit."""
     try:
-        reader = make_reader()
+        readers = make_reader()
     except Exception as exc:
         send(replies, ("error", str(exc)))
         return
     send(replies, ("ready", None))
     while True:
         try:
-            frame, frame_index = receive(requests)
+            frame, frame_index, velocity_unit = receive(requests)
         except EOFError:
             return
         try:
+            reader = readers[velocity_unit] if isinstance(readers, dict) else readers
             send(replies, ("ok", reader.read(frame, frame_index=frame_index)))
         except Exception as exc:
             send(replies, ("error", f"{type(exc).__name__}: {exc}"))
@@ -104,13 +116,14 @@ class OcrProcess:
             self.close()
             raise RuntimeError(value)
 
-    def read(self, frame, frame_index=-1):
-        """The PitchMetrics of this screen (SCREEN_WARP size); RuntimeError if not read."""
+    def read(self, frame, frame_index=-1, velocity_unit="kph"):
+        """The PitchMetrics of this screen (SCREEN_WARP size), in the units the screen shows
+        (velocity_unit, see UNITS); RuntimeError if not read."""
         process = self._process
         if process is None:
             raise RuntimeError("OCR 程式沒有在執行")
         try:
-            send(process.stdin, (frame, frame_index))
+            send(process.stdin, (frame, frame_index, velocity_unit))
         except (OSError, ValueError):  # ended, or closed meanwhile
             raise RuntimeError("OCR 程式意外結束") from None
         kind, value = self._receive(process)

@@ -773,9 +773,25 @@ class PitchReplayTests(unittest.TestCase):
         ui = self.tab.ui
         self.assertTrue(ui.spinBox.isVisibleTo(self.tab))  # 回放 is open
         self.assertFalse(self.tab.tabletSourceCombo.isVisibleTo(self.tab))
+        self.assertFalse(self.tab.tabletUnitCombo.isVisibleTo(self.tab))
         self.show_sidebar('即時')
         self.assertFalse(ui.spinBox.isVisibleTo(self.tab))
         self.assertTrue(self.tab.tabletSourceCombo.isVisibleTo(self.tab))
+        self.assertTrue(self.tab.tabletUnitCombo.isVisibleTo(self.tab))
+
+    def test_rapsodo_velocity_unit_menu(self):
+        combo = self.tab.tabletUnitCombo
+        self.assertEqual([combo.itemData(i) for i in range(combo.count())], ['kph', 'mph'])
+        thread = Mock()
+        thread.isRunning.return_value = True
+        self.tab.tablet_capture_thread = thread
+        try:
+            with patch.object(self.module, 'save_velocity_unit') as save:
+                self.tab._tablet_unit_chosen(1)  # mph: the screen in use is read in mph from now on
+            save.assert_called_once_with('mph')
+            thread.set_velocity_unit.assert_called_once_with('mph')
+        finally:
+            self.tab.tablet_capture_thread = None
 
     def test_replay_rapsodo_without_numbers(self):
         import base64

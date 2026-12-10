@@ -14,6 +14,7 @@
     ├─ camera_roles.json            哪台是正面、哪台是側面（校正精靈產生）
     ├─ sessions/<日期_時分秒>_<方法>_SN<正面>_SN<側面>/   每次校正的照片與紀錄（new_session_dir）
     ├─ photos/<日期_時分>/cf_<序號>、cs_<序號>/    「相機設定」分頁拍的照片
+    ├─ camera_settings/<序號>.yaml  每台相機自己的曝光、增益、白平衡、鏡頭（相機參數頁調整後存的）
     ├─ Intrinsics/                  只放日期資料夾，沒有總表；讀取時合併所有日期，同一台取最新
     │   └─ Intrinsic_<日期>/         每天一個資料夾（Windows 不分大小寫，舊的 intrinsic_<日期> 也讀得到）
     │       ├─ Right_CF|Right_CS|Left_CF|Left_CS/<序號>_<日期>_<隨機碼>/   calib.py 每次拍攝一個資料夾
@@ -40,6 +41,7 @@ from Src.paths import DB_DIR
 CALIB_ROOT = str(DB_DIR / "Calibration")
 ENV_VENUE, ENV_DATE, ENV_FRONT, ENV_SIDE = ("PITCH_CALIB_VENUE", "PITCH_CALIB_DATE",
                                             "PITCH_CALIB_FRONT", "PITCH_CALIB_SIDE")
+ENV_HAND = "PITCH_CALIB_HAND"  # 校正中心選的投球手別（正面／側面序號依它）
 ACTIVE_VENUE_NAME = "active_venue.json"   # 主程式上次選的場地；直接執行校正工具時也用它
 CENTER_VENUE_NAME = "center_venue.json"   # 校正中心上次選的場地（不影響主程式）
 MAIN_SESSION_NAME = "calibration_session.json"  # 主程式「場地與左右投相機」的校正日期與投球手別
@@ -71,6 +73,11 @@ def set_venue(code):
     # 舊設備（2026-02 前人）的校正資料；讀寫它的舊工具已於 2026-10-13 刪除，資料夾保留備查，主流程不使用
     OLD_RIG_DIR = os.path.join(CALIB_ROOT, "old_rig_20260223")
     return CALIB_DIR
+
+
+def camera_settings_path(serial):
+    """這台相機（序號）在目前場地的曝光、增益、白平衡、鏡頭設定檔（相機參數頁調整時寫入）。"""
+    return os.path.join(CALIB_DIR, "camera_settings", f"{serial}.yaml")
 
 
 def legacy_dir():
@@ -155,6 +162,12 @@ def save_main_session(date=None, hand=None):
         session["hand"] = hand
     write_json(os.path.join(CALIB_ROOT, MAIN_SESSION_NAME),
                {**session, "updated_at": datetime.now().isoformat(timespec="seconds")})
+
+
+def session_hand():
+    """校正工具預設的投球手別：校正中心傳來的，否則主程式（或校正中心）最後選的。"""
+    hand = os.environ.get(ENV_HAND, "").strip()
+    return hand if hand in ("right", "left") else load_main_session()["hand"]
 
 
 def session_date():

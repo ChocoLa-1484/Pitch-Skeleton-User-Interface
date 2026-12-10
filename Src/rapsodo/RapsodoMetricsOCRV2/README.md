@@ -10,6 +10,8 @@
 - 即時模式需要擷取卡（開發環境使用 AVerMedia BU110）
 
 > 在 Pitch-Skeleton-User-Interface 裡，這套 OCR 由 2D 分頁的 Rapsodo 區呼叫，跑在 Pitcher 環境（Python 3.8），套件由專案的 `install.bat` 安裝；使用方式見專案 README〈Rapsodo〉。主程式把它放在另一個行程執行（`Src/rapsodo/ocr_process.py`），不與介面共用 Python 的 GIL；共用的 EasyOCR 一次只辨識一個欄位，多條執行緒同時進入會在 GPU 上互等卡死（見專案 docs/DEVELOPMENT.md〈切換影片卡住、白屏與閃退〉）。
+>
+> 主程式裡 Rapsodo 畫面的球速單位由 2D 分頁 Rapsodo 區的「球速單位」選單指定（km/h 或 mph，記在 `Db\Rapsodo\source.json`）。EasyOCR 讀不出畫面上的小字「MPH／KPH」，所以單位不能自動判斷。V／H 位移跟著球速單位（km/h → cm，mph → in）。寫入的 JSON 一律換算成 km/h 與 cm（`velocity_kph(球速)`、`v_break_cm(垂直位移)`）。同一個畫面至少要讀兩次、球速一致才寫入一球。Rapsodo 列表中點回先前的球，不會重複寫入。見 docs/DEVELOPMENT.md〈Rapsodo OCR 讀錯〉。
 
 ## 安裝
 
@@ -58,6 +60,16 @@ python main.py --source-velocity-unit kph --output-velocity-unit mph \
 程式以 Rapsodo 左上角的球數計數器（例 `3/5`）作為觸發點：計數器變化 → 等畫面穩定 → 擷取 3 張連續穩定幀 → 對 6 個數據欄位（球速 / 總旋轉數 / 旋轉方向 / 旋轉效率 / V-BREAK / H-BREAK）並行 OCR → majority vote → 寫入 JSON。以 299 秒影片為例，「最快速」模式約 4 分 26 秒，「1x realtime」約 5 分 55 秒（時間隨 GPU / CPU 規格變動）。
 
 OCR 使用 Tesseract + EasyOCR 雙引擎交叉驗證。只要兩邊信心不足或互相衝突，該欄位會寫 `null` — 寧願空值也不會輸出錯誤數值。
+
+球速、旋轉數、旋轉方向與旋轉效率欄位送進 OCR 前（`modes/pitching.py`）：
+
+- **只留數字**：最高的連通區塊決定數字的上下緣，上下緣都對齊的區塊才算數字，其餘（欄位右側直寫的單位、相鄰欄位的殘邊）塗成背景色。否則直寫的「MPH」「RPM」會被讀成數字尾端的 1。
+- **數字被切到就不讀**：數字碰到裁切框邊緣時，寫 `null`。
+- **Tesseract 讀扶正的數字**：Rapsodo 的數字是粗的斜體窄字，Tesseract 直接讀幾乎讀不出來。先把擷取卡壓扁的寬度拉回 16:9，再依數字斜度反向傾斜成正體，Tesseract 才讀得出來。EasyOCR 仍讀原本的裁切。
+- **EasyOCR 文字要符合畫面格式**：一位小數（`75.1`）。只有數字時視為小數點漏讀，在最後一位前補點。旋轉數是 4 位數，5 位數時只取前 4 位。被拆成幾段的文字（每段信心 ≥ 0.5）會由左到右接起來再試。其他文字不採用。
+- **兩個引擎不同意就寫 `null`**：以前不同意時採用 EasyOCR。只有一個引擎讀到值時，照常採用。
+
+V／H 位移欄位帶正負號，維持原本的讀法。
 
 單位處理拆為兩層：
 - **source** = Rapsodo iPad UI 顯示單位、OCR 讀到的原始數字 → 決定 VALIDATION 範圍守門

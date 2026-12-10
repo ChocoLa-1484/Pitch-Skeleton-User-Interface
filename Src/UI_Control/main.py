@@ -41,6 +41,8 @@ from Src.UI_Control.widgets.appearance import configure_high_dpi, style_main_win
 from Src.UI_Control.widgets.player_roster import PlayerSelector
 from Src.UI_Control.widgets.camera_tuning import CameraTuningPage
 from Src.cameras.video_threads import detect_connected_serials
+from Src.cameras.manual_recording import remove_leftover_spools
+from Src.paths import MANUAL_RECORD_DIR, RECORD_DIR
 
 class Main(QMainWindow):
     def __init__(self):
@@ -191,27 +193,76 @@ class Main(QMainWindow):
             return
         try:
             code = calib_store.load_active_venue()
-            date = calib_store.load_main_session()["date"]
+            session = calib_store.load_main_session()
         except (OSError, ValueError) as exc:
             print(f"[Calibration] 無法讀取校正中心的設定：{exc}")
             return
+        date = session["date"]
+        hand = session["hand"]
         names = {c: n for n, c in VENUE_CODES.items()}
         venue = names.get(code)
-        if venue == self.venue or not any(camera.is_opened for _, camera in self.camera_sources()):
+        cameras_open = any(camera.is_opened for _, camera in self.camera_sources())
+        if venue == self.venue or not cameras_open:
             # Only open cameras make set_venue refuse; with none open it is tried again.
             self._refused_venue_code = None
-        if (venue and venue != self.venue and code != getattr(self, "_refused_venue_code", None)
-                and not self._capture_busy()):
-            # Try a refused venue once: closing the refusal's warning brings this window back
-            # to the front, which would otherwise try (and warn) again forever.
-            self._refused_venue_code = code
-            if self.set_venue(venue):
-                self._refused_venue_code = None
+        if hand == self.pitch_hand or not cameras_open:
+            self._refused_hand = None
+        # Try a refused venue or hand once: closing the refusal's warning brings this window
+        # back to the front, which would otherwise try (and warn) again forever.
+        want_venue = bool(venue) and venue != self.venue and code != getattr(self, "_refused_venue_code", None)
+        want_hand = (hand in ("right", "left") and hand != self.pitch_hand
+                     and hand != getattr(self, "_refused_hand", None))
+        if (want_venue or want_hand) and not self._capture_busy():
+            if want_venue and want_hand and cameras_open:
+                self._follow_shared_venue_and_hand(venue, code, hand)
+            else:
+                # The venue first: the hand's cameras are those of the venue it is used at.
+                if want_venue:
+                    self._refused_venue_code = code
+                    if self.set_venue(venue):
+                        self._refused_venue_code = None
+                if want_hand:
+                    self._follow_shared_hand(hand)
         shown = QDate.fromString(date, "yyyyMMdd")
         if shown.isValid() and shown != self.calib_date.date():
             self.calib_date.blockSignals(True)
             self.calib_date.setDate(shown)
             self.calib_date.blockSignals(False)
+
+    def _follow_shared_hand(self, hand):
+        """A pitching hand chosen in the calibration center (tried once if refused)."""
+        self._refused_hand = hand
+        if self.set_pitch_hand(hand):
+            self._refused_hand = None
+        else:
+            self._remember_pitch_hand()  # the file shows the hand actually in use again
+
+    def _follow_shared_venue_and_hand(self, venue, code, hand):
+        """Both chosen in the calibration center while cameras are open: the new hand's cameras
+        are checked at the new venue, and the cameras are closed and reopened once."""
+        self._refused_venue_code, self._refused_hand = code, hand
+        previous = calib_store.VENUE
+        calib_store.set_venue(code)
+        try:
+            profile_serials(hand)
+            error = None
+        except (ValueError, OSError) as exc:
+            error = exc
+        finally:
+            calib_store.set_venue(previous)
+        if error is not None:
+            name = "左投" if hand == "left" else "右投"
+            self._remember_pitch_hand()  # the file shows the hand actually in use again
+            QMessageBox.warning(self, "無法切換場地與手別", f"{venue}／{name}：{error}")
+            return
+        opened = [tab for tab in (self.camera_tab, self.pitch_tab) if tab.camera.is_opened]
+        restore = self._close_for_switch(opened)
+        # With the cameras closed neither switch checks or reopens them.
+        if self.set_venue(venue):
+            self._refused_venue_code = None
+        if self.set_pitch_hand(hand):
+            self._refused_hand = None
+        self._reopen_after_switch(opened, restore)
 
     def _remember_pitch_hand(self):
         """校正中心用主程式目前的手別決定 CF／CS 序號。"""
@@ -275,7 +326,7 @@ class Main(QMainWindow):
             self._sync_venue_controls()
             QMessageBox.warning(self, "無法切換場地", f"{venue}：{exc}")
             return False
-        analysing = self._close_for_switch(opened)
+        restore = self._close_for_switch(opened)
         self.venue = venue
         try:
             calib_store.save_active_venue(VENUE_CODES[venue])
@@ -284,27 +335,33 @@ class Main(QMainWindow):
         self.pitch_camera_assignments.reload()
         self._sync_venue_controls()
         self._pitch_profiles_saved()
-        self._reopen_after_switch(opened, analysing)
+        self._reopen_after_switch(opened, restore)
         return True
 
     @staticmethod
     def _close_for_switch(tabs):
         """Close these tabs' cameras for a hand or venue switch. Closing a camera ends its pitch
-        analysis, so the tabs that were analysing are returned to start it again afterwards."""
-        analysing = [tab for tab in tabs
-                     if getattr(tab.ui, "startPitchCheckBox", None) is not None
-                     and tab.ui.startPitchCheckBox.isChecked()]
+        analysis and turns its live skeleton off, so what was on is returned to restore it."""
+        def checked(tab, name):
+            box = getattr(tab.ui, name, None)
+            return box is not None and box.isChecked()
+        analysing = [tab for tab in tabs if checked(tab, "startPitchCheckBox")]
+        skeletons = [tab for tab in tabs if tab not in analysing and checked(tab, "showSkeletonCheckBox")]
         for tab in tabs:
             tab.ui.cameraCheckBox.setChecked(False)
-        return analysing
+        return analysing, skeletons
 
     @staticmethod
-    def _reopen_after_switch(tabs, analysing):
+    def _reopen_after_switch(tabs, restore):
+        analysing, skeletons = restore
         for tab in tabs:
             tab.ui.cameraCheckBox.setChecked(True)
         for tab in analysing:
             if tab.camera.is_opened:
                 tab.ui.startPitchCheckBox.setCheckState(2)
+        for tab in skeletons:
+            if tab.camera.is_opened:
+                tab.ui.showSkeletonCheckBox.setCheckState(2)
 
     def _align_pitch_camera_rows(self, form):
         """Give 場地, 日期, 投球手別 and the nested rows one label column and one box height."""
@@ -374,11 +431,11 @@ class Main(QMainWindow):
             return False
         self._changing_pitch_hand = True
         try:
-            analysing = self._close_for_switch(opened)
+            restore = self._close_for_switch(opened)
             self.pitch_hand = hand
             self._sync_pitch_hand_controls()
             self._remember_pitch_hand()
-            self._reopen_after_switch(opened, analysing)
+            self._reopen_after_switch(opened, restore)
         finally:
             self._changing_pitch_hand = False
         return True
@@ -543,6 +600,9 @@ if __name__ == '__main__':
     os.chdir(os.path.dirname(os.path.abspath(__file__)))
     configure_high_dpi()
     install_error_hook()
+    # Raw frames of recordings a crash or power cut ended (tens of GB, and no use without
+    # their recording) would take the room later recordings need.
+    remove_leftover_spools((RECORD_DIR, MANUAL_RECORD_DIR))
     app = QApplication(sys.argv)
     main_window = Main()
     main_window.show()

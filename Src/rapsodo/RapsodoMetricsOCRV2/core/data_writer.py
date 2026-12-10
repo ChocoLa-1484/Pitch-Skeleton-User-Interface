@@ -143,6 +143,22 @@ class DataWriter:
         self._atomic_write(payload)
         return entry_id
 
+    def replace_entry(self, entry_id: int, player: str, metrics: BaseMetrics) -> int:
+        """Write `metrics` in place of entry `entry_id` (1-based), e.g. the same screen read
+        again in the right unit; an unknown id is appended as a new entry instead."""
+        if not 1 <= entry_id <= len(self._entries):
+            return self.write_entry(player, metrics)
+        self._current_player = player
+        self._entries[entry_id - 1] = self._build_entry(entry_id, player, metrics)
+        self._atomic_write({
+            "session_id": self._session_id,
+            "mode": self._mode,
+            "last_updated": datetime.now().isoformat(timespec="seconds"),
+            "current_player": self._current_player,
+            "entries": self._entries,
+        })
+        return entry_id
+
     def write_invalid_entry(self, player: str) -> int:
         """Record an entry where Rapsodo detected no ball (displays ---)."""
         self._current_player = player

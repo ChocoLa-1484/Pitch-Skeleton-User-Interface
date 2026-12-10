@@ -13,6 +13,7 @@ import pandas as pd
 from enum import Enum
 from Src.cameras.video_threads import (VideoCaptureThread, VideoToImagesThread, PRE_TRIGGER_FRAMES,
                                        PITCH_CLIP_FRAMES, MANUAL_PRE_FRAMES)
+from Src.cameras.manual_recording import ManualRecorder, free_space_problem
 from PyQt5.QtWidgets import *
 from collections import deque
 import time
@@ -47,9 +48,10 @@ class Camera:
         self.video_thread = None
         # 錄影一律保留相機每一幀（約 180 FPS 的原始 Bayer），由擷取執行緒的 RawFrameBuffer 收集
         self.is_auto_recording = False
-        # 手動錄影（錄影勾選框）：同樣是全幀率，存在記憶體，停止後才寫檔
+        # 手動錄影（錄影按鈕）：同樣是全幀率，錄影中就由 ManualRecorder 搬到硬碟，沒有長度上限
         self.manual_recording = False
-        self.manual_record_start = None
+        self.recorder = None  # the current (or last) manual recording
+        self.record_error = ""  # why startRecording refused
 
     def open_camera(self):
         # 開啟相機，並設置回調來處理每一幀
@@ -61,7 +63,8 @@ class Camera:
         self.is_opened = True
 
     def close_camera(self):
-        # 關閉相機，清理資源
+        # 關閉相機，清理資源；手動錄影先停止（已錄到的照樣寫成影片）
+        self.stop_recording()
         if self.video_thread is not None:
             # 斷開所有 signal 連接
             try:
@@ -136,29 +139,69 @@ class Camera:
     def is_recording(self) -> bool:
         return self.is_auto_recording or self.manual_recording
 
-    def startRecording(self, filename: str, filename_2: str) -> bool:
-        """手動錄影：全幀率存在記憶體（約 0.7 GB/秒），停止時由 stop_recording 交出。"""
-        if self.video_thread is None or self.is_recording:
+    def recording_refusal(self, folder) -> str:
+        """Why a manual recording into this folder cannot start ("" when it can). Asked before
+        the folder is made, so a refused recording leaves no empty pitch folder behind."""
+        if self.video_thread is None:
+            return "相機未連接。"
+        if self.is_recording:
+            return "已經在錄影。"
+        return free_space_problem(folder)
+
+    def startRecording(self, filename: str, filename_2: str, on_ready=None) -> bool:
+        """手動錄影（全幀率，約 0.75 GB/秒）：ManualRecorder 在錄影中就把幀搬到影片旁的暫存檔，
+        停止後在背景寫成影片。不能錄時回傳 False，原因在 record_error。
+        on_ready(recorder) 在錄影執行緒開始前呼叫，讓呼叫端先接好訊號（不漏掉很早的失敗）。"""
+        self.record_error = self.recording_refusal(os.path.dirname(filename) or ".")
+        if self.record_error:
             return False
         self.video_path = filename
         self.video_path_2 = filename_2
-        self.video_thread.raw.start(MANUAL_PRE_FRAMES)
-        self.manual_record_start = time.time()
+        session = self.video_thread.raw.start(MANUAL_PRE_FRAMES)
+        self.recorder = ManualRecorder(self.video_thread.raw, session, filename, filename_2,
+                                       fallback_fps=self._camera_fps())
+        if on_ready is not None:
+            on_ready(self.recorder)
+        self.recorder.start()
         self.manual_recording = True
         return True
 
     def manual_record_seconds(self) -> float:
-        return time.time() - self.manual_record_start if self.manual_recording else 0.0
+        return self.recorder.seconds() if self.manual_recording and self.recorder is not None else 0.0
+
+    def manual_record_problem(self) -> str:
+        """Why the manual recording ended by itself, else "": the disk is full or too slow
+        (what it has is written), or the recording failed (its failed signal says so)."""
+        if self.manual_recording and self.recorder is not None:
+            return self.recorder.problem or self.recorder.error
+        return ""
+
+    def manual_record_failed(self) -> bool:
+        return self.recorder is not None and self.recorder.phase == "failed"
 
     def stop_recording(self):
-        """停止手動錄影，回傳 (幀, 實際 FPS)；沒有在錄就回傳 ([], 0)。"""
+        """停止手動錄影，回傳它的 ManualRecorder（之後在背景寫成影片）；沒有在錄就回傳 None。"""
         if not self.manual_recording:
-            return [], 0.0
+            return None
         self.manual_recording = False
-        if self.video_thread is None:
-            return [], 0.0
-        frames, times = self.video_thread.raw.stop()
-        return frames, self._fps_from_times(times)
+        recorder = self.recorder
+        if recorder is None:
+            return None
+        recorder.end()
+        return recorder
+
+    def lost(self) -> str:
+        """Why the open cameras stopped delivering images (they were not closed here), else ""."""
+        thread = self.video_thread
+        if not self.is_opened or thread is None or not hasattr(thread, "lost"):
+            return ""
+        return thread.lost()
+
+    def _camera_fps(self):
+        try:
+            return float(self.video_thread.camera1.get_fps())
+        except Exception:
+            return 180.0
 
     def _fps_from_times(self, times):
         """由每一幀的擷取時間算實際幀率；幀太少時用相機設定值。"""

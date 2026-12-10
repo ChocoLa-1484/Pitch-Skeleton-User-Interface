@@ -209,16 +209,19 @@ class PoseEstimater:
             self.person_df = self.mergePersonData(pred_instances, person_ids)
             self.smoothKpt(person_ids, frame_num)
             self.pre_person_df = self.person_df.copy()
-            if self.kpt_id:
-                person_data = self.getPersonDf(is_select=True, is_kpt=True)
-                if person_data is not None:
-                    keypoint = person_data[self.kpt_id][:2]  # 確保取出的是有效的 [x, y] 數據
-                    self.kpt_buffer.append(keypoint)
+            if self.kpt_id is not None:
+                # No one in view (or the chosen person gone): nothing to add this frame.
+                keypoints = self.getPersonDf(is_select=True, is_kpt=True)
+                if keypoints is not None and len(keypoints) > self.kpt_id:
+                    self.kpt_buffer.append(keypoints[self.kpt_id][:2])
+                    del self.kpt_buffer[:-self.LIVE_KPT_BUFFER]
 
         average_time = self.fps_timer.toc()
         fps = int(1/max(average_time, 0.00001))
         fps = fps if fps < 100 else 0
         return image, self.person_df, fps
+
+    LIVE_KPT_BUFFER = 600  # live trajectory points kept (a few seconds of the chosen joint)
 
     # Smooth against the nearest earlier inferred frame up to this far back (s); the
     # coarse pass of a 180 fps clip infers every 3rd frame (1/60 s apart).
@@ -531,8 +534,10 @@ class PoseEstimater:
         return smoothed_points
 
     def getPersonDf(self, frame_num=None, is_select=False, is_kpt=False):
+        """The detected people (a DataFrame), or with is_kpt the selected person's keypoints;
+        None when there are none (with is_kpt also when nobody was detected at all)."""
         if self.person_df.empty:
-            return pd.DataFrame()
+            return None if is_kpt else pd.DataFrame()
         if frame_num is not None:
             # Imported/replaced DataFrames also rebuild lazily, so callers that
             # copy a timeline do not accidentally reuse a prior video's cache.

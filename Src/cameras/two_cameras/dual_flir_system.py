@@ -64,6 +64,10 @@ class DualFlirSystem(TwoCamerasSystem):
         total_success = success1 and success2
         return total_success, left_image1, left_image2
 
+    def restarts(self) -> int:
+        """How often either camera restarted its acquisition after a failed grab."""
+        return sum(getattr(camera, "restarts", 0) for camera in (self.camera1, self.camera2))
+
     def get_depth_images(self) -> Tuple[bool, np.ndarray, np.ndarray]:
         """
         Get depth images for the camera system.

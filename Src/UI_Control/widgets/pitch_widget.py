@@ -6,7 +6,7 @@ if __package__ in (None, ""):
     _sys.path.insert(0, str(_Path(__file__).resolve().parents[3]))
 
 from PyQt5.QtWidgets import *
-from Src.UI_Control.widgets.toggle_button import replace_checkbox
+from Src.UI_Control.widgets.toggle_button import busy, replace_checkbox
 from PyQt5.QtGui import QImage, QPixmap, QColor, QPainter, QFont, QPen
 from PyQt5.QtCore import Qt, QTimer, QRect, QEvent, QThread, pyqtSignal
 import numpy as np
@@ -49,7 +49,8 @@ from Src.analysis.coarse_fine import coarse_step, coarse_events, dense_window
 from Src.analysis.analysis_io import atomic_json, read_optional_json
 from Src.analysis.pose_replay import pose_timeline, remap_pose_rows, saved_pose_offset, save_pose_timeline
 from Src.rapsodo.capture_tablet_images import TabletImageCaptureThread
-from Src.rapsodo.rapsodo_source import list_video_devices, load_source, pick_device, save_source
+from Src.rapsodo.rapsodo_source import (list_video_devices, load_source, load_velocity_unit,
+                                        pick_device, save_source, save_velocity_unit)
 import cv2
 import json
 import gc
@@ -57,8 +58,9 @@ import base64
 import re
 import traceback
 
-# 手動錄影存全幀率原始幀（兩台約 0.7 GB/秒），超過就自動停止
-MANUAL_RECORD_MAX_S = 15
+# 錄影狀態（RecordStatelabel）
+WRITING_TEXT = "寫入影片中"  # followed by the percent written
+SAVED_TEXT = "影片已儲存"
 
 
 class SliderColorOverlay(QWidget):
@@ -284,7 +286,7 @@ class PosePitchTabControl(QWidget):
         super().__init__(parent)
         self.ui = Ui_pitch_ui()
         self.ui.setupUi(self)
-        # 「開啟相機」 is a button: 連接相機, and 中斷相機 while connected.
+        # 「開啟相機」 is a button: 連接相機, and 中斷連接 while connected.
         self.ui.cameraCheckBox = replace_checkbox(self.ui.cameraCheckBox)
         align_pitch_layout(self.ui)
         self._applyStartupWindowGeometry()
@@ -556,6 +558,21 @@ class PosePitchTabControl(QWidget):
         self.tabletSourceCombo.activated.connect(self._tablet_source_chosen)
         row.addWidget(label)
         row.addWidget(self.tabletSourceCombo, 1)
+        # The unit the iPad shows its velocity in: the OCR reads the screen in it (its label is
+        # too small to read off the captured screen) and the numbers are shown in km/h.
+        self.tabletUnitLabel = QLabel("球速單位", box)
+        self.tabletUnitLabel.setFont(font)
+        self.tabletUnitCombo = QComboBox(box)
+        self.tabletUnitCombo.setFont(font)
+        self.tabletUnitCombo.addItem("km/h", "kph")
+        self.tabletUnitCombo.addItem("mph", "mph")
+        self.tabletUnitCombo.setToolTip(
+            "Rapsodo 平板顯示的球速單位：看平板上球速數字旁的 KPH 或 MPH（選擇會記住）。"
+            "選錯會讀錯或讀不到；顯示一律換成 km/h。")
+        self.tabletUnitCombo.setCurrentIndex(max(0, self.tabletUnitCombo.findData(load_velocity_unit())))
+        self.tabletUnitCombo.activated.connect(self._tablet_unit_chosen)
+        row.addWidget(self.tabletUnitLabel)
+        row.addWidget(self.tabletUnitCombo)
         # 「第 N 球到第__球」 (replay only) moves into the header row.
         layout.removeItem(self.ui.horizontalLayout_21)
         for widget in (self.ui.label_3, self.ui.spinBox, self.ui.label_4):
@@ -575,7 +592,8 @@ class PosePitchTabControl(QWidget):
 
     def _apply_rapsodo_mode(self, live):
         """Live: the capture card and its status. Replay: which pitches are drawn."""
-        for widget in (self.tabletSourceLabel, self.tabletSourceCombo):
+        for widget in (self.tabletSourceLabel, self.tabletSourceCombo,
+                       self.tabletUnitLabel, self.tabletUnitCombo):
             widget.setVisible(live)
         self.tabletStatusLabel.setVisible(live and bool(self.tabletStatusLabel.text()))
         for widget in (self.ui.label_3, self.ui.spinBox, self.ui.label_4):
@@ -649,7 +667,8 @@ class PosePitchTabControl(QWidget):
 
         bind_keyframe_navigation(self)
 
-        self.ui.PitcherID.setText("")  # 空白：未登記的錄影存到 UnNamed
+        self.ui.PitcherID.setText(UNNAMED)  # 未登記的選手：錄影存到 UnNamed
+        self.ui.PitcherID.editingFinished.connect(self._fill_unnamed)
         self.changePitcher()  # 立即應用預設值，無需按 OK
         self.ui.pitchInput.toggled.connect(self.changePitcher)
         self.ui.addPitcherButton.clicked.connect(self.onPitcherIDConfirmed)
@@ -903,7 +922,13 @@ class PosePitchTabControl(QWidget):
 
     def onPitcherIDConfirmed(self):
         """當按下 PitcherID 的 OK 按鈕時觸發（空白時錄影存到 UnNamed）"""
+        self._fill_unnamed()
         self.changePitcher()
+
+    def _fill_unnamed(self):
+        """An unregistered pitcher without an English name is UnNamed, shown as such."""
+        if self.current_player is None and not self.ui.PitcherID.text().strip():
+            self.ui.PitcherID.setText(UNNAMED)
 
     FRONT_DETECT_EVERY = 3  # 投球分析中正面骨架每幾幀偵測一次
     LIVE_TITLES = ('正面 CF', '側面 CS')
@@ -966,11 +991,15 @@ class PosePitchTabControl(QWidget):
             before_open = getattr(self, "before_camera_open", None)
             if before_open is not None:
                 before_open()  # e.g. let a camera scan finish first
-            try:
-                frame_width, frame_height, fps = self.camera.toggleCamera(True)
-            except Exception as exc:
-                self.ui.cameraCheckBox.setChecked(False)
-                QMessageBox.warning(self, "無法開啟相機", str(exc))
+            error = None
+            with busy(self.ui.cameraCheckBox):
+                try:
+                    frame_width, frame_height, fps = self.camera.toggleCamera(True)
+                except Exception as exc:
+                    error = str(exc) or type(exc).__name__
+            if error is not None:
+                self.ui.cameraCheckBox.setChecked(False)  # closes whatever opened before the failure
+                QMessageBox.warning(self, "無法連接相機", error)
                 return
             self.camera_fps = fps if fps else 60
             self.model.setImageSize((frame_width, frame_height))
@@ -986,6 +1015,9 @@ class PosePitchTabControl(QWidget):
             self.ui.startPitchCheckBox.setCheckState(0)
             if self.camera is not None:
                 self.camera.toggleCamera(False)
+            # A pitch clip still being collected ends with the camera; it must not keep the
+            # window "recording" (that blocks switching hand and venue).
+            self.is_auto_recording = False
             if self.timer is not None:
                 self.timer.stop()
 
@@ -1028,17 +1060,18 @@ class PosePitchTabControl(QWidget):
         else:
             if self.camera is None:
                 return
-            frames, fps = self.camera.stop_recording()
-            if not frames:
+            recorder = self.camera.stop_recording()
+            if recorder is None:
                 return
-            write_fps = round(fps)
-            print(f"[Record] 停止手動錄影：{len(frames)} 幀，實測 {fps:.1f} FPS，背景寫檔中")
-            self.ui.RecordStatelabel.setText("寫入影片中...")
-            self.manual_writer_thread = FramesToVideoWriterThread(
-                frames, self.camera.video_path, self.camera.video_path_2, fps=write_fps)
-            self.manual_writer_thread.finished.connect(self.onManualWriteFinished)
-            self.manual_writer_thread.error.connect(self.onVideoWriteError)
-            self._start_writer(self.manual_writer_thread)
+            if recorder.phase == "failed":
+                # Its failed signal shows the reason; there is nothing to write.
+                self.ui.RecordStatelabel.setText("影片寫入失敗")
+                self.ui.RecordStatelabel.setToolTip(recorder.error)
+                return
+            print(f"[Record] 停止手動錄影（{recorder.seconds():.1f} 秒），背景寫成影片")
+            if recorder.phase != "saved":  # a saved one has already said so
+                self.ui.RecordStatelabel.setText(f"{WRITING_TEXT} {recorder.percent}%")
+                self.ui.RecordStatelabel.setToolTip(recorder.paths[0])
 
     def _start_writer(self, writer):
         """Start a background video writer and keep it until it has finished: a running QThread
@@ -1047,8 +1080,23 @@ class PosePitchTabControl(QWidget):
         self._writers = [w for w in self._writers if not w.isFinished()] + [writer]
         writer.start()
 
-    def onManualWriteFinished(self):
-        self.ui.RecordStatelabel.setText("影片已儲存")
+    def _keep_manual_recorder(self, recorder):
+        """Connected before the recording starts, so even an early failure is shown; kept until
+        its videos are written (see _start_writer)."""
+        recorder.progress.connect(self._show_write_progress)
+        recorder.saved.connect(self.onManualWriteFinished)
+        recorder.failed.connect(self.onVideoWriteError)
+        self._writers = [w for w in self._writers if not w.isFinished()] + [recorder]
+
+    def _show_write_progress(self, percent):
+        """Video writing progress, unless the label has moved on to something else."""
+        if self.ui.RecordStatelabel.text().startswith(WRITING_TEXT):
+            self.ui.RecordStatelabel.setText(f"{WRITING_TEXT} {percent}%")
+
+    def onManualWriteFinished(self, front="", side="", frames=0, fps=0.0):
+        self.ui.RecordStatelabel.setText(SAVED_TEXT)
+        if front:
+            self.ui.RecordStatelabel.setToolTip("\n".join((front, side, f"{frames} 幀，{fps:.1f} FPS")))
         self.load_video_list(str(RECORD_DIR))
 
     def saveCalibrationSnapshot(self):
@@ -1073,6 +1121,11 @@ class PosePitchTabControl(QWidget):
         self.ui.addPitcherButton.setEnabled(player is None)
         if player is not None:
             self.ui.PitcherID.setText(player["code"])
+        elif changed:
+            # Back to 「未登記」: the previous player's name must not stay (the recordings would go
+            # into that player's folder); an unnamed pitcher is UnNamed.
+            self.ui.PitcherID.setText(UNNAMED)
+        self._fill_unnamed()
         # The venue is not taken from the roster: it also selects the venue's calibration.
         if changed:
             self._clear_auto_hand_status()  # a detection's message was about the previous pitcher
@@ -1153,10 +1206,26 @@ class PosePitchTabControl(QWidget):
         if self.camera is None or self.camera.video_thread is None or self.camera.is_recording:
             self.ui.recordCheckBox.setCheckState(0)
             return
-        self._prepare_recording_paths()
-        self.camera.startRecording(self.video_filename, self.video_filename_2)
-        self.ui.RecordStatelabel.setText(f"手動錄影中（最多 {MANUAL_RECORD_MAX_S} 秒）")
-        print(f"[Record] 開始手動錄影（全幀率，最多 {MANUAL_RECORD_MAX_S} 秒）")
+        # Asked before the pitch folder is made: a refused recording must not leave an empty
+        # folder behind or use up a pitch number.
+        reason = self.camera.recording_refusal(str(RECORD_DIR))
+        if not reason:
+            self._prepare_recording_paths()
+            if not self.camera.startRecording(self.video_filename, self.video_filename_2,
+                                              on_ready=self._keep_manual_recorder):
+                reason = self.camera.record_error or "相機未連接。"
+        if reason:
+            self.ui.recordCheckBox.blockSignals(True)
+            self.ui.recordCheckBox.setCheckState(0)
+            self.ui.recordCheckBox.blockSignals(False)
+            self.ui.RecordStatelabel.setText("無法錄影")
+            self.ui.RecordStatelabel.setToolTip(reason)
+            QMessageBox.warning(self, "無法錄影", reason)
+            return
+        self._shown_record_second = None
+        self.ui.RecordStatelabel.setText("手動錄影中 00:00")
+        self.ui.RecordStatelabel.setToolTip(self.output_dir)
+        print("[Record] 開始手動錄影（全幀率，錄影中寫入硬碟，沒有長度上限）")
 
     def startTabletCapture(
         self,
@@ -1181,6 +1250,7 @@ class PosePitchTabControl(QWidget):
             ocr_json_output=ocr_json_output,
             ocr_player=ocr_player,
             ocr_sample_every_n_frames=ocr_sample_every_n_frames,
+            velocity_unit=self.tabletUnitCombo.currentData() or "kph",
         )
         self.tablet_capture_thread.image_saved.connect(lambda p: print(f"[TabletCapture] saved: {p}"))
         self.tablet_capture_thread.roi_frame_ready.connect(self.onTabletCaptureRoiFrame)
@@ -1260,6 +1330,12 @@ class PosePitchTabControl(QWidget):
                 device_name=self.tablet_source_name)
         if self.tablet_source is None:
             self._show_tablet_status("擷取卡沒有接上。" if name else "")
+
+    def _tablet_unit_chosen(self, position):
+        unit = self.tabletUnitCombo.itemData(position) or "kph"
+        save_velocity_unit(unit)
+        if self._isTabletCaptureRunning():
+            self.tablet_capture_thread.set_velocity_unit(unit)  # the screen is read again in it
 
     def _tablet_rois(self):
         rois = [self.tablet_capture_roi]
@@ -2003,6 +2079,10 @@ class PosePitchTabControl(QWidget):
                 if not self.is_auto_recorded_video and self.ui.skeletonVideoCheckBox.isChecked():
                     self._complete_video_analysis()
         else:
+            lost = self.camera.lost()
+            if lost:
+                self._camera_lost(lost)
+                return
             latest = self.camera.take_latest_frames()
             if latest is not None:
                 frame, frame_2 = latest[0].copy(), latest[1].copy()
@@ -2033,14 +2113,34 @@ class PosePitchTabControl(QWidget):
                 total_ms = (time.perf_counter() - total_start) * 1000.0
                 # self._update_perf_status(detect_ms, analyze_ms, draw_ms, total_ms, fps=fps)
 
-                if self.camera.manual_record_seconds() >= MANUAL_RECORD_MAX_S:
-                    # 全幀率原始幀約 0.7 GB/秒，達上限自動停止以免記憶體用盡
-                    self.ui.recordCheckBox.setCheckState(0)
+                if self.camera.manual_recording:
+                    problem = self.camera.manual_record_problem()
+                    if problem:
+                        # 磁碟快滿或寫不夠快：已錄到的照樣寫成影片。錄影失敗時它自己的訊號
+                        # 已顯示原因，不再跳第二個視窗。
+                        failed = self.camera.manual_record_failed()
+                        self.ui.recordCheckBox.setCheckState(0)
+                        if not failed:
+                            QMessageBox.warning(self, "錄影已自動停止", problem)
+                        return
+                    second = int(self.camera.manual_record_seconds())
+                    if second != getattr(self, "_shown_record_second", None):
+                        self._shown_record_second = second
+                        self.ui.RecordStatelabel.setText(
+                            f"手動錄影中 {second // 60:02d}:{second % 60:02d}")
                 if self.camera.auto_record_complete():
                     # 往回取的 540 幀加上觸發後 60 幀，滿 600 幀就存檔
                     total_frames = self.camera.recorded_frame_count()
                     self.stopAutoRecording()
                     print(f"自動錄影結束，已錄製 {total_frames} 幀")
+
+    def _camera_lost(self, reason):
+        """The cameras stopped delivering images: show the button as disconnected (a manual
+        recording keeps what it has) and say why."""
+        self.ui.cameraCheckBox.setCheckState(0)
+        self.ui.RecordStatelabel.setText("相機已中斷")
+        self.ui.RecordStatelabel.setToolTip(reason)
+        QMessageBox.warning(self, "相機已中斷", reason)
 
     def _finishVideoEnd(self, generation=None):
         if not self._video_end_pending or (generation is not None and generation != self._video_generation):
@@ -3417,8 +3517,8 @@ class PosePitchTabControl(QWidget):
         """影片寫檔完成；分析已同時用記憶體中的幀進行，不必再讀回影片"""
         elapsed = time.perf_counter() - getattr(self, '_record_stop_at', time.perf_counter())
         print(f"[AutoRecord] 影片寫檔完成（{elapsed:.1f} 秒）")
-        if not self.single_video_scan_running and self.ui.RecordStatelabel.text() == "寫入影片中...":
-            self.ui.RecordStatelabel.setText("影片已儲存")
+        if not self.single_video_scan_running and self.ui.RecordStatelabel.text().startswith(WRITING_TEXT):
+            self.ui.RecordStatelabel.setText(SAVED_TEXT)
 
     def _begin_recorded_analysis(self, frames, write_fps):
         """Leave live mode and analyse the recorded frames while they are written."""
@@ -3463,9 +3563,12 @@ class PosePitchTabControl(QWidget):
         self.checkVideoLoad()
     
     def onVideoWriteError(self, error_msg):
-        """視頻寶入出錯"""
-        print(f"[AutoRecord] Error: {error_msg}")
-        QMessageBox.warning(self, "錄影錯誤", f"視頻寶入失敗：{error_msg}")
+        """影片寫入失敗"""
+        print(f"[Record] Error: {error_msg}")
+        if self.ui.RecordStatelabel.text().startswith(WRITING_TEXT) or "錄影中" in self.ui.RecordStatelabel.text():
+            self.ui.RecordStatelabel.setText("影片寫入失敗")
+            self.ui.RecordStatelabel.setToolTip(error_msg)
+        QMessageBox.warning(self, "錄影錯誤", f"影片寫入失敗：{error_msg}")
 
     def startAutoRecording(self):
         """偵測到投完一球：往回取 540 幀（約 3 秒）、再錄 60 幀，共 600 幀後由 analyzeFrame 存檔。
@@ -3503,7 +3606,8 @@ class PosePitchTabControl(QWidget):
         write_fps = round(actual_fps)
         print(f"[AutoRecord] Actual recorded FPS: {actual_fps}, writing at {write_fps} FPS")
         self.ui.startPitchCheckBox.setCheckState(0)
-        self.ui.RecordStatelabel.setText("寫入影片中...")
+        self.ui.RecordStatelabel.setText(f"{WRITING_TEXT} 0%")
+        self.ui.RecordStatelabel.setToolTip(self.video_filename)
 
         # 寫檔和分析同時在背景執行：寫檔執行緒存 mp4，分析直接用記憶體中的幀
         self.video_writer_thread = FramesToVideoWriterThread(
@@ -3514,6 +3618,7 @@ class PosePitchTabControl(QWidget):
         )
         self.video_writer_thread.finished.connect(self.onVideoWriteFinished)
         self.video_writer_thread.error.connect(self.onVideoWriteError)
+        self.video_writer_thread.progress.connect(self._show_write_progress)
         self._start_writer(self.video_writer_thread)
         print(f"[AutoRecord] STOP, writing {len(frames_copy)} frames in background...")
         self.pitchCount += 1

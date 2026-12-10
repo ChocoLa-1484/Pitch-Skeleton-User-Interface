@@ -15,7 +15,7 @@ from PyQt5.QtCore import QSize, Qt, QTimer
 from PyQt5.QtGui import QImage, QPixmap
 from PyQt5.QtWidgets import (QCheckBox, QDoubleSpinBox, QGridLayout, QGroupBox, QHBoxLayout,
                              QLabel, QSizePolicy, QSlider, QVBoxLayout, QWidget)
-from Src.UI_Control.widgets.toggle_button import CheckButton
+from Src.UI_Control.widgets.toggle_button import CheckButton, busy
 
 LABELS = {"exposure": "曝光時間", "gain": "增益", "red": "紅色白平衡",
           "blue": "藍色白平衡", "focus": "對焦位置", "focal_length": "光學焦距"}
@@ -63,6 +63,39 @@ class PreviewLabel(QLabel):
 
     def minimumSizeHint(self):
         return QSize(220, 110)
+
+
+class StatusLine(QLabel):
+    """One line whose height never changes, empty or not: a message appearing (a saved value,
+    the recording lock, an error) must not take height from the images above it. Text longer
+    than the line ends in …; the whole text is in the tooltip."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._full = ""
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+
+    def sizeHint(self):
+        return QSize(0, self.fontMetrics().height() + 4)
+
+    def minimumSizeHint(self):
+        return self.sizeHint()
+
+    def setText(self, text):
+        self._full = text or ""
+        self.setToolTip(self._full)
+        self._elide()
+
+    def text(self):
+        return self._full
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._elide()
+
+    def _elide(self):
+        shown = self.fontMetrics().elidedText(self._full, Qt.ElideRight, max(0, self.width() - 2))
+        super().setText(shown)
 
 
 class WheelGuard:
@@ -129,9 +162,7 @@ class CameraColumn(QGroupBox):
             slider.valueChanged.connect(lambda value, k=key: self._from_slider(k, value))
             spin.valueChanged.connect(lambda value, k=key: self._from_spin(k, value))
         layout.addLayout(grid)
-        self.status = QLabel()
-        self.status.setWordWrap(True)
-        self.status.hide()  # shown only while it has something to say, so the image keeps the room
+        self.status = StatusLine()  # always there, one line: the image never changes size
         layout.addWidget(self.status)
         self.camera = None
         self.states = {}
@@ -169,7 +200,6 @@ class CameraColumn(QGroupBox):
 
     def say(self, message):
         self.status.setText(message)
-        self.status.setVisible(bool(message))
 
     def set_fps(self, fps):
         fps = fps if self.camera is not None else None
@@ -296,8 +326,9 @@ class CameraTuningPage(QWidget):
             layout.setContentsMargins(8, 0, 8, 0)
         self.header = None
         self.open_box = None
-        # Shown under the images only while it has something to say (a failure, the lock),
-        # so normally the images take the height.
+        # Under the images only while no camera is open (the hint to connect, or why it cannot
+        # be); with cameras open each camera's own status line speaks, so the images keep
+        # their size when the recording lock or an error comes and goes.
         self.status = QLabel()
         self.status.setWordWrap(True)
         self.status.hide()
@@ -306,7 +337,7 @@ class CameraTuningPage(QWidget):
                 "手動鏡頭請轉動鏡頭環；更動焦距或對焦後請重新校正內參。")
         if opener is not None:
             # One title row: 正面 CF … | 側面 CS … [extra switches] [連接相機] at the top right.
-            self.open_box = CheckButton()  # 連接相機 / 中斷相機
+            self.open_box = CheckButton()  # 連接相機 / 中斷連接
             self.open_box.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
             self.open_box.toggled.connect(self._toggle_open)
             header = self.header = QHBoxLayout()
@@ -391,7 +422,7 @@ class CameraTuningPage(QWidget):
             for column in self.columns:
                 column.clear_image("尚未連接相機")
         else:
-            self.say(locked)
+            self.say("")  # the lock is on each camera's status line
 
     def say(self, message):
         """The page's status under the images; hidden while empty, so the images reach the bottom."""
@@ -462,7 +493,11 @@ class CameraTuningPage(QWidget):
         self.update_preview()
 
     def _toggle_open(self, checked):
-        error = self.opener.set_open(checked)
+        if checked:
+            with busy(self.open_box):
+                error = self.opener.set_open(checked)
+        else:
+            error = self.opener.set_open(checked)
         self.sync()
         self.refresh()
         if error:

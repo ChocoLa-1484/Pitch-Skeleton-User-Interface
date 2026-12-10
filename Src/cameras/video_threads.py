@@ -42,6 +42,7 @@ class RawFrameBuffer:
         self.recent = deque(maxlen=size)
         self.record = None
         self.limit = None
+        self.session = 0  # which recording `record` belongs to (see drain)
 
     def add(self, pair):
         stamped = (self._clock(), pair)
@@ -51,10 +52,22 @@ class RawFrameBuffer:
                 self.record.append(stamped)
 
     def start(self, pre_frames, limit=None):
-        """開始錄：帶入最近 pre_frames 幀；limit 為總幀數上限（到了就不再加）。"""
+        """開始錄：帶入最近 pre_frames 幀；limit 為總幀數上限（到了就不再加）。
+        回傳這次錄影的編號，給 drain 用。"""
         with self._lock:
             self.record = list(self.recent)[-pre_frames:] if pre_frames > 0 else []
             self.limit = limit
+            self.session += 1
+            return self.session
+
+    def drain(self, session):
+        """錄影中：取走目前錄到、還沒取走的幀（與擷取時間），錄影繼續。只取 session 這次錄影的，
+        已停止（或已開始下一次）就回傳空的，所以上一次的寫檔執行緒不會拿走下一次的幀。"""
+        with self._lock:
+            if self.record is None or session != self.session or not self.record:
+                return [], []
+            record, self.record = self.record, []
+        return [pair for _, pair in record], [t for t, _ in record]
 
     def __len__(self):
         with self._lock:
@@ -70,9 +83,11 @@ class RawFrameBuffer:
             first = self.record[0][0] if self.record else self._clock()
         return first + self._wall_offset
 
-    def stop(self):
-        """停止錄影，回傳 (幀 list, 擷取時間 list)。"""
+    def stop(self, session=None):
+        """停止錄影，回傳 (幀 list, 擷取時間 list)。給了 session 時只停那一次錄影（已換成下一次就不動）。"""
         with self._lock:
+            if session is not None and session != self.session:
+                return [], []
             record, self.record, self.limit = self.record or [], None, None
         return [pair for _, pair in record], [t for t, _ in record]
 
@@ -219,6 +234,11 @@ class VideoToImagesThread(QThread):
 from Src.cameras import FlirCameraSystem,DualFlirSystem
 class VideoCaptureThread(QThread):
     frame_ready = pyqtSignal(np.ndarray,np.ndarray)
+    failed = pyqtSignal(str)  # the cameras stopped delivering images; the thread has ended
+
+    # One incomplete or late image (USB bandwidth, a busy bus) is skipped; only this long
+    # without a good pair ends the capture.
+    FAIL_AFTER_S = 3.0
 
     def __init__(self, parent=None, sn1=None, sn2=None, pitch_hand=None):
         super().__init__(parent)
@@ -250,6 +270,8 @@ class VideoCaptureThread(QThread):
         # if not self.camera1.isOpened() or not self.camera2.isOpened():
         #     raise ValueError(f"Cannot open one or both camera.")
         self.running = False
+        self.failure = ""  # why the capture ended by itself ("" while it runs or was stopped)
+        self.dropped = 0  # image pairs skipped because one of them failed
     
     def start_capture(self):
         self.running = True
@@ -278,12 +300,31 @@ class VideoCaptureThread(QThread):
                 self.raw.clear()
 
     def run(self):
-        # import gc
-        count = 0  # 移到迴圈外，避免每次都重置為0
-        while self.running:
-            ret, frame1, frame2 = self.cameras.get_grayscale_images()
-            if ret:
-                count += 1  # 先遞增計數
+        count = 0
+        last_good = time.monotonic()
+        restarts = getattr(self.cameras, "restarts", lambda: 0)
+        restarted = restarts()
+        try:
+            while self.running:
+                ret, frame1, frame2 = self.cameras.get_grayscale_images()
+                if not ret:
+                    # An incomplete image: both images of the pair were taken, so the cameras
+                    # stay in step; skip it. Only a longer outage ends the capture.
+                    self.dropped += 1
+                    if restarts() != restarted:
+                        # A grab timed out and that camera restarted its acquisition alone: the
+                        # other one's queued images are not dropped with it, so the pairs after
+                        # this could be frames apart. Reconnecting starts both together.
+                        self.failure = ("相機取像逾時，兩台相機的畫面可能不再同步，已中斷連接。"
+                                        "請確認 USB 線與 GPIO 同步線，再重新連接。")
+                        break
+                    if time.monotonic() - last_good > self.FAIL_AFTER_S:
+                        self.failure = (f"相機超過 {self.FAIL_AFTER_S:g} 秒沒有送出完整畫面，已中斷連接。"
+                                        "請確認 USB 線、GPIO 同步線，或其他程式是否占用相機，再重新連接。")
+                        break
+                    continue
+                last_good = time.monotonic()
+                count += 1
                 self.rate.tick()
                 if self.keep_raw:
                     # GetNDArray 指向 SDK 的記憶體，必須複製才能保留
@@ -293,16 +334,75 @@ class VideoCaptureThread(QThread):
                     rgb_frame1 = cv2.cvtColor(frame1, cv2.COLOR_BayerBG2BGR)
                     rgb_frame2 = cv2.cvtColor(frame2, cv2.COLOR_BayerBG2BGR)
                     self.frame_ready.emit(rgb_frame1, rgb_frame2)  # 每3幀發送一次
-            else:  # 例外處理
-                print("Warning: Failed to capture frame")
-                break
-        print(f"[VideoCaptureThread] 停止: 總捕獲 {count} 幀")
-        self.cameras.release()
+        except Exception as exc:  # e.g. a camera unplugged: the SDK raises
+            self.failure = f"相機取像錯誤，已中斷連接：{exc}"
+        dropped = f"，略過 {self.dropped} 組不完整畫面" if self.dropped else ""
+        print(f"[VideoCaptureThread] 停止: 總捕獲 {count} 幀{dropped}")
+        if self.failure:
+            print(f"[VideoCaptureThread] {self.failure}")
+        try:
+            self.cameras.release()
+        finally:
+            if self.failure:
+                self.failed.emit(self.failure)
+
+    def lost(self):
+        """Why the capture ended by itself while it was meant to run, else ""."""
+        if self.running and self.isFinished():
+            return self.failure or "相機停止送出畫面，已中斷連接。"
+        return ""
+
+def write_videos(sources, paths, fps, total, progress=None, keep_going=lambda: True):
+    """Write each source (an iterable of frames) to its mp4 at the same time, one thread per
+    file: one encoder manages about 100 fps of 1920 x 1080, two at once about 70 each.
+
+    Raw Bayer frames (one channel) are converted to colour the same way as the live view.
+    progress(done, total) is called from the calling thread about five times a second.
+    Returns the number of frames written to every file.
+    """
+    counts = [0] * len(sources)
+    errors = []
+    fourcc = cv2.VideoWriter_fourcc(*'mp4v')
+
+    def write(index):
+        writer = None
+        try:
+            for frame in sources[index]:
+                if not keep_going():
+                    break
+                if frame.ndim == 2:
+                    frame = cv2.cvtColor(frame, cv2.COLOR_BayerBG2BGR)
+                if writer is None:
+                    height, width = frame.shape[:2]
+                    writer = cv2.VideoWriter(paths[index], fourcc, fps, (width, height))
+                    if not writer.isOpened():
+                        raise RuntimeError(f"無法建立影片檔 {paths[index]}")
+                writer.write(frame)
+                counts[index] += 1
+        except Exception as exc:
+            errors.append(exc)
+        finally:
+            if writer is not None:
+                writer.release()
+
+    threads = [threading.Thread(target=write, args=(i,), daemon=True) for i in range(len(sources))]
+    for thread in threads:
+        thread.start()
+    while any(thread.is_alive() for thread in threads):
+        for thread in threads:
+            thread.join(0.2)
+        if progress is not None:
+            progress(min(counts), total)
+    if errors:
+        raise errors[0]
+    return min(counts)
+
 
 class FramesToVideoWriterThread(QThread):
     """后台线程：将帧列表写入两部视频文件"""
-    finished = pyqtSignal()
+    finished = pyqtSignal()  # written (emitted only on success)
     error = pyqtSignal(str)
+    progress = pyqtSignal(int)  # percent written
 
     def __init__(self, frames_list, video_path_1, video_path_2, fps=60):
         super().__init__()
@@ -316,34 +416,14 @@ class FramesToVideoWriterThread(QThread):
         if not self.frames_list or len(self.frames_list) == 0:
             self.error.emit("No frames to write")
             return
-        
+        frames = self.frames_list
+        total = len(frames)
         try:
-            first_frame, first_frame_2 = self.frames_list[0]
-            h, w = first_frame.shape[:2]
-            h2, w2 = first_frame_2.shape[:2]
-            
-            fourcc = cv2.VideoWriter_fourcc(*'mp4v')
-            writer1 = cv2.VideoWriter(self.video_path_1, fourcc, self.fps, (w, h))
-            writer2 = cv2.VideoWriter(self.video_path_2, fourcc, self.fps, (w2, h2))
-            
-            if not writer1.isOpened() or not writer2.isOpened():
-                self.error.emit("Failed to open video writer")
-                return
-            
-            for idx, (f, f2) in enumerate(self.frames_list):
-                if not self._running:
-                    break
-                # 全幀率錄影存的是原始 Bayer（單通道），寫檔時才轉彩色，轉法與即時顯示相同
-                if f.ndim == 2:
-                    f = cv2.cvtColor(f, cv2.COLOR_BayerBG2BGR)
-                if f2.ndim == 2:
-                    f2 = cv2.cvtColor(f2, cv2.COLOR_BayerBG2BGR)
-                writer1.write(f)
-                writer2.write(f2)
-            
-            writer1.release()
-            writer2.release()
-            print(f"[ThreadWrite] Saved {len(self.frames_list)} frames to {self.video_path_1}")
+            write_videos([(pair[0] for pair in frames), (pair[1] for pair in frames)],
+                         [self.video_path_1, self.video_path_2], self.fps, total,
+                         progress=lambda done, all_: self.progress.emit(int(100 * done / max(1, all_))),
+                         keep_going=lambda: self._running)
+            print(f"[ThreadWrite] Saved {total} frames to {self.video_path_1}")
             self.finished.emit()
         except Exception as e:
             self.error.emit(f"Error writing video: {str(e)}")

@@ -21,6 +21,7 @@ from Src.rapsodo.rapsodo_source import (REFERENCE_SCREEN, ScreenChangeGate, find
                                         pick_device, reference_frame, screen_problem)
 
 ROIS = [(772, 638, 150, 249), (908, 281, 272, 336), (507, 312, 270, 254)]
+FRAME = np.zeros((9, 12, 3), np.uint8)  # a sample of the screen, for a stand-in OCR process
 # The squeezing card: 2560×1080 sent by the iPad, captured 1920 wide.
 SQUEEZED = (377, 0, 1166, 1080)
 
@@ -71,6 +72,19 @@ class DeviceTests(unittest.TestCase):
             self.assertEqual(source.load_source(), "")
             source.SOURCE_FILE.write_text("not json", encoding="utf-8")
             self.assertIsNone(source.load_source())
+
+    def test_the_velocity_unit_is_remembered_beside_the_card(self):
+        with tempfile.TemporaryDirectory() as folder, \
+                patch.object(source, "SOURCE_FILE", Path(folder) / "Rapsodo" / "source.json"):
+            self.assertEqual(source.load_velocity_unit(), "kph")  # as before there was a choice
+            source.save_source("Live Gamer Ultra-Video")
+            source.save_velocity_unit("mph")
+            self.assertEqual(source.load_velocity_unit(), "mph")
+            self.assertEqual(source.load_source(), "Live Gamer Ultra-Video")  # kept
+            source.save_source("")
+            self.assertEqual(source.load_velocity_unit(), "mph")  # kept
+            source.SOURCE_FILE.write_text('{"velocity_unit": "furlongs"}', encoding="utf-8")
+            self.assertEqual(source.load_velocity_unit(), "kph")
 
 
 class ScreenTests(unittest.TestCase):
@@ -140,6 +154,75 @@ class GateTests(unittest.TestCase):
         moving = self.screen(0)
         moving[0:40, 0:40] = 0  # the spinning ball, the trajectory
         self.assertFalse(gate.update(moving))
+
+    def test_settled_while_the_screen_read_holds_still(self):
+        gate = ScreenChangeGate([self.FIELD])
+        gate.update(self.screen(0))
+        self.assertFalse(gate.settled)
+        self.assertTrue(gate.update(self.screen(0)))
+        self.assertTrue(gate.settled)
+        self.assertFalse(gate.update(self.screen(0)))
+        self.assertTrue(gate.settled)  # the same screen: it can be read again
+        gate.update(self.screen(120))
+        self.assertFalse(gate.settled)  # changing
+
+
+def reading(velocity=None, spin=None, direction=None, efficiency=None):
+    return SimpleNamespace(velocity_mph=velocity, total_spin_rpm=spin, spin_direction=direction,
+                           spin_efficiency_pct=efficiency, v_break_in=None, h_break_in=None)
+
+
+class ScreenReadingsTests(unittest.TestCase):
+    def test_a_pitch_once_two_readings_agree_on_its_velocity(self):
+        readings = source.ScreenReadings()
+        readings.add(reading(75.1, 1848, "12:46", 95.2))
+        self.assertFalse(readings.done)
+        readings.add(reading(75.1, 1848, "12:46", None))  # efficiency not read this time
+        self.assertTrue(readings.done)
+        self.assertEqual(readings.pitch(), {
+            "velocity_mph": 75.1, "total_spin_rpm": 1848, "spin_direction": "12:46",
+            "spin_efficiency_pct": 95.2, "v_break_in": None, "h_break_in": None})
+
+    def test_a_field_read_differently_stays_empty(self):
+        readings = source.ScreenReadings()
+        readings.add(reading(75.1, 1848, "12:46", 95.2))
+        readings.add(reading(75.1, 1848, "12:46", 93.2))
+        self.assertIsNone(readings.pitch()["spin_efficiency_pct"])
+        readings = source.ScreenReadings()
+        for efficiency in (95.2, 93.2, 95.2):
+            readings.add(reading(75.0 if efficiency == 93.2 else 75.1, efficiency=efficiency))
+        self.assertEqual(readings.pitch()["spin_efficiency_pct"], 95.2)  # two of three
+
+    def test_no_pitch_without_a_velocity_read_twice_alike(self):
+        # The rows of the 06:45 session with only a spin efficiency of 39.0 / 40.0.
+        readings = source.ScreenReadings()
+        for _ in range(3):
+            readings.add(reading(efficiency=40.0))
+        self.assertTrue(readings.done)
+        self.assertIsNone(readings.pitch())
+        readings = source.ScreenReadings()
+        for velocity in (75.1, 164.0, None):
+            readings.add(reading(velocity))
+        self.assertTrue(readings.done)
+        self.assertIsNone(readings.pitch())
+
+    def test_the_same_pitch_shown_again(self):
+        pitch = {"velocity_mph": 75.7, "total_spin_rpm": 1807, "spin_direction": "12:22",
+                 "spin_efficiency_pct": 96.3, "v_break_in": None, "h_break_in": None}
+        self.assertTrue(source.same_pitch(dict(pitch, spin_efficiency_pct=None), pitch))
+        self.assertFalse(source.same_pitch(dict(pitch, total_spin_rpm=1969), pitch))
+        self.assertFalse(source.same_pitch(dict(pitch, velocity_mph=75.1), pitch))
+
+    def test_a_velocity_alone_is_not_the_same_pitch(self):
+        # Rapsodo shows dashes for an untracked spin; 0.1 km/h steps repeat in a session.
+        earlier = {"velocity_mph": 128.4, "total_spin_rpm": 2210, "spin_direction": "1:15",
+                   "spin_efficiency_pct": 92.0, "v_break_in": 40.1, "h_break_in": -20.3}
+        alone = dict.fromkeys(earlier)
+        alone["velocity_mph"] = 128.4
+        self.assertFalse(source.same_pitch(alone, earlier))
+        self.assertFalse(source.same_pitch(earlier, alone))
+        self.assertFalse(source.same_pitch(alone, dict(alone)))
+        self.assertTrue(source.same_pitch(dict(alone, total_spin_rpm=2210), earlier))
 
 
 class FakeCapture:
@@ -227,7 +310,7 @@ class CaptureThreadTests(unittest.TestCase):
         self.addCleanup(release.set)
         read = []
 
-        def slow_read(frame, frame_index):
+        def slow_read(frame, frame_index, screen_number):
             read.append(frame_index)
             release.wait(5)
 
@@ -247,7 +330,7 @@ class CaptureThreadTests(unittest.TestCase):
         self.addCleanup(release.set)  # before the thread is stopped: cleanups run last first
 
         class SlowOcrProcess:
-            def read(self, frame, frame_index=-1):
+            def read(self, frame, frame_index=-1, velocity_unit="kph"):
                 release.wait(5)
                 return None
 
@@ -256,7 +339,8 @@ class CaptureThreadTests(unittest.TestCase):
 
         self.thread._ocr_process = SlowOcrProcess()
         self.thread._ocr_config = SimpleNamespace(SCREEN_WARP_WIDTH=120, SCREEN_WARP_HEIGHT=90)
-        self.thread._gate = SimpleNamespace(update=lambda screen: True, reset=lambda: None)
+        self.thread._gate = SimpleNamespace(update=lambda screen: True, reset=lambda: None,
+                                            settled=True)
         self.thread._ocr_inited = True
         FakeCapture.frame = capture(SQUEEZED)
         self.thread.start()
@@ -264,6 +348,134 @@ class CaptureThreadTests(unittest.TestCase):
         self.run_until(lambda: self.thread._ocr_job is not None)
         count = len(self.crops)
         self.run_until(lambda: len(self.crops) >= count + 9)  # three more screens meanwhile
+
+    def recording(self, readings):
+        """The thread with an OCR process giving these readings in turn: (what is written,
+        what the 2D tab gets, the unit each reading was asked in)."""
+        try:
+            import pytesseract  # noqa: F401  (PitchMetrics comes with the OCR reader)
+        except ImportError:
+            self.skipTest("pytesseract is not installed")
+        from PyQt5.QtCore import Qt
+        readings = iter(readings)
+        written, payloads, units = [], [], []
+
+        class Ocr:
+            def read(self, frame, frame_index=-1, velocity_unit="kph"):
+                units.append(velocity_unit)
+                return next(readings)
+
+            def close(self):
+                pass
+
+        self.thread._ocr_process = Ocr()
+        self.thread._ocr_config = SimpleNamespace(SCREEN_WARP_WIDTH=12, SCREEN_WARP_HEIGHT=9)
+        self.thread._writer = SimpleNamespace(
+            write_entry=lambda player, metrics: written.append(metrics) or len(written))
+        self.thread._session_manager = SimpleNamespace(current_player="1")
+        self.thread.ocr_data_ready.connect(payloads.append, Qt.DirectConnection)
+        return written, payloads, units
+
+    def read_screen(self, times):
+        """A new screen, read this many times."""
+        self.thread._forget_screen()
+        for index in range(times):
+            self.thread._process_ocr_frame(FRAME, index, self.thread._screen_number)
+
+    def test_a_pitch_is_written_once_its_readings_agree_and_only_once(self):
+        pitch = reading(75.7, 1807, "12:22", 96.3)
+        written, payloads, _ = self.recording(
+            [pitch, reading(164.0, 1969, "12:30"), pitch, pitch, pitch, reading(efficiency=40.0)] * 2)
+        self.read_screen(1)
+        self.assertEqual(written, [])
+        self.assertTrue(self.thread._more_wanted)  # the next settled sample is read too
+        self.thread._process_ocr_frame(FRAME, 1, self.thread._screen_number)
+        self.assertEqual(written, [])  # 75.7 and 164.0: not yet
+        self.thread._process_ocr_frame(FRAME, 2, self.thread._screen_number)
+        self.assertEqual(len(written), 1)  # 75.7 twice
+        self.assertEqual((written[0].velocity_mph, written[0].spin_efficiency_pct), (75.7, 96.3))
+        self.assertEqual(payloads[0]["velocity_mph"], 75.7)
+        self.read_screen(2)  # the operator taps that pitch again in Rapsodo's list
+        self.read_screen(3)  # read as a spin efficiency alone, 75.7, 164.0: no pitch
+        self.assertEqual(len(written), 1)
+
+    def test_an_mph_screen_is_read_in_mph_and_written_in_km_h(self):
+        written, payloads, units = self.recording([reading(75.1, 1848, "12:46", 95.2)] * 2)
+        self.thread.set_velocity_unit("mph")
+        self.read_screen(2)
+        self.assertEqual(units, ["mph", "mph"])
+        self.assertEqual(written[0].velocity_mph, 120.9)
+        self.assertEqual(payloads[0]["velocity_mph"], 120.9)
+        with self.assertRaises(ValueError):
+            self.thread.set_velocity_unit("furlongs")
+
+    def test_a_unit_change_corrects_the_pitch_just_written_instead_of_adding_one(self):
+        # The iPad shows mph, the menu said km/h: 80.3 was written as km/h.
+        written, payloads, units = self.recording([reading(80.3, 2100, "12:30", 90.0)] * 4
+                                                  + [reading(70.0, 1900, "11:00", 80.0)] * 2)
+        replaced = []
+        self.thread._writer.replace_entry = (
+            lambda entry_id, player, metrics: replaced.append((entry_id, metrics)) or entry_id)
+        self.read_screen(2)
+        self.assertEqual((len(written), written[0].velocity_mph), (1, 80.3))
+        self.thread.set_velocity_unit("mph")
+        gate = SimpleNamespace(update=lambda screen: True, reset=lambda: None, settled=True)
+        self.thread._gate = gate
+        with patch.object(self.thread, "_request_ocr"):
+            self.thread._feed_gate("screen", 10)  # the gate starts over: the same screen
+        for index in (10, 11):
+            self.thread._process_ocr_frame(FRAME, index, self.thread._screen_number)
+        self.assertEqual(len(written), 1)  # not a second pitch
+        [(entry_id, metrics)] = replaced
+        self.assertEqual((entry_id, metrics.velocity_mph), (1, 129.2))
+        self.assertEqual([pitch["velocity_mph"] for pitch in self.thread._recorded], [129.2])
+        self.assertEqual((payloads[-1]["entry_id"], payloads[-1]["velocity_mph"]), (1, 129.2))
+        with patch.object(self.thread, "_request_ocr"):
+            self.thread._feed_gate("screen", 20)  # the next pitch is a new one again
+        for index in (20, 21):
+            self.thread._process_ocr_frame(FRAME, index, self.thread._screen_number)
+        self.assertEqual((len(written), len(replaced)), (2, 1))
+        self.assertEqual(units, ["kph", "kph", "mph", "mph", "mph", "mph"])
+
+    def test_a_unit_change_after_the_screen_moved_on_adds_nothing_twice(self):
+        written, _, _ = self.recording([reading(75.1, 1848, "12:46", 95.2)] * 2)
+        self.read_screen(2)
+        self.thread._forget_screen()  # Rapsodo shows another screen, not read yet
+        self.thread.set_velocity_unit("mph")
+        self.assertIsNone(self.thread._unit_fix)  # nothing written from the screen shown now
+
+    def test_a_reading_of_a_screen_that_changed_meanwhile_is_dropped(self):
+        written, _, _ = self.recording([reading(75.1)] * 3)
+        self.thread._forget_screen()
+        number = self.thread._screen_number
+        self.thread._process_ocr_frame(FRAME, 1, number)
+        self.thread._forget_screen()  # new numbers while the second reading was taken
+        self.thread._process_ocr_frame(FRAME, 2, number)
+        self.assertIsNone(self.thread._readings)
+        self.thread.set_velocity_unit("mph")  # also when the unit changes
+        self.thread._process_ocr_frame(FRAME, 3, number)
+        self.assertEqual(written, [])
+        self.assertTrue(self.thread._gate_restart)  # the screen is read again, in mph
+
+    def test_the_settled_screen_is_read_again_when_wanted(self):
+        asked = []
+        gate = SimpleNamespace(update=lambda screen: False, settled=True, reset=lambda: None)
+        self.thread._gate = gate
+        with patch.object(self.thread, "_request_ocr",
+                          side_effect=lambda screen, frame_index: asked.append(frame_index)):
+            self.thread._feed_gate("screen", 5)  # read, no more wanted
+            self.thread._more_wanted = True
+            self.thread._feed_gate("screen", 6)
+            self.thread._feed_gate("screen", 7)  # once
+            gate.settled = False
+            self.thread._more_wanted = True
+            self.thread._feed_gate("screen", 8)  # changing: wait
+            number = self.thread._screen_number
+            gate.update = lambda screen: True
+            self.thread._feed_gate("screen", 9)  # new numbers
+        self.assertEqual(asked, [6, 9])
+        self.assertEqual(self.thread._screen_number, number + 1)
+        self.assertFalse(self.thread._more_wanted)
 
     def test_no_source_reads_nothing(self):
         FakeCapture.frame = capture(SQUEEZED)
@@ -318,6 +530,30 @@ class OcrImportTests(unittest.TestCase):
         self.assertEqual(most[0], 1)
         self.assertEqual(reader.readtext("crop", detail=1), ["crop"])
         self.assertEqual(reader.device, "cuda")
+
+
+class DataWriterTests(unittest.TestCase):
+    def test_an_entry_is_replaced_in_place(self):
+        try:
+            from Src.rapsodo.RapsodoMetricsOCRV2.core.data_writer import DataWriter
+            from Src.rapsodo.RapsodoMetricsOCRV2.modes.pitching import PitchMetrics
+        except ImportError:
+            self.skipTest("pytesseract is not installed")
+        import json
+        import Src.rapsodo.RapsodoMetricsOCRV2.config as config
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        folder = Path(temp.name)
+        with patch.object(config, "BACKUP_DIR", str(folder / "backup")):
+            writer = DataWriter(str(folder / "pitching.json"), "pitching", "s1",
+                                velocity_source_unit="kph", break_source_unit="cm")
+        self.assertEqual(writer.write_entry("1", PitchMetrics(velocity_mph=80.3)), 1)
+        self.assertEqual(writer.write_entry("1", PitchMetrics(velocity_mph=120.0)), 2)
+        self.assertEqual(writer.replace_entry(1, "1", PitchMetrics(velocity_mph=129.2)), 1)
+        entries = json.loads((folder / "pitching.json").read_text(encoding="utf-8"))["entries"]
+        self.assertEqual([(e["entry_id"], e["velocity_kph(球速)"]) for e in entries],
+                         [(1, 129.2), (2, 120.0)])
+        self.assertEqual(writer.replace_entry(9, "1", PitchMetrics(velocity_mph=99.0)), 3)  # unknown: added
 
 
 if __name__ == "__main__":

@@ -6,6 +6,7 @@ only hardware read-back values, after a successful write.
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
+import logging
 import math
 import os
 from pathlib import Path
@@ -16,6 +17,30 @@ import yaml
 
 
 FALLBACK_FPS = 179.0
+# What the camera-parameter page changes. They are kept per camera (serial), not per role:
+# the front YAML is shared by whichever camera is in front (it differs between right- and
+# left-handed pitchers), so one camera's exposure would otherwise move to the other.
+TUNED_SECTIONS = ("exposure_settings", "gain_settings", "white_balance_settings", "lens_settings")
+
+
+def load_serial_settings(config, path):
+    """Overlay one camera's own saved values (written by CameraSettings) on its role config.
+    A missing or unreadable file leaves the role config as it is."""
+    if not path:
+        return config
+    try:
+        with open(path, "r", encoding="utf-8") as stream:
+            saved = yaml.safe_load(stream)
+    except FileNotFoundError:
+        return config
+    except (OSError, yaml.YAMLError) as exc:
+        logging.warning("Cannot read camera settings %s: %s", path, exc)
+        return config
+    if isinstance(saved, dict):
+        for section in TUNED_SECTIONS:
+            if isinstance(saved.get(section), dict):
+                config.setdefault(section, {}).update(saved[section])
+    return config
 
 
 def choose_frame_rate(requested, maximum, fallback=FALLBACK_FPS):
@@ -202,7 +227,16 @@ class CameraSettings:
                     raise
 
     def _save(self, config):
-        path = Path(self.camera.config_yaml_path)
+        """This camera's own file (settings_path) gets the tuned sections; a camera without
+        one (older callers) writes the whole config to its role YAML as before."""
+        own = getattr(self.camera, "settings_path", None)
+        if own:
+            path = Path(own)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            config = {"serial_number": str(self.camera.serial_number),
+                      **{section: config[section] for section in TUNED_SECTIONS if section in config}}
+        else:
+            path = Path(self.camera.config_yaml_path)
         filename = None
         try:
             with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,

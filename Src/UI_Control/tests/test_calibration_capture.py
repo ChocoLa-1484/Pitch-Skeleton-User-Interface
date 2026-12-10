@@ -230,6 +230,57 @@ class CalibrationCaptureTests(unittest.TestCase):
         self.assertIn("內參", window._set_tuning_open(True))
         self.assertIsNone(window.tune_capture)
 
+    def test_hand_choice_fills_that_hands_cameras_and_reconnects_the_settings_tab(self):
+        cameras = [(sn, "model") for sn in "ABCD"]
+        with patch.object(self.calib, "list_cameras", return_value=cameras), \
+             patch.object(self.gui.calib_store, "load_roles", return_value=None), \
+             patch.object(self.gui.calib_store, "load_intrinsics", return_value={}):
+            window = self.gui.CalibrationWindow()
+        self.addCleanup(window.close)
+        serials = {"right": ("A", "B"), "left": ("C", "D")}
+        started = []
+        with patch.object(self.gui, "profile_serials", side_effect=lambda hand: serials[hand]), \
+             patch.object(self.gui.CaptureWorker, "start", lambda worker: started.append(worker.roles)), \
+             patch.object(self.gui, "stop_worker", return_value=True):
+            window.set_hand("right")
+            window.setup_hand.setCurrentIndex(window.setup_hand.findData("left"))
+            self.assertEqual((window.front_combo.currentText(), window.side_combo.currentText()), ("C", "D"))
+            self.assertEqual(window.tuning_hand.currentData(), "left")  # both menus show it
+            window.tabs.setCurrentWidget(window.tuning)
+            window.tuning.open_box.setChecked(True)
+            window.tuning_hand.setCurrentIndex(window.tuning_hand.findData("right"))
+            self.assertEqual(window.setup_hand.currentData(), "right")
+            window.tabs.setCurrentIndex(0)
+        self.assertEqual(started, [("C", "D"), ("A", "B")])  # reconnected with the right-handed pair
+        self.assertEqual((window.front_combo.currentText(), window.side_combo.currentText()), ("A", "B"))
+        window.state = "capture"  # a session in progress keeps its cameras
+        self.addCleanup(setattr, window, "state", "setup")
+        window.tuning_hand.setCurrentIndex(window.tuning_hand.findData("left"))
+        self.assertEqual((window.hand, window.tuning_hand.currentData()), ("right", "right"))
+
+    def wizard_for(self, hand, connected):
+        """The wizard opened when `hand` was last chosen; camera_roles.json has the right pair."""
+        serials = {"right": ("A", "B"), "left": ("C", "D")}
+        with patch.object(self.calib, "list_cameras", return_value=[(sn, "model") for sn in connected]), \
+             patch.object(self.gui.calib_store, "load_roles", return_value=("A", "B")), \
+             patch.object(self.gui.calib_store, "load_intrinsics", return_value={}), \
+             patch.object(self.gui.calib_store, "session_hand", return_value=hand), \
+             patch.object(self.gui, "profile_serials", side_effect=lambda h: serials[h]):
+            window = self.gui.CalibrationWindow()
+        self.addCleanup(window.close)
+        return window
+
+    def test_the_wizard_opens_with_the_pair_of_the_hand_it_shows(self):
+        window = self.wizard_for("left", "ABCD")
+        self.assertEqual(window.setup_hand.currentData(), "left")
+        self.assertEqual((window.front_combo.currentText(), window.side_combo.currentText()), ("C", "D"))
+
+    def test_a_hand_whose_cameras_are_not_connected_says_so(self):
+        window = self.wizard_for("left", "AB")
+        # Only connected cameras are offered for a new capture, and the log says why.
+        self.assertEqual((window.front_combo.currentText(), window.side_combo.currentText()), ("A", "B"))
+        self.assertIn("左投相機 SNC、SND 沒有連接", window.log_area.toPlainText())
+
     def test_same_serial_twice_is_refused_by_the_settings_tab(self):
         with patch.object(self.calib, "list_cameras", return_value=[]),              patch.object(self.gui.calib_store, "load_roles", return_value=None),              patch.object(self.gui.calib_store, "load_intrinsics", return_value={}):
             window = self.gui.CalibrationWindow()

@@ -243,6 +243,9 @@ class PlayerUiTests(unittest.TestCase):
         self.assertEqual(context["pitcher"]["recording_venue"], "台鋼牛棚")
 
         tab.set_current_player(None)
+        # Back to 「未登記」: the roster player's name does not stay; the pitcher is UnNamed.
+        self.assertEqual(tab.ui.PitcherID.text(), "UnNamed")
+        self.assertFalse(tab.ui.PitcherID.isReadOnly())
         tab.ui.PitcherID.setText("chen ta 7")
         tab.venueCombo.setCurrentIndex(tab.venueCombo.findData("實驗室"))  # the session menu decides
         with patch.object(module, "RECORD_DIR", self.root), \
@@ -262,6 +265,19 @@ class PlayerUiTests(unittest.TestCase):
             tab._prepare_recording_paths()
         self.assertEqual(Path(tab.output_dir).parent.name, "UnNamed")
         self.assertIn("_UnNamed_P01", tab.video_filename_2)
+        tab.onPitcherIDConfirmed()  # 「確定」 with the box cleared shows UnNamed again
+        self.assertEqual(tab.ui.PitcherID.text(), "UnNamed")
+
+    def test_unregistered_pitcher_starts_as_unnamed(self):
+        module = self.pitch_widget
+        with patch.object(module.PosePitchTabControl, "load_video_list"):
+            tab = module.PosePitchTabControl(SimpleNamespace(setImageSize=Mock()))
+        self.addCleanup(tab.deleteLater)
+        self.assertIsNone(tab.current_player)
+        self.assertEqual(tab.ui.PitcherID.text(), "UnNamed")
+        tab.ui.PitcherID.setText("Lin")
+        tab.set_current_player(None)  # still unregistered: a typed name is kept
+        self.assertEqual(tab.ui.PitcherID.text(), "Lin")
 
 
 class PlayerEditorTests(unittest.TestCase):

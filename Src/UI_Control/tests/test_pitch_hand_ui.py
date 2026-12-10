@@ -6,6 +6,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+import numpy as np
+
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 os.environ["QT_QPA_FONTDIR"] = "C:/Windows/Fonts"
 
@@ -146,7 +148,8 @@ class PitchHandUiTests(unittest.TestCase):
         self.assertEqual(grid.getItemPosition(grid.indexOf(ui.pictureButton))[:2], (1, 0))
         self.assertEqual(grid.getItemPosition(grid.indexOf(record))[:2], (1, 1))
         self.assertEqual(type(record), type(ui.pictureButton))
-        with patch.object(tab, "startRecording") as start,                 patch.object(tab.camera, "stop_recording", return_value=([], 0.0)) as stop:
+        with patch.object(tab, "startRecording", return_value=True) as start, \
+                patch.object(tab.camera, "stop_recording", return_value=None) as stop:
             record.click()
             start.assert_called_once()
             self.assertTrue(ui.recordCheckBox.isChecked())
@@ -156,49 +159,77 @@ class PitchHandUiTests(unittest.TestCase):
         self.assertFalse(ui.recordCheckBox.isChecked())
         self.assertEqual(record.text(), "開始錄影")
 
-    def test_closing_the_camera_while_recording_writes_it_and_keeps_every_writer(self):
+    def fake_recording(self, tab, count=1):
+        """Recordings without hardware: the tab's own start and stop paths, recorders mocked.
+        Files would go to temp folders. Returns the recorders and the camera's open state at
+        each stop."""
         import Src.UI_Control.widgets.camera_widget as camera_widget
-        import Src.UI_Control.widgets.pitch_widget as pitch_widget
+        camera = tab.camera
+        recorders = [Mock(isFinished=Mock(return_value=False), paths=("CF.mp4", "CS.mp4"),
+                          seconds=Mock(return_value=1.0), phase="recording", percent=0,
+                          problem="", error="") for _ in range(count)]
+        pending, stops = iter(recorders), []
+
+        def start(front, side, on_ready=None):
+            camera.recorder = next(pending)
+            if on_ready is not None:
+                on_ready(camera.recorder)  # before it starts, like the real one
+            camera.manual_recording = True
+            camera.video_path, camera.video_path_2 = front, side
+            return True
+
+        def stop():
+            if not camera.manual_recording:
+                return None
+            stops.append(camera.is_opened)
+            camera.manual_recording = False
+            return camera.recorder
+
+        def paths(start_time=None):
+            tab.output_dir = self.temp.name
+            tab.video_filename = os.path.join(self.temp.name, "CF.mp4")
+            tab.video_filename_2 = os.path.join(self.temp.name, "CS.mp4")
+        for patcher in (patch.object(camera, "startRecording", side_effect=start),
+                        patch.object(camera, "recording_refusal", return_value=""),
+                        patch.object(camera, "video_thread", SimpleNamespace(
+                            serial_front="front", serial_side="side-R", frame_ready=Mock(),
+                            stop_capture=Mock(), wait=Mock(), deleteLater=Mock())),
+                        patch.object(camera, "stop_recording", side_effect=stop),
+                        patch.object(camera_widget, "MANUAL_RECORD_DIR", Path(self.temp.name)),
+                        patch.object(tab, "_prepare_recording_paths", side_effect=paths, create=True)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.addCleanup(setattr, camera, "manual_recording", False)
+        for recorder in recorders:  # or closing the window waits for them
+            self.addCleanup(setattr, recorder.isFinished, "return_value", True)
+        return recorders, stops
+
+    def test_closing_the_camera_while_recording_writes_it_and_keeps_every_writer(self):
         window = self.window
-        for tab, module, kept in ((window.camera_tab, camera_widget, "manual_writers"),
-                                  (window.pitch_tab, pitch_widget, "_writers")):
+        for tab, kept in ((window.camera_tab, "manual_writers"), (window.pitch_tab, "_writers")):
             with self.subTest(tab=type(tab).__name__):
                 self.opened_camera(tab)
-                writers = [Mock(isFinished=Mock(return_value=False)) for _ in range(2)]
-                camera_open = []
-                stop = lambda: camera_open.append(tab.camera.is_opened) or ([object()], 180.0)
-                with patch.object(tab, "startRecording"), \
-                        patch.object(tab.camera, "video_path", "CF.mp4", create=True), \
-                        patch.object(tab.camera, "video_path_2", "CS.mp4", create=True), \
-                        patch.object(tab.camera, "stop_recording", side_effect=stop), \
-                        patch.object(module, "FramesToVideoWriterThread", side_effect=writers):
-                    tab.ui.recordCheckBox.setChecked(True)
-                    tab.ui.recordCheckBox.setChecked(False)  # still being written ...
-                    tab.ui.recordCheckBox.setChecked(True)  # ... when the next one starts
-                    tab.ui.cameraCheckBox.setChecked(False)  # 中斷相機 while recording
-                self.assertEqual(camera_open, [True, True])  # frames taken before the camera closed
+                recorders, stops = self.fake_recording(tab, 2)
+                tab.ui.recordCheckBox.setChecked(True)
+                tab.ui.recordCheckBox.setChecked(False)  # still being written ...
+                tab.ui.recordCheckBox.setChecked(True)  # ... when the next one starts
+                tab.ui.cameraCheckBox.setChecked(False)  # 中斷連接 while recording
+                self.assertEqual(stops, [True, True])  # stopped before the camera closed
                 self.assertFalse(tab.ui.recordCheckBox.isChecked())
-                for writer in writers:
-                    writer.start.assert_called_once()
-                self.assertEqual(getattr(tab, kept), writers)  # neither dropped while running
-                for writer in writers:
-                    writer.isFinished.return_value = True  # or closing the window waits for them
+                self.assertEqual(getattr(tab, kept), recorders)  # neither dropped while running
+                for recorder in recorders:
+                    recorder.saved.connect.assert_called_once()
+                    recorder.failed.connect.assert_called_once()
+                    recorder.progress.connect.assert_called_once()
 
-    def test_closing_the_window_saves_the_recording_and_waits_until_it_is_written(self):
-        import Src.UI_Control.widgets.camera_widget as camera_widget
+    def test_closing_the_window_stops_the_recording_and_waits_until_it_is_written(self):
         window, tab = self.window, self.window.camera_tab
         self.opened_camera(tab)
-        writer = Mock(isFinished=Mock(return_value=False))
-        with patch.object(tab, "startRecording"), \
-                patch.object(tab.camera, "video_path", "CF.mp4", create=True), \
-                patch.object(tab.camera, "video_path_2", "CS.mp4", create=True), \
-                patch.object(tab.camera, "stop_recording", return_value=([object()], 180.0)) as stop, \
-                patch.object(camera_widget, "FramesToVideoWriterThread", return_value=writer):
-            tab.ui.recordCheckBox.setChecked(True)
-            window.show()
-            self.assertFalse(window.close())  # still writing: the window stays
-        stop.assert_called_once()  # the recording in progress was saved, not dropped
-        writer.start.assert_called_once()
+        [recorder], stops = self.fake_recording(tab)
+        tab.ui.recordCheckBox.setChecked(True)
+        window.show()
+        self.assertFalse(window.close())  # still writing: the window stays
+        self.assertEqual(stops, [True])  # the recording in progress was stopped and kept
         self.assertFalse(tab.ui.cameraCheckBox.isChecked())
         self.assertTrue(window.isVisible())
         dialog, timer = window._write_wait
@@ -208,11 +239,168 @@ class PitchHandUiTests(unittest.TestCase):
         self.assertEqual(window._write_wait, (dialog, timer))
         window._check_writes_before_close()
         self.assertTrue(window.isVisible())
-        writer.isFinished.return_value = True
+        recorder.isFinished.return_value = True
         window._check_writes_before_close()  # what the timer runs
         self.assertFalse(window.isVisible())
         self.assertIsNone(window._write_wait)
         self.assertFalse(timer.isActive())
+
+    def test_camera_tab_shows_recording_time_writing_progress_and_the_saved_video(self):
+        tab = self.window.camera_tab
+        self.opened_camera(tab)
+        [recorder], _ = self.fake_recording(tab)
+        tab.recordButton.click()
+        self.assertIn("錄影中 00:00", tab.statusLabel.text())
+        tab.camera.manual_record_seconds = Mock(return_value=75.4)
+        tab.camera.manual_record_problem = Mock(return_value="")
+        tab.camera.lost = Mock(return_value="")
+        tab.camera.take_latest_frames = Mock(return_value=None)
+        for name in ("manual_record_seconds", "manual_record_problem", "lost", "take_latest_frames"):
+            self.addCleanup(delattr, tab.camera, name)
+        tab.analyzeFrame()
+        self.assertIn("錄影中 01:15", tab.statusLabel.text())  # no 15-second limit any more
+        self.assertTrue(tab.camera.manual_recording)
+        tab.recordButton.click()
+        self.assertIn("影片寫入中 0%", tab.statusLabel.text())
+        recorder.phase = "writing"
+        with patch.object(tab, "sender", return_value=recorder):
+            tab._record_progress(42)
+        self.assertIn("影片寫入中 42%", tab.statusLabel.text())
+        tab._record_saved("D:/影片/CF.mp4", "D:/影片/CS.mp4", 900, 180.0)
+        self.assertIn("影片已儲存", tab.statusLabel.text())
+        self.assertIn("900 幀", tab.statusLabel.text())
+        with patch.object(self.main.QMessageBox, "warning") as warning:
+            tab._record_failed("disk full")
+        warning.assert_called_once()
+        self.assertIn("disk full", tab.statusLabel.text())
+
+    def test_recording_stops_with_a_reason_when_the_disk_cannot_keep_it(self):
+        for tab in (self.window.camera_tab, self.window.pitch_tab):
+            with self.subTest(tab=type(tab).__name__):
+                self.opened_camera(tab)
+                _, stops = self.fake_recording(tab)
+                tab.ui.recordCheckBox.setChecked(True)
+                camera = tab.camera
+                camera.manual_record_problem = Mock(return_value="硬碟寫入速度跟不上")
+                camera.lost = Mock(return_value="")
+                camera.take_latest_frames = Mock(return_value=(np.zeros((8, 8, 3), np.uint8),) * 2)
+                camera.auto_record_complete = Mock(return_value=False)
+                for name in ("manual_record_problem", "lost", "take_latest_frames", "auto_record_complete"):
+                    self.addCleanup(delattr, camera, name)
+                with patch.object(self.main.QMessageBox, "warning") as warning, \
+                        patch.object(tab, "updateFrame", create=True):
+                    tab.analyzeFrame()
+                warning.assert_called_once()
+                self.assertEqual(stops, [True])
+                self.assertFalse(tab.ui.recordCheckBox.isChecked())
+
+    def test_a_refused_recording_leaves_the_button_off_and_no_folder_behind(self):
+        import Src.UI_Control.widgets.camera_widget as camera_widget
+        import Src.UI_Control.widgets.pitch_widget as pitch_widget
+        record_root = Path(self.temp.name) / "Record"
+        for module, name in ((camera_widget, "MANUAL_RECORD_DIR"), (pitch_widget, "RECORD_DIR")):
+            patcher = patch.object(module, name, record_root)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        for tab in (self.window.camera_tab, self.window.pitch_tab):
+            with self.subTest(tab=type(tab).__name__):
+                self.opened_camera(tab)
+                camera = tab.camera
+                with patch.object(camera, "video_thread", SimpleNamespace(serial_front="front", serial_side="side-R")), \
+                        patch.object(camera, "recording_refusal", return_value="磁碟剩餘空間不足（1.0 GB）"), \
+                        patch.object(camera, "startRecording") as start, \
+                        patch.object(tab, "_prepare_recording_paths", create=True) as prepare, \
+                        patch.object(self.main.QMessageBox, "warning") as warning:
+                    if tab is self.window.camera_tab:
+                        tab.recordButton.click()
+                        self.assertFalse(tab.recordButton.isChecked())
+                        self.assertEqual(tab.recordButton.text(), "開始錄影")
+                    else:
+                        tab.ui.recordCheckBox.setChecked(True)
+                warning.assert_called_once()
+                self.assertIn("空間不足", warning.call_args[0][2])
+                start.assert_not_called()
+                prepare.assert_not_called()  # no pitch folder, no pitch number used
+                self.assertFalse(tab.ui.recordCheckBox.isChecked())
+                self.assertFalse(record_root.exists())
+
+    def test_a_recording_that_failed_says_so_once_and_not_writing(self):
+        for tab in (self.window.camera_tab, self.window.pitch_tab):
+            with self.subTest(tab=type(tab).__name__):
+                self.opened_camera(tab)
+                [recorder], stops = self.fake_recording(tab)
+                tab.ui.recordCheckBox.setChecked(True)
+                # The raw file could not be written: the recorder's failed signal showed why.
+                recorder.problem, recorder.error, recorder.phase = "", "無法建立暫存檔", "failed"
+                camera = tab.camera
+                camera.lost = Mock(return_value="")
+                camera.take_latest_frames = Mock(return_value=(np.zeros((8, 8, 3), np.uint8),) * 2)
+                camera.auto_record_complete = Mock(return_value=False)
+                for name in ("lost", "take_latest_frames", "auto_record_complete"):
+                    self.addCleanup(delattr, camera, name)
+                with patch.object(self.main.QMessageBox, "warning") as warning, \
+                        patch.object(tab, "updateFrame", create=True):
+                    tab.analyzeFrame()
+                warning.assert_not_called()  # no second warning
+                self.assertEqual(stops, [True])
+                self.assertFalse(tab.ui.recordCheckBox.isChecked())
+                status = tab.statusLabel if tab is self.window.camera_tab else tab.ui.RecordStatelabel
+                self.assertNotIn("寫入中", status.text())
+                self.assertNotIn("寫入影片中", status.text())
+                self.assertIn("失敗", status.text())
+
+    def test_a_video_saved_before_the_stop_is_not_shown_as_writing(self):
+        tab = self.window.camera_tab
+        self.opened_camera(tab)
+        [recorder], _ = self.fake_recording(tab)
+        tab.recordButton.click()
+        tab._record_saved("D:/影片/CF.mp4", "D:/影片/CS.mp4", 30, 180.0)
+        recorder.phase = "saved"  # (the disk-full stop wrote it before this stop)
+        tab.recordButton.click()
+        self.assertIn("影片已儲存", tab.statusLabel.text())
+
+    def test_a_lost_camera_shows_disconnected_and_why(self):
+        for tab in (self.window.camera_tab, self.window.pitch_tab):
+            with self.subTest(tab=type(tab).__name__):
+                self.opened_camera(tab)
+                tab.camera.lost = Mock(return_value="相機超過 3 秒沒有送出完整畫面")
+                self.addCleanup(delattr, tab.camera, "lost")
+                with patch.object(self.main.QMessageBox, "warning") as warning:
+                    tab.analyzeFrame()
+                warning.assert_called_once()
+                self.assertIn("3 秒", warning.call_args[0][2])
+                self.assertFalse(tab.ui.cameraCheckBox.isChecked())
+                self.assertEqual(tab.ui.cameraCheckBox.text(), "連接相機")
+                self.assertFalse(tab.camera.is_opened)
+
+    def test_switching_hand_keeps_the_live_skeleton_on(self):
+        tab = self.window.pitch_tab
+        self.opened_camera(tab)
+        tab.ui.showSkeletonCheckBox.setCheckState(2)
+        self.addCleanup(tab.ui.showSkeletonCheckBox.setCheckState, 0)
+        self.assertTrue(self.window.set_pitch_hand("left"))
+        self.assertTrue(tab.camera.is_opened)  # reopened with the left-handed pair
+        self.assertTrue(tab.ui.showSkeletonCheckBox.isChecked())
+        self.assertEqual(tab.pose_estimater_2.pitch_hand_id, 9)  # analysed as left-handed
+
+    def test_a_failed_connection_leaves_the_button_ready_to_try_again(self):
+        for tab in (self.window.camera_tab, self.window.pitch_tab):
+            with self.subTest(tab=type(tab).__name__):
+                button = tab.ui.cameraCheckBox
+                texts = []
+                def fail(on):
+                    if on:
+                        texts.append((button.text(), button.isEnabled()))  # while it connects
+                        raise RuntimeError("Spinnaker: camera in use")
+                    return (0, 0, 0)
+                with patch.object(tab.camera, "toggleCamera", side_effect=fail), \
+                        patch.object(self.main.QMessageBox, "warning") as warning:
+                    button.click()
+                self.assertEqual(texts, [("連接中…", False)])
+                warning.assert_called_once()
+                self.assertIn("camera in use", warning.call_args[0][2])
+                self.assertEqual((button.isChecked(), button.text(), button.isEnabled()),
+                                 (False, "連接相機", True))
 
     def test_photos_are_stored_under_the_camera_serials(self):
         import numpy as np
@@ -227,6 +415,12 @@ class PitchHandUiTests(unittest.TestCase):
         tab.savePicture()
         self.assertTrue((tab.photo_dir / "cf_111" / "01.jpg").exists())
         self.assertTrue((tab.photo_dir / "cs_222" / "01.jpg").exists())
+        self.assertIn("照片已儲存（第 01 組）", tab.statusLabel.text())
+        tab.photo_dir = Path(self.temp.name) / "照片"  # cv2.imwrite alone cannot write here
+        tab.savePicture()
+        self.assertTrue((tab.photo_dir / "cf_111" / "01.jpg").stat().st_size > 0)
+        tab.savePicture()
+        self.assertIn("第 02 組", tab.statusLabel.text())
 
     def test_camera_boxes_are_level_with_the_settings_panel(self):
         from PyQt5.QtCore import QPoint
