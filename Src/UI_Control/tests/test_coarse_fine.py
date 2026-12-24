@@ -19,7 +19,7 @@ sys.path.insert(0, str(UI_DIR.parents[1]))
 
 from Src.analysis.coarse_fine import coarse_step, coarse_events, dense_window
 from Src.analysis.pitch_events import detect_pitch_events, PitchEvents
-from Src.UI_Control.tests.test_pitch_events import pitch_rows
+from Src.UI_Control.tests.test_pitch_events import ARM, delivery, pitch_rows, pose_table
 
 LEAD, TAIL = 90, 90
 
@@ -46,6 +46,22 @@ class CoarseFineRules(unittest.TestCase):
         df = pd.DataFrame([{'frame_number': i, 'person_id': 1, 'keypoints': p} for i, p in enumerate(poses)])
         events = coarse_events(df, 180, 3)
         self.assertEqual((events.fc, events.mer, events.br), (LEAD + 30, LEAD + 45, LEAD + 51))
+
+    def test_dense_frames_hold_the_release_of_an_arm_the_head_hides(self):
+        # The coarse pass sees every third frame. Taking the raised arm for the release put
+        # the dense frames before the real one, so the fine pass could not find it either.
+        p = delivery()
+        p[:, 16, 0] += np.interp(np.arange(150), [85, 104], [0., 360.])  # pivot foot steps past
+        p[94:108, ARM, 2] = .3
+        for hand in ('right', 'left'):
+            df = pose_table(p, hand)
+            first, last = dense_window(coarse_events(df, 180, 3, hand), 180, 150)
+            exact = detect_pitch_events(df, 180, hand)
+            self.assertLessEqual(first, exact.fc)
+            self.assertGreaterEqual(last, 108)
+            scanned = df[(df.frame_number % 3 == 0) | df.frame_number.between(first, last)]
+            events = detect_pitch_events(scanned, 180, hand)
+            self.assertEqual((events.fc, events.mer, events.br), (exact.fc, exact.mer, exact.br))
 
     def test_window_spans_contact_to_after_release(self):
         events = PitchEvents(fc=300, mer=330, br=340)

@@ -422,22 +422,23 @@ class ImageDrawer(SkeletonImageDrawer):
                 if stride_distance is not None and keypoints is not None:
                     self.keyframe_stride_distance = float(stride_distance)
                     metric = getattr(self.pose_analyzer.viewer3D, 'metric', False)
-                    left_ankle = keypoints[self.pose_analyzer.viewer3D.heel if metric else 15]
-                    if base_x is not None and np.isfinite(left_ankle[0]) and np.isfinite(left_ankle[1]):
+                    joints = self.pitch_joints
+                    foot = keypoints[self.pose_analyzer.viewer3D.heel if metric else joints.ankle]
+                    if base_x is not None and np.isfinite(foot[0]) and np.isfinite(foot[1]):
                         pts = np.array([
-                            (int(base_x), int(left_ankle[1]) + 70),
-                            (int(base_x), int(left_ankle[1]) + 100),
-                            (int(left_ankle[0]), int(left_ankle[1]) + 100),
-                            (int(left_ankle[0]), int(left_ankle[1]) + 70)
+                            (int(base_x), int(foot[1]) + 70),
+                            (int(base_x), int(foot[1]) + 100),
+                            (int(foot[0]), int(foot[1]) + 100),
+                            (int(foot[0]), int(foot[1]) + 70)
                         ], dtype=np.int32).reshape((-1, 1, 2))
                         cv2.polylines(img, [pts], False, (219, 124, 28), 5, cv2.LINE_AA)
-                    img, elbow_angle = self.draw_extended_angle(img, keypoints[6], keypoints[8], keypoints[10], offset=80, return_angle=True)
-                    img, knee_angle = self.draw_extended_angle(img, keypoints[15], keypoints[13], keypoints[11], offset=80, return_angle=True)
+                    img, elbow_angle = self.draw_extended_angle(img, keypoints[joints.shoulder], keypoints[joints.elbow], keypoints[joints.wrist], offset=80, return_angle=True)
+                    img, knee_angle = self.draw_extended_angle(img, keypoints[joints.ankle], keypoints[joints.knee], keypoints[joints.hip], offset=80, return_angle=True)
                                         
-                    img = self.draw_styled_metric(img, left_ankle, "後腳3D位移" if metric else "跨步距離", f"{stride_distance*100:.1f}", "cm", direction='right')
+                    img = self.draw_styled_metric(img, foot, "後腳3D位移" if metric else "跨步距離", f"{stride_distance*100:.1f}", "cm", direction='right')
                     if elbow_angle is not None and knee_angle is not None:
-                        img = self.draw_styled_metric(img, keypoints[8], "肘彎曲", f"{elbow_angle}", "°", direction='left', offset_y=-150)
-                        img = self.draw_styled_metric(img, keypoints[13], "膝彎曲", f"{knee_angle}", "°", direction='right', offset_y=-150)
+                        img = self.draw_styled_metric(img, keypoints[joints.elbow], "肘彎曲", f"{elbow_angle}", "°", direction='left', offset_y=-150)
+                        img = self.draw_styled_metric(img, keypoints[joints.knee], "膝彎曲", f"{knee_angle}", "°", direction='right', offset_y=-150)
             except Exception as e:
                 print(f"Error calculating stride distance: {e}")
         
@@ -466,11 +467,13 @@ class ImageDrawer(SkeletonImageDrawer):
                     else:
                         shoulder_angle = int(shoulder_angle)
                     self.keyframe_shoulder_angle = shoulder_angle
-                    img = self.draw_extended_angle(img, keypoints[10], keypoints[8], (keypoints[8][0] + 100, keypoints[8][1]), offset=0)
-                    img, knee_angle = self.draw_extended_angle(img, keypoints[15], keypoints[13], keypoints[11], offset=80, return_angle=True)
-                    img = self.draw_styled_metric(img, keypoints[6], "最大肩外旋角度", shoulder_angle, "°", direction='left')
+                    joints = self.pitch_joints
+                    elbow = keypoints[joints.elbow]
+                    img = self.draw_extended_angle(img, keypoints[joints.wrist], elbow, (elbow[0] + (100 if joints.wrist == 10 else -100), elbow[1]), offset=0)
+                    img, knee_angle = self.draw_extended_angle(img, keypoints[joints.ankle], keypoints[joints.knee], keypoints[joints.hip], offset=80, return_angle=True)
+                    img = self.draw_styled_metric(img, keypoints[joints.shoulder], "最大肩外旋角度", shoulder_angle, "°", direction='left')
                     if knee_angle is not None:
-                        img = self.draw_styled_metric(img, keypoints[13], "膝彎曲", f"{knee_angle}", "°", direction='right')
+                        img = self.draw_styled_metric(img, keypoints[joints.knee], "膝彎曲", f"{knee_angle}", "°", direction='right')
             except Exception as e:
                 print(f"Error getting shoulder_angle: {e}")
         
@@ -487,10 +490,11 @@ class ImageDrawer(SkeletonImageDrawer):
         self.keyframe_extension_distance = None
         try:
             keypoints = self.pose_estimater.getPersonDf(frame_num=frame_num, is_select=True, is_kpt=True)
+            joints = self.pitch_joints
             
             try:
-                # 繪製手腕軌跡（索引 10）
-                img = self._draw_keypoint_trajectory(img, frame_num, kpt_index=10, start_frame=start_frame)
+                # 繪製投球手腕軌跡
+                img = self._draw_keypoint_trajectory(img, frame_num, kpt_index=joints.wrist, start_frame=start_frame)
             except Exception as e:
                 print(f"Error drawing wrist trajectory: {e}")
 
@@ -506,7 +510,7 @@ class ImageDrawer(SkeletonImageDrawer):
                     else:
                         wrist_speed = float(wrist_speed)
                     self.keyframe_wrist_speed = wrist_speed
-                    img = self.draw_styled_metric(img, keypoints[10], "手腕速度", f"{wrist_speed:.1f}", "m/s", direction='left')
+                    img = self.draw_styled_metric(img, keypoints[joints.wrist], "手腕速度", f"{wrist_speed:.1f}", "m/s", direction='left')
             except Exception as e:
                 print(f"Error getting wrist_speed: {e}")
 
@@ -516,21 +520,22 @@ class ImageDrawer(SkeletonImageDrawer):
                 if extension_distance is not None and keypoints is not None:
                     base_x = self._get_baseline_right_ankle_x()
                     if base_x is not None:
+                        wrist_x, ankle_y = int(keypoints[joints.wrist][0]), int(keypoints[joints.ankle][1])
                         pts = np.array([
-                            (int(base_x), int(keypoints[15][1]) - 800),
-                            (int(base_x), int(keypoints[15][1]) - 830),
-                            (int(keypoints[10][0]), int(keypoints[15][1]) - 830),
-                            (int(keypoints[10][0]), int(keypoints[15][1]) - 800)
+                            (int(base_x), ankle_y - 800),
+                            (int(base_x), ankle_y - 830),
+                            (wrist_x, ankle_y - 830),
+                            (wrist_x, ankle_y - 800)
                         ], dtype=np.int32).reshape((-1, 1, 2))
                         cv2.polylines(img, [pts], False, (12, 170, 200), 5, cv2.LINE_AA)
-                    img, knee_angle = self.draw_extended_angle(img, keypoints[15], keypoints[13], keypoints[11], offset=80, return_angle=True)
+                    img, knee_angle = self.draw_extended_angle(img, keypoints[joints.ankle], keypoints[joints.knee], keypoints[joints.hip], offset=80, return_angle=True)
                     img = self.draw_styled_metric(
-                        img, keypoints[10], "初始腳跟至手腕3D距離" if getattr(self.pose_analyzer.viewer3D, 'metric', False) else "出手點距離", f"{extension_distance*100:.1f}", "cm",
+                        img, keypoints[joints.wrist], "初始腳跟至手腕3D距離" if getattr(self.pose_analyzer.viewer3D, 'metric', False) else "出手點距離", f"{extension_distance*100:.1f}", "cm",
                         direction='right', value_color=(255, 255, 0), label_color=(255, 255, 0)
                     )    
                     self.keyframe_extension_distance = float(extension_distance)        
                     if knee_angle is not None:
-                        img = self.draw_styled_metric(img, keypoints[13], "膝彎曲", f"{knee_angle}", "°", direction='right', offset_y=100)
+                        img = self.draw_styled_metric(img, keypoints[joints.knee], "膝彎曲", f"{knee_angle}", "°", direction='right', offset_y=100)
             except Exception as e:
                 print(f"Error calculating extension distance: {e}")
         
@@ -603,7 +608,7 @@ class ImageDrawer(SkeletonImageDrawer):
 
     def _get_baseline_right_ankle_x(self) -> float:
         """
-        獲取第1幀右腳踝的x位置作為基準點
+        獲取第1幀後腳踝（右投為右腳、左投為左腳）的x位置作為基準點
         
         Returns:
             float: x位置（像素），若無法計算則返回 None
@@ -615,19 +620,18 @@ class ImageDrawer(SkeletonImageDrawer):
             if keypoints is None or len(keypoints) < 17:
                 return None
             
-            # 右腳踝索引 16
-            right_ankle = keypoints[16][:2]  # 取 (x, y)
-            if right_ankle is None:
-                return None
-            
-            return float(right_ankle[0])  # 返回x座標
+            return float(keypoints[self.pitch_joints.rear_ankle][0])  # 返回x座標
         except Exception as e:
             print(f"Error getting baseline right ankle x: {e}")
             return None
 
+    def _start_rear_ankle(self, frames):
+        """起始站姿的後腳踝 3D 位置：第 2 幀；側面偏移大於 2 時該幀沒有 3D，改取最早的一幀。"""
+        return frames[2 if 2 in frames else min(frames)][self.pitch_joints.rear_ankle]
+
     def _calculate_stride_distance(self, frame_num: int) -> float:
         """
-        計算跨步距離（左右腳踝在 X 方向的距離）
+        計算跨步距離（前腳踝與起始後腳踝在 X 方向的距離）
         
         Returns:
             float: 距離（單位：米），若無法計算則返回 None
@@ -644,25 +648,20 @@ class ImageDrawer(SkeletonImageDrawer):
             if pts is None or len(pts) < 17:  # 需要至少17個關鍵點
                 return None
             
-            # 左腳踝索引 15，右腳踝索引 16
             if getattr(viewer3d, 'metric', False):
                 return viewer3d.displacement(frame_num)
-            left_ankle = pts[15]
-            right_ankle = viewer3d.all_3d_frames[2][16]
-            
-            if left_ankle is None or right_ankle is None:
-                return None
+            front_ankle = pts[self.pitch_joints.ankle]
+            rear_ankle = self._start_rear_ankle(viewer3d.all_3d_frames)
             
             # 只取 X 方向差值，並套用同樣的比例尺
-            distance = abs(float(left_ankle[0]) - float(right_ankle[0])) * 21.556
-            return distance
+            return abs(float(front_ankle[0]) - float(rear_ankle[0])) * 21.556
         except Exception as e:
             print(f"Error calculating stride distance: {e}")
             return None
         
     def _calculate_extension_distance(self, frame_num: int) -> float:
         """
-        計算伸展距離（X 方向距離）
+        計算伸展距離（投球手腕與起始後腳踝在 X 方向的距離）
         
         Returns:
             float: 距離（單位：米），若無法計算則返回 None
@@ -679,18 +678,13 @@ class ImageDrawer(SkeletonImageDrawer):
             if pts is None or len(pts) < 17:  # 需要至少17個關鍵點
                 return None
             
-            # 左手腕索引 9，右手腕索引 10
+            joints = self.pitch_joints
             if getattr(viewer3d, 'metric', False):
-                return viewer3d.displacement(frame_num, target_joint=10)
-            right_wrist = pts[10]
-            right_ankle = viewer3d.all_3d_frames[2][16]
-            
-            if right_wrist is None or right_ankle is None:
-                return None
+                return viewer3d.displacement(frame_num, target_joint=joints.wrist)
+            rear_ankle = self._start_rear_ankle(viewer3d.all_3d_frames)
             
             # 只取 x 方向的距離（投手伸展長度），並套用同樣的比例尺
-            distance_x = abs(float(right_wrist[0]) - float(right_ankle[0])) * 21.556
-            return distance_x
+            return abs(float(pts[joints.wrist][0]) - float(rear_ankle[0])) * 21.556
         except Exception as e:
             print(f"Error calculating extension distance: {e}")
             return None

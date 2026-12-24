@@ -29,6 +29,7 @@ from Src.UI_Control.controllers.selector import PersonSelector, KptSelector
 from Src.analysis.analyze import PoseAnalyzer
 from Src.UI_Control.rendering.vis_image import ImageDrawer
 from Src.UI_Control.rendering.release_points import release_point, draw_release_points
+from Src.UI_Control.rendering.view_image import show_in_view
 from Src.pose.detect_skeleton import PoseEstimater
 import pyqtgraph as pg
 from Src.pose.model import Model
@@ -265,8 +266,9 @@ class TaskThread(QThread):
         self.task = task
 
     def run(self):
+        task, self.task = self.task, None  # the thread object outlives the task's data (GBs of frames)
         try:
-            self.done.emit(self.task())
+            self.done.emit(task())
         except Exception as exc:
             traceback.print_exc()
             self.failed.emit(str(exc))
@@ -638,11 +640,7 @@ class PosePitchTabControl(QWidget):
                                                         Qt.SmoothTransformation))
 
     def resizeEvent(self, event):
-        new_size = event.size()
-        print(f"PoseCameraTabControl resized to: {new_size.width()}x{new_size.height()}")
-        # 在此執行你想要的操作
-        if self.video_loader.video_name is not None:
-            self.updateFrame(frame_num=self.ui.frameSlider.value())
+        # The replay frame is redrawn once the views have their new size (_refit_video_views).
         if self.video_loader.video_name is not None:
             if hasattr(self.ui, 'fcView') and self.ui.fcView.scene() is not None:
                 self._display_keyframe_image(self.foot_contact_frame, self.ui.fcView, keyframe_type='foot_contact')
@@ -655,6 +653,10 @@ class PosePitchTabControl(QWidget):
         QTimer.singleShot(0, self._refit_video_views)
 
     def _refit_video_views(self):
+        # The replay picture is drawn at the view's size: a paused video is redrawn at the new
+        # size (live frames are redrawn anyway).
+        if self.is_video and self.video_loader.video_name is not None and self.video_loader.total_frames:
+            self.updateFrame(frame_num=self.ui.frameSlider.value())
         for view in (self.ui.FrameView, self.ui.FrameView_2, self.ui.fcView, self.ui.merView, self.ui.brView):
             if view.scene() is not None and view.scene().items():
                 view.fitInView(view.scene().sceneRect(), Qt.KeepAspectRatio)
@@ -982,6 +984,10 @@ class PosePitchTabControl(QWidget):
             return  # A scan owns the pose estimators; wait for it to finish.
         if state == 2:
             self.reset()
+            if not self.video_loader.is_loading:
+                # The last clip's frames (about 7 GB after a pitch) are not shown live, and the
+                # camera's 3-second buffer and the next pitch need that memory.
+                self.video_loader.reset()
             self.ui.selectCheckBox.setCheckState(0)
             self.ui.showSkeletonCheckBox.setCheckState(0)
             self.ui.skeletonVideoCheckBox.setCheckState(0)
@@ -1497,7 +1503,6 @@ class PosePitchTabControl(QWidget):
 
     def toggleShowSkeleton(self, state:int):
         """Toggle skeleton detection and FPS control."""
-        print("skeleton state: "+ str(state))
         if state == 2 and self.ui.recordCheckBox.isChecked():
             self.ui.showSkeletonCheckBox.blockSignals(True)
             self.ui.showSkeletonCheckBox.setCheckState(0)
@@ -2085,7 +2090,9 @@ class PosePitchTabControl(QWidget):
                 return
             latest = self.camera.take_latest_frames()
             if latest is not None:
-                frame, frame_2 = latest[0].copy(), latest[1].copy()
+                # The capture thread makes new arrays for every pair and never touches them
+                # again, and drawing works on its own copy: no copy needed here.
+                frame, frame_2 = latest
                 t_detect = time.perf_counter()
                 if self.ui.showSkeletonCheckBox.isChecked() and self.is_live():
                     # Live skeletons are shown on both views; analysis uses the side one. On the
@@ -2100,10 +2107,7 @@ class PosePitchTabControl(QWidget):
                 t_analyze = time.perf_counter()
                 if self.is_pitching:
                     if self.ui.startPitchCheckBox.isChecked() and not self.ui.recordCheckBox.isChecked() and self.pose_estimater_2.person_id is None:
-                        self.ui.selectCheckBox.setCheckState(0)
-                        self.ui.showSkeletonCheckBox.setCheckState(0)
-                        self.ui.showSkeletonCheckBox.setCheckState(2)
-                        self.ui.selectCheckBox.setCheckState(2)
+                        self._select_pitcher()
                     self.pitherAnaylze()
                 analyze_ms = (time.perf_counter() - t_analyze) * 1000.0
                 t_draw = time.perf_counter()
@@ -2133,6 +2137,20 @@ class PosePitchTabControl(QWidget):
                     total_frames = self.camera.recorded_frame_count()
                     self.stopAutoRecording()
                     print(f"自動錄影結束，已錄製 {total_frames} 幀")
+
+    def _select_pitcher(self):
+        """Pitch analysis needs a selected pitcher: turn the skeleton and the selection on, and
+        pick the biggest person once the side camera sees someone. Nobody in view: nothing to do
+        until someone is (this runs on every live frame, so no checkbox is toggled in between)."""
+        if not self.ui.showSkeletonCheckBox.isChecked():
+            self.ui.showSkeletonCheckBox.setCheckState(2)
+        people = self.pose_estimater_2.pre_person_df
+        if people is None or people.empty:
+            return
+        if self.ui.selectCheckBox.isChecked():
+            self.toggleSelect(2)
+        else:
+            self.ui.selectCheckBox.setCheckState(2)
 
     def _camera_lost(self, reason):
         """The cameras stopped delivering images: show the button as disconnected (a manual
@@ -3436,21 +3454,14 @@ class PosePitchTabControl(QWidget):
                 self.view_scene = scene
             else:
                 self.view_scene_2 = scene
-        else:
-            scene.clear()
-        
+
         if image is None:
             # Avoid killing the whole app when frame extraction fails near video end.
+            scene.clear()
             print(f"[showImage] image is None, skip rendering. total_frames={self.video_loader.total_frames}")
             return
-        
-        h, w = image.shape[:2]
-        qImg = QImage(image, w, h, 3 * w, QImage.Format_RGB888).rgbSwapped()
-        
-        pixmap = QPixmap.fromImage(qImg)
-        
-        scene.addPixmap(pixmap)
-        scene.setSceneRect(0, 0, w, h)
+
+        show_in_view(image, scene, GraphicsView)
         GraphicsView.setScene(scene)
         GraphicsView.setAlignment(Qt.AlignLeft)
         GraphicsView.fitInView(scene.sceneRect(), Qt.KeepAspectRatio)

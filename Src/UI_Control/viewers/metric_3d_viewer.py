@@ -5,6 +5,7 @@ from pathlib import Path
 import numpy as np
 
 from Src.analysis.analysis_io import atomic_json
+from Src.analysis.body_angles import NECK, MID_HIP, arm_plane_angle, separation_angle
 from Src.calibration.chessboard_cross.chessboard_metric import triangulate
 from Src.analysis.metric_session import load_rig, DEFINITION
 from Src.UI_Control.viewers.triangulate_3d_viewer import Triangulate3DViewer
@@ -87,15 +88,15 @@ class MetricTriangulate3DViewer(Triangulate3DViewer):
 
     def compute_joint_velocity_causal(self, joint_idx, delta_t, frame_idx=None, ema_alpha=.3, window=5):
         # A missing frame or rejected joint breaks the derivative; never bridge a gap.
-        keys = sorted(self.all_3d_frames)
-        speeds = []
-        for key in keys:
-            current, previous = self.all_3d_frames[key], self.all_3d_frames.get(key - 1)
-            value = np.nan if previous is None else np.linalg.norm(current[joint_idx] - previous[joint_idx]) * self.fps
-            speeds.append(float(value))
-        if frame_idx is None:
-            return np.asarray(speeds)
-        return speeds[keys.index(frame_idx)] if frame_idx in keys else float('nan')
+        def speed(frame):
+            current, previous = self.all_3d_frames.get(frame), self.all_3d_frames.get(frame - 1)
+            if current is None or previous is None:
+                return float('nan')
+            return float(np.linalg.norm(current[joint_idx] - previous[joint_idx]) * self.fps)
+
+        if frame_idx is not None:
+            return speed(frame_idx)
+        return np.asarray([speed(frame) for frame in sorted(self.all_3d_frames)])
 
     compute_joint_velocity = compute_joint_velocity_causal
 
@@ -106,29 +107,13 @@ class MetricTriangulate3DViewer(Triangulate3DViewer):
         value = pts[left_idx, 0] - pts[right_idx, 0]
         return float(abs(value) if absolute else value)
 
-    def arm_cocking_angle(self, frame_idx=None):
-        p = self.all_3d_frames.get(frame_idx)
-        if p is None or not np.isfinite(p[[6, 8, 10, 18, 19]]).all():
-            return float('nan')
-        normal, torso = np.cross(p[6] - p[8], p[10] - p[8]), p[19] - p[18]
-        norm = np.linalg.norm(normal) * np.linalg.norm(torso)
-        return float(np.degrees(np.arccos(np.clip(np.dot(normal, torso) / norm, -1, 1)))) if norm > 1e-12 else float('nan')
+    def arm_cocking_angle(self, frame_idx=None, hand='right'):
+        points = self.all_3d_frames.get(frame_idx)
+        return float('nan') if points is None else arm_plane_angle(points, hand)
 
-    def calculate_angle_between_shoulder_hip_lines_signed(self, frame_idx=None):
-        p = self.all_3d_frames.get(frame_idx)
-        if p is None or not np.isfinite(p[[5, 6, 11, 12, 18, 19]]).all():
-            return float('nan')
-        axis = p[18] - p[19]
-        norm = np.linalg.norm(axis)
-        if norm < 1e-12:
-            return float('nan')
-        axis /= norm
-        shoulder, hip = p[6] - p[5], p[12] - p[11]
-        shoulder -= np.dot(shoulder, axis) * axis
-        hip -= np.dot(hip, axis) * axis
-        if min(np.linalg.norm(shoulder), np.linalg.norm(hip)) < 1e-12:
-            return float('nan')
-        return float(np.degrees(np.arctan2(np.dot(axis, np.cross(hip, shoulder)), np.dot(hip, shoulder))))
+    def calculate_angle_between_shoulder_hip_lines_signed(self, frame_idx=None, hand='right'):
+        points = self.all_3d_frames.get(frame_idx)
+        return float('nan') if points is None else separation_angle(points, points[NECK] - points[MID_HIP], hand)
 
     calculate_angle_between_shoulder_hip_lines = calculate_angle_between_shoulder_hip_lines_signed
 
@@ -139,10 +124,11 @@ class MetricTriangulate3DViewer(Triangulate3DViewer):
                 'calibration_snapshot': self.rig, 'fps': self.fps, 'first_camera': self.first_camera,
                 'reference_frame': self.reference_frame, 'heel_halpe_index': self.heel,
                 'measurement_definition': DEFINITION, 'distance_type': '3D Euclidean; not ground-plane distance',
-                'extension_definition': 'initial rear heel to release right wrist, 3D Euclidean',
+                'extension_definition': f"initial rear heel to release {'left' if self.heel == 24 else 'right'} wrist, 3D Euclidean",
                 'velocity_definition': 'backward difference between consecutive accepted frames; m/s',
                 'shoulder_angle_definition': 'forearm/upper-arm plane normal vs torso; not clinical external rotation',
-                'shoulder_hip_angle_definition': 'signed angle projected perpendicular to torso axis',
+                'shoulder_hip_angle_definition': 'signed angle projected perpendicular to torso axis; '
+                                                 'positive while the shoulders are behind the hips, for either hand',
                 'quality_limits': {'confidence_min': .5, 'reprojection_max_px': 3., 'ray_angle_min_deg': 1.}}
 
     def save_to_json(self, path=None):

@@ -172,6 +172,158 @@ class CompareReplayTests(unittest.TestCase):
         self.assertEqual((first.call_count, second.call_count), (12, 18))
         self.assertTrue(all(not estimator.person_df.empty for estimator in self.estimators))
 
+    def save_poses(self, suffix='', offset=None):
+        """Write each camera's poses as the 2D page (list) or the 3D page ({Analysis, records}) saves them."""
+        for index, estimator in enumerate(self.estimators):
+            name = ('CF', 'CS')[index % 2] + f'_{index // 2}'
+            rows = json.loads(estimator.person_df.to_json(orient='records'))
+            data = rows if offset is None else {'Analysis': {'frame_offset': offset}, 'records': rows}
+            (self.folder / f'{name}{suffix}.json').write_text(json.dumps(data), encoding='utf-8')
+            estimator.reset()
+
+    def test_2d_load_reads_the_release_json_a_both_view_analysis_saves_as_cf(self):
+        self.save_poses()
+        for group, (prep, fc) in enumerate(((2, 4), (3, 9))):
+            (self.folder / f'CF_{group}_BRandRapsodo.json').write_text(json.dumps({
+                'Analysis': {'frame_offset': 2},
+                'Keyframes': {'preparation_frame': prep, 'FC': {'frame': fc, 'stride_distance': 80.},
+                              'MER': {'frame': fc + 1, 'shoulder_angle': 170.}, 'BR': {'frame': fc + 2}}}),
+                encoding='utf-8')
+        self.tab.load2DProcessedData()
+        self.assertEqual((self.tab.preparation_frame, self.tab.preparation_frame_2), (2, 3))
+        self.assertEqual((self.tab.foot_contact_frame, self.tab.foot_contact_frame_2), (4, 9))
+        self.assertEqual((self.tab.video_loader.frame_offset, self.tab.video_loader_2.frame_offset), (2, 2))
+        self.assertIn('170', self.tab.ui.MER_label_3.text())
+        self.assertTrue(all(not estimator.person_df.empty for estimator in self.estimators))
+
+    def test_2d_load_takes_keyframes_found_again_from_the_side_video_alone(self):
+        from Src.analysis.pitch_events import EVENT_METHOD
+        from Src.analysis.pose_replay import save_pose_timeline
+        self.save_poses()
+        rules = {'CF_0': 'older', 'CS_0': EVENT_METHOD, 'CF_1': EVENT_METHOD, 'CS_1': EVENT_METHOD}
+        for name, event_method in rules.items():
+            alone = name.startswith('CS')
+            first, second = name.replace('CF', 'CS') if alone else name, name.replace('CF', 'CS')
+            (self.folder / f'{name}_BRandRapsodo.json').write_text(json.dumps({
+                'video_name': first, 'video_name_2': second, 'wrist_point': [50, 60] if alone else [10, 20],
+                'Analysis': {'event_detection': event_method, 'frame_offset': 0 if alone else 2,
+                             'pose_frame_number_space': 'playback_timeline'},
+                'Keyframes': {'preparation_frame': 1, 'FC': {'frame': 4 if alone else 3},
+                              'MER': {'frame': 6 if alone else 5}, 'BR': {'frame': 7}}}), encoding='utf-8')
+        # The side view's poses were last saved on its own timeline (A) and with the front view (B).
+        save_pose_timeline(self.folder, 'CS_0', 'CS_0', 'CS_0', 0)
+        save_pose_timeline(self.folder, 'CS_1', 'CF_1', 'CS_1', 2)
+        self.tab.load2DProcessedData()
+        tab = self.tab
+        self.assertEqual((tab.preparation_frame, tab.foot_contact_frame, tab.max_shoulder_angle_frame,
+                          tab.wrist_speed_frame), (3, 6, 8, 9))
+        self.assertEqual((tab.foot_contact_frame_2, tab.max_shoulder_angle_frame_2, tab.wrist_speed_frame_2), (3, 5, 7))
+        self.assertEqual((tab.video_loader.frame_offset, tab.video_loader_2.frame_offset), (2, 2))
+        self.assertEqual(tab.br_points, [[50, 60], [10, 20]])
+        nose = [estimator.getPersonDf(frame_num=6, is_select=True, is_kpt=True)[0][0] for estimator in self.estimators]
+        self.assertEqual(nose, [46, 44, 46, 46])  # side view A: its own frame 4
+
+    def test_2d_load_tells_when_a_left_handers_keyframes_come_from_older_rules(self):
+        self.save_poses()
+        notice = '下組 B 左投的關鍵幀是舊規則找的'
+        for manual, shown in (([], True), (['br'], False)):
+            for group, hand in enumerate(('right', 'left')):
+                (self.folder / f'CF_{group}_BRandRapsodo.json').write_text(json.dumps({
+                    'Analysis': {'event_detection': 'older', 'pitch_hand': hand, 'manual_events': manual},
+                    'Keyframes': {'BR': {'frame': 5}}}), encoding='utf-8')
+            self.tab.load2DProcessedData()
+            self.assertEqual(notice in self.tab.graph_status.text(), shown)
+            self.assertNotIn('上組 A 左投', self.tab.graph_status.text())
+
+    def test_3d_load_reads_the_newest_method_the_3d_page_saved(self):
+        self.save_poses('_legacy_poses', offset=1)
+        for group in range(2):
+            for method, fc in (('pnp', 3), ('legacy', 5 + group)):
+                (self.folder / f'CF_{group}_{method}_keyframes.json').write_text(json.dumps({
+                    'knee_up': {'frame_number': 1}, 'foot_contact': {'frame_number': fc},
+                    'max_shoulder_er': {'frame_number': fc + 1, 'shoulder_angle_deg': 160.},
+                    'release': {'frame_number': fc + 2, 'wrist_speed_mps': 30.}}), encoding='utf-8')
+            # legacy is newer than pnp; pnp has no pose files and must not be chosen
+            stamp = os.path.getmtime(self.folder / f'CF_{group}_legacy_keyframes.json')
+            os.utime(self.folder / f'CF_{group}_pnp_keyframes.json', (stamp - 60, stamp - 60))
+        self.tab.loadProcessedData()
+        self.assertEqual((self.tab.foot_contact_frame, self.tab.foot_contact_frame_2), (5, 6))
+        self.assertEqual((self.tab.video_loader.frame_offset, self.tab.video_loader_2.frame_offset), (1, 1))
+        self.assertTrue(all(not estimator.person_df.empty for estimator in self.estimators))
+        self.assertNotIn('缺少', self.tab.graph_status.text())
+
+    def test_3d_load_still_reads_pitches_saved_before_the_method_suffix(self):
+        self.save_poses()
+        for group in range(2):
+            (self.folder / f'CF_{group}_keyframes.json').write_text(json.dumps({
+                'knee_up': {'frame_number': 2}, 'foot_contact': {'frame_number': 7},
+                'max_shoulder_er': {'frame_number': 8}, 'release': {'frame_number': 9}}), encoding='utf-8')
+        self.tab.loadProcessedData()
+        self.assertEqual((self.tab.foot_contact_frame, self.tab.foot_contact_frame_2), (7, 7))
+        self.assertTrue(all(not estimator.person_df.empty for estimator in self.estimators))
+
+    def curve(self, analyzer):
+        return self.np.asarray(analyzer.get_frame_angleOrSpeed_data(speed_name='shoulder_hiple_angle')[1], float)
+
+    def test_curve_takes_the_front_view_first_and_each_pitchers_own_hand(self):
+        from Src.UI_Control.tests.test_body_angles import Rig, delivery, pose_rows
+        second = self.folder / 'second'
+        second.mkdir()
+        self.tab.video_loader_2.folder_path = str(second)
+        # Group A says right in its 2D result; group B only has the recording's hand.
+        (self.folder / 'CF_0_BRandRapsodo.json').write_text(json.dumps({
+            'Analysis': {'pitch_hand': 'right', 'frame_offset': 0}}), encoding='utf-8')
+        (second / 'recording_context.json').write_text(json.dumps({
+            'schema': 'pitch_recording_v1', 'pitch_hand': 'left'}), encoding='utf-8')
+        for group, (folder, hand, frames) in enumerate(((self.folder, 'right', 12), (second, 'left', 18))):
+            for camera, prefix in enumerate(('CF', 'CS')):
+                (folder / f'{prefix}_{group}.json').write_text(
+                    json.dumps(pose_rows(delivery(hand, frames), camera)), encoding='utf-8')
+        for analyzer in (self.tab.pose_analyzer, self.tab.pose_analyzer_3):
+            viewer = analyzer.viewer3D
+            viewer.K_L, viewer.K_R, viewer.F = Rig.K_SIDE, Rig.K_FRONT, Rig.fundamental()
+        self.tab.load2DProcessedData()
+        for analyzer, frames in ((self.tab.pose_analyzer, 12), (self.tab.pose_analyzer_3, 18)):
+            self.np.testing.assert_allclose(self.curve(analyzer), [35.] * frames, atol=1.)
+        self.assertEqual([label.text().split(':')[0] for label in (self.tab.ui.BR_label_2, self.tab.ui.BR_label_6)],
+                         ['右手腕速度', '左手腕速度'])
+
+    def write_3d_result(self, group, method, **analysis):
+        """What the 3D page saves for one pitch: keyframes and per-frame values."""
+        analysis = {'method': method, 'frame_offset': 0, **analysis}
+        for kind, data in (('keyframes', {'foot_contact': {'frame_number': 4, 'shoulder_hip_angle_deg': 41.},
+                                          'max_shoulder_er': {'frame_number': 6, 'shoulder_angle_deg': 160.},
+                                          'release': {'frame_number': 8, 'wrist_speed_mps': 30.}}),
+                           ('analysis', {'frames': [{'frame_number': n, 'shoulder_hiple_angle': 40. + n / 4.}
+                                                    for n in range(12)]})):
+            (self.folder / f'CF_{group}_{method}_{kind}.json').write_text(
+                json.dumps({'Analysis': analysis, **data}), encoding='utf-8')
+
+    def test_3d_curve_is_the_one_the_3d_page_saved_with_its_calibration(self):
+        self.save_poses('_pnp_poses', offset=0)
+        self.write_3d_result(0, 'pnp', pitch_hand='right', value_rules=2)
+        self.write_3d_result(1, 'pnp', pitch_hand='left', value_rules=2)
+        self.tab.loadProcessedData()
+        for analyzer in (self.tab.pose_analyzer, self.tab.pose_analyzer_3):
+            self.np.testing.assert_allclose(self.curve(analyzer), 40. + self.np.arange(12) / 4.)
+        self.assertEqual(self.tab.ui.FC_label.text().split()[0], '41.0')
+        self.assertTrue(self.tab.ui.BR_label_6.text().startswith('左手腕速度'))
+        self.assertNotIn('舊的算法', self.tab.graph_status.text())
+
+    def test_3d_values_of_the_old_rules_are_not_shown(self):
+        self.save_poses('_pnp_poses', offset=0)
+        self.write_3d_result(0, 'pnp', pitch_hand='right', value_rules=2)
+        self.write_3d_result(1, 'pnp', heel_halpe_index=25)  # saved before 2026-12-24
+        self.tab.loadProcessedData()
+        self.assertEqual(len(self.curve(self.tab.pose_analyzer)), 12)
+        self.assertTrue(self.tab.pose_analyzer_3.analyze_df.empty)
+        self.assertEqual([label.text() for label in self.tab._metric_labels(1)], ['—'] * 3)
+        self.assertEqual(self.tab.foot_contact_frame_2, 4)  # the keyframes are still right
+        self.assertIn('下組 B 的 3D 數值是舊的算法', self.tab.graph_status.text())
+        self.assertNotIn('上組 A', self.tab.graph_status.text())
+        self.tab.initGraph()  # an empty curve must still draw
+        self.tab.ui.frameSlider.setValue(3)
+
     def test_chart_has_visible_curves_and_uses_each_groups_actual_frame(self):
         for analyzer, count, bias in ((self.tab.pose_analyzer, 12, 0), (self.tab.pose_analyzer_3, 18, 20)):
             analyzer.analyze_df = self.pd.DataFrame({'frame_number': range(count),

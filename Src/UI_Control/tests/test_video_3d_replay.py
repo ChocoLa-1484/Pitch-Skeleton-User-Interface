@@ -235,6 +235,136 @@ class Video3DTests(unittest.TestCase):
         self.assertIsNone(tab.wrist_speed_frame)
         self.assertEqual(len(tab.viewer3d.all_3d_frames), 0)
 
+    def analyse_delivery(self, tab, hand, method):
+        """Analyse one synthetic delivery thrown with this hand and return the saved keyframes."""
+        from Src.UI_Control.tests.test_body_angles import Rig, delivery
+        tab.set_pitch_hand(hand)
+        tab.calibration_combo.setCurrentIndex(tab.calibration_combo.findData(method))
+        if method == 'legacy':  # the recording's own F matrix, for either hand
+            (self.folder / 'calibration.json').write_text(json.dumps({
+                'front': 'F', 'side': 'S', 'K_F': Rig.K_FRONT.tolist(), 'K_S': Rig.K_SIDE.tolist(),
+                'dist_F': [0.] * 5, 'dist_S': [0.] * 5, 'F': Rig.fundamental().tolist()}), encoding='utf-8')
+        else:
+            tab.calibration_path.setText(str(self.rig_path))
+        self.assertTrue(tab._apply_selected_calibration(), tab.calibration_status.text())
+        rows = [[], []]
+        for frame, body in enumerate(delivery(hand, 12)):
+            views = Rig.poses(body) if method == 'legacy' else [
+                self.np.c_[self.cv2.projectPoints((body + [0., 0., 6.]) * 1000., self.np.zeros(3), self.np.array(t),
+                                                  self.K, self.dist)[0].reshape(-1, 2), self.np.full(26, .99)].tolist()
+                for t in ([0., 0, 0], [-1000., 0, 0])]
+            for camera in range(2):
+                rows[camera].append({'frame_number': frame, 'person_id': 1, 'bbox': [0, 0, 639, 479],
+                                     'keypoints': views[camera]})
+        for estimator, data in zip((tab.pose_estimater, tab.pose_estimater_2), rows):
+            estimator.setProcessedData(self.pd.DataFrame(data))
+        self.run_tab_frames(tab)
+        return self.saved(method, 'keyframes')
+
+    def saved(self, method, kind):
+        return json.loads((self.folder / f'CF_test_{method}_{kind}.json').read_text(encoding='utf-8'))
+
+    def age_result(self, method):
+        """Make the saved result look like one from before 2026-12-24: no hand, no value rules, and
+        with a chessboard calibration the opposite sign."""
+        for kind in ('keyframes', 'analysis'):
+            data = self.saved(method, kind)
+            for field in ('value_rules', 'pitch_hand'):
+                del data['Analysis'][field]
+            if method != 'legacy':
+                for row, name in ([(data['foot_contact'], 'shoulder_hip_angle_deg')] if kind == 'keyframes'
+                                  else [(row, 'shoulder_hiple_angle') for row in data['frames']]):
+                    row[name] = -row[name]
+            (self.folder / f'CF_test_{method}_{kind}.json').write_text(json.dumps(data), encoding='utf-8')
+
+    def reload(self, tab):
+        tab.updateVideoInfo()
+        analysing = tab._analysis_running
+        tab._analysis_timer.stop()
+        if hasattr(tab, '_play_timer'):
+            tab._play_timer.stop()
+        tab.is_play = False
+        return analysing
+
+    def test_a_left_hander_is_saved_with_the_values_of_the_same_right_handed_delivery(self):
+        tab = self.setup_tab()
+        for method, digits in (('pnp', 4), ('legacy', 0)):  # the F-matrix viewer shows whole degrees
+            with self.subTest(method=method):
+                results = {}
+                for hand, side, wrist in (('right', '右', 'right wrist'), ('left', '左', 'left wrist')):
+                    data = self.analyse_delivery(tab, hand, method)
+                    self.assertEqual(data['Analysis']['pitch_hand'], hand)
+                    self.assertTrue(tab.ui.BR_label_2.text().startswith(side + '手腕速度'))
+                    if method == 'pnp':
+                        self.assertIn(wrist, data['Analysis']['extension_definition'])
+                    results[hand] = [data[event][name] for event, name in (
+                        ('foot_contact', 'shoulder_hip_angle_deg'), ('foot_contact', 'stride_distance_cm'),
+                        ('max_shoulder_er', 'shoulder_angle_deg'), ('release', 'wrist_speed_mps'),
+                        ('release', 'extension_distance_cm'))]
+                self.np.testing.assert_allclose(results['left'], results['right'], atol=1e-5)
+                angles = self.np.array(results['right'])[[0, 2]]  # 35.5 at FC; 62.4 - 7 * 8 behind vertical at MER
+                self.np.testing.assert_allclose(angles, [35.5, 96.4], atol=1e-4 if digits else 1.)
+
+    def test_an_older_result_gets_the_right_sign_and_keeps_its_manual_keyframes(self):
+        tab = self.setup_tab()
+        self.analyse_delivery(tab, 'right', 'pnp')
+        tab.ui.frameSlider.setValue(5)
+        tab._set_manual_event('foot_contact_frame')
+        self.age_result('pnp')
+        self.assertLess(self.saved('pnp', 'keyframes')['foot_contact']['shoulder_hip_angle_deg'], 0)
+        self.assertFalse(self.reload(tab), 'the video must not be analysed again')
+        self.assertEqual((tab.foot_contact_frame, tab._manual_events), (5, {'foot_contact_frame'}))
+        self.assertTrue(tab.ui.FC_label.text().startswith('35.5'), tab.ui.FC_label.text())
+        data = self.saved('pnp', 'keyframes')
+        self.assertEqual(data['foot_contact']['frame_number'], 5)
+        self.assertAlmostEqual(data['foot_contact']['shoulder_hip_angle_deg'], 35.5, places=4)
+        self.assertEqual(data['Analysis']['manual_events'], ['foot_contact_frame'])
+        for row in self.saved('pnp', 'analysis')['frames']:
+            self.assertAlmostEqual(row['shoulder_hiple_angle'], 35.5, places=4)
+        # From now on it is an up-to-date result: loading it again writes nothing.
+        before = {p.name: p.read_bytes() for p in self.folder.glob('*.json')}
+        self.assertFalse(self.reload(tab))
+        self.assertEqual(before, {p.name: p.read_bytes() for p in self.folder.glob('*.json')})
+
+    def test_an_older_f_matrix_result_is_only_recalculated_for_a_left_hander(self):
+        tab = self.setup_tab()
+        self.analyse_delivery(tab, 'right', 'legacy')
+        self.age_result('legacy')
+        before = {p.name: p.read_bytes() for p in self.folder.glob('*.json')}
+        self.assertFalse(self.reload(tab))
+        self.assertEqual(before, {p.name: p.read_bytes() for p in self.folder.glob('*.json')})
+        self.analyse_delivery(tab, 'left', 'legacy')
+        self.age_result('legacy')
+        self.assertFalse(self.reload(tab))
+        self.assertEqual(self.saved('legacy', 'keyframes')['Analysis']['pitch_hand'], 'left')
+
+    def test_keyframes_of_older_rules_are_looked_for_again_unless_corrected_by_hand(self):
+        tab = self.setup_tab()
+
+        def made_by_older_rules():
+            for kind in ('keyframes', 'analysis'):
+                data = self.saved('pnp', kind)
+                data['Analysis']['event_detection'] = 'side_view_release_anchored_v4'
+                (self.folder / f'CF_test_pnp_{kind}.json').write_text(json.dumps(data), encoding='utf-8')
+
+        self.analyse_delivery(tab, 'left', 'pnp')
+        self.assertFalse(self.reload(tab))
+        made_by_older_rules()
+        self.assertTrue(self.reload(tab))
+        self.analyse_delivery(tab, 'left', 'pnp')
+        tab.ui.frameSlider.setValue(5)
+        tab._set_manual_event('foot_contact_frame')
+        made_by_older_rules()
+        self.assertFalse(self.reload(tab), 'a correction by hand would be lost')
+        self.assertEqual((tab.foot_contact_frame, tab._manual_events), (5, {'foot_contact_frame'}))
+
+    def test_a_result_of_the_other_hand_is_analysed_again(self):
+        tab = self.setup_tab()
+        self.analyse_delivery(tab, 'right', 'legacy')
+        self.assertFalse(self.reload(tab))
+        tab.set_pitch_hand('left')
+        self.assertTrue(self.reload(tab))
+
     def test_method_switch_invalidates_cache_and_8point_changes_scale(self):
         tab = self.setup_tab()
         self.run_tab_frames(tab)

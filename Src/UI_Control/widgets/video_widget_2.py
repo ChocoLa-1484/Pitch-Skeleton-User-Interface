@@ -29,7 +29,7 @@ from Src.UI_Control.controllers.selector import PersonSelector, KptSelector
 from Src.cameras.video_control import VideoLoader, JsonLoader
 from Src.pose.detect_skeleton import PoseEstimater
 from Src.UI_Control.rendering.vis_graph_3d import GraphPlotter
-from Src.analysis.analyze_3d import PoseAnalyzer
+from Src.analysis.analyze_3d import PoseAnalyzer, VALUE_RULES, values_outdated
 from Src.pose.model import Model
 import pyqtgraph as pg
 from Src.UI_Control.viewers.triangulate_3d_viewer import Triangulate3DViewer
@@ -388,7 +388,8 @@ class PoseVideoTabControl(QWidget):
         self._calibration_description = description
         metric = method != 'legacy'
         self.ui.FC_label_2.setText('肩髖分離角度:\n' + ('同一後腳3D位移:' if metric else '跨步距離:'))
-        self.ui.BR_label_2.setText('右手腕速度:\n' + ('初始腳跟至手腕3D距離:' if metric else '出手點距離:'))
+        self.ui.BR_label_2.setText(('左' if self.pitch_hand == 'left' else '右') + '手腕速度:\n'
+                                   + ('初始腳跟至手腕3D距離:' if metric else '出手點距離:'))
         self.ui.MER_label_2.setText(('手臂平面／軀幹角:' if metric else '肩外旋角度:') + '\n')
         if method != 'legacy' and not self._valid_stereo_frame(self.reference_spin.value()):
             self._calibration_description += ' 初始幀超出雙目同步範圍，後腳位移將無法計算；請調整初始幀。'
@@ -440,8 +441,7 @@ class PoseVideoTabControl(QWidget):
             self._render_keyframe_results()
 
     def _restore_keyframe_results(self):
-        """Restore only results made with these cameras, calibration and timeline."""
-        import pandas as pd
+        """Restore only results made with these cameras, calibration, hand and timeline."""
         folder = Path(self.video_loader.folder_path)
         path = folder / f'{self._output_name}_keyframes.json'
         if not getattr(self, '_pose_cache_ready', False):
@@ -451,8 +451,7 @@ class PoseVideoTabControl(QWidget):
             meta = data.get('Analysis', {})
             expected = {'frame_offset': self.frame_offset, 'video_name': self.video_loader.video_name,
                         'video_name_2': self.video_loader.video_name_2, 'method': self._active_method,
-                        'sources': self._sources, 'event_detection': EVENT_METHOD,
-                        'pose_inputs': self._pose_inputs}
+                        'sources': self._sources, 'pose_inputs': self._pose_inputs}
             if getattr(self.viewer3d, 'metric', False):
                 expected.update({k: self.viewer3d.provenance()[k] for k in
                                  ('calibration_sha256', 'reference_frame', 'heel_halpe_index', 'fps')})
@@ -460,6 +459,12 @@ class PoseVideoTabControl(QWidget):
                 expected['legacy_calibration'] = self._legacy_calibration
             if not data or any(meta.get(k) != v for k, v in expected.items()):
                 return
+            # Keyframes found by older rules are looked for again, unless somebody corrected them.
+            if meta.get('event_detection') != EVENT_METHOD and not meta.get('manual_events'):
+                return False
+            # Results saved before the hand was recorded are taken as this hand's, as they always were.
+            if meta.get('pitch_hand', self.pitch_hand) != self.pitch_hand:
+                return False
             if meta.get('total_frames') != self.video_loader.total_frames:
                 return False
             if meta.get('scan_complete') is False:
@@ -484,9 +489,13 @@ class PoseVideoTabControl(QWidget):
             self.viewer3d.all_3d_frames = {int(r['frame_number']): np.asarray(r['keypoints'], float) for r in rows}
             if not getattr(self.viewer3d, 'metric', False):
                 self.viewer3d.update_ranges()
-            self.pose_analyzer.analyze_info = analysis.get('frames', [])
-            self.pose_analyzer.analyze_df = pd.DataFrame(self.pose_analyzer.analyze_info)
-            self.pose_analyzer.processed_frames = set(meta.get('analyzed_frames', []))
+            # Values saved by older rules are calculated again from the saved 3D joints, so the
+            # keyframes, also those corrected by hand, stay as they are.
+            outdated = values_outdated(meta, self.pitch_hand)
+            if outdated:
+                self.pose_analyzer.recalculate()
+            else:
+                self.pose_analyzer.restore(analysis.get('frames', []))
             self.preparation_frame = (data.get('knee_up') or {}).get('frame_number')
             for field, attr in [('foot_contact', 'foot_contact_frame'), ('max_shoulder_er', 'max_shoulder_angle_frame'), ('release', 'wrist_speed_frame')]:
                 setattr(self, attr, data.get(field, {}).get('frame_number'))
@@ -495,10 +504,13 @@ class PoseVideoTabControl(QWidget):
             self._phase_last_frame = max(meta.get('analyzed_frames', []), default=-1)
             self._analysis_frames = set(meta.get('scanned_frames', meta.get('analyzed_frames', [])))
             self._analysis_complete = True
-            self._analysis_dirty = False
+            self._analysis_dirty = outdated
             self._render_keyframe_results()
             self._update_phase_visualization()
-            self.calibration_status.setText('已載入分析結果，可直接回放；需要更新時按「重新分析」。')
+            if not outdated:
+                self.calibration_status.setText('已載入分析結果，可直接回放；需要更新時按「重新分析」。')
+            elif self._complete_video_analysis():
+                self.calibration_status.setText('已載入分析結果；3D 數值已用新的算法重新計算並儲存，關鍵幀不變。')
             return True
         except (ValueError, KeyError, TypeError, OSError, AttributeError) as exc:
             self.calibration_status.setText(f'舊分析無法恢復，請重新分析：{exc}')
@@ -530,7 +542,8 @@ class PoseVideoTabControl(QWidget):
                     'analyzed_frames': sorted(self.pose_analyzer.processed_frames),
                     'total_frames': loader.total_frames, 'manual_events': sorted(self._manual_events),
                     'scan_complete': self._analysis_complete, 'scanned_frames': sorted(self._analysis_frames),
-                    'mer_confirmed': self.mer_locked, 'br_confirmed': self.release_locked}
+                    'mer_confirmed': self.mer_locked, 'br_confirmed': self.release_locked,
+                    'pitch_hand': self.pitch_hand, 'value_rules': VALUE_RULES}
         metadata['event_detection'] = EVENT_METHOD
         metadata['pose_inputs'] = self._pose_inputs
         if getattr(self.viewer3d, 'metric', False):

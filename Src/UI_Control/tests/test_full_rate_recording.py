@@ -486,6 +486,22 @@ class PitchTrigger(unittest.TestCase):
         self.signal("STOP")  # the analyzer returning to idle does not cut the clip short
         self.assertTrue(self.tab.is_auto_recording)
 
+    def test_the_pitcher_is_selected_once_someone_is_seen_without_toggling_every_frame(self):
+        import pandas as pd
+        tab, toggles = self.tab, []
+        tab.ui.selectCheckBox.stateChanged.connect(toggles.append)
+        tab.pose_estimater_2.pre_person_df = pd.DataFrame()
+        for _ in range(5):  # live frames with nobody in view
+            tab._select_pitcher()
+        self.assertTrue(tab.ui.showSkeletonCheckBox.isChecked())
+        self.assertEqual(toggles, [])
+        self.assertIsNone(tab.pose_estimater_2.person_id)
+        tab.pose_estimater_2.pre_person_df = pd.DataFrame([
+            {'person_id': 3, 'bbox': [0, 0, 50, 100]}, {'person_id': 7, 'bbox': [0, 0, 10, 10]}])
+        tab._select_pitcher()
+        self.assertEqual(tab.pose_estimater_2.person_id, 3)  # the biggest person
+        self.assertEqual(toggles, [2])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -7,6 +7,7 @@ if __package__ in (None, ""):
 
 from PyQt5.QtWidgets import *
 from Src.UI_Control.widgets.toggle_button import busy, replace_checkbox
+from Src.UI_Control.rendering.view_image import show_in_view
 from PyQt5.QtGui import QImage, QPixmap
 from PyQt5.QtCore import Qt, QTimer
 import numpy as np
@@ -362,11 +363,7 @@ class PoseCameraTabControl(QWidget):
 
     def showImage(self, image: np.ndarray, scene: QGraphicsScene, GraphicsView: QGraphicsView):
         """Display an image in the QGraphicsView."""
-        scene.clear()
-        h, w = image.shape[:2]
-        qImg = QImage(image, w, h, 3 * w, QImage.Format_RGB888).rgbSwapped()
-        pixmap = QPixmap.fromImage(qImg)
-        scene.addPixmap(pixmap)
+        show_in_view(image, scene, GraphicsView)
         GraphicsView.setScene(scene)
         GraphicsView.setAlignment(Qt.AlignLeft)
         GraphicsView.fitInView(scene.sceneRect(), Qt.KeepAspectRatio)

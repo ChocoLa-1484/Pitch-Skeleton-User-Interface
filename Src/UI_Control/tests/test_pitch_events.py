@@ -28,11 +28,129 @@ def pitch_rows():
             p[10, :2] = [240, 160]
         elif frame == 16:
             p[10, :2] = [260, 100]
-        elif frame >= 17:
-            p[10, :2] = [500 + (frame - 17) * 10, 170]
+        elif frame == 17:
+            p[10, :2] = [420, 110]
+        elif frame > 17:
+            p[10, :2] = [500 + (frame - 18) * 10, 170]
         p[0] = [np.nan, np.nan, 0., 0.]  # Face is irrelevant to these timings.
         rows.append({'frame_number': frame, 'person_id': 1, 'bbox': [0, 0, 640, 480], 'keypoints': p.tolist()})
     return rows
+
+
+def delivery():
+    """Key points of a right-hander's 180 fps pitch towards the right of the image: foot
+    contact at frame 60, largest lay-back at 100, release at 105."""
+    frame, leg = np.arange(150), 200.
+    p = np.zeros((150, 26, 4))
+    p[:, :, 2] = .95
+
+    def put(joint, x, y):
+        p[:, joint, 0], p[:, joint, 1] = x * leg, y * leg
+
+    hips = np.interp(frame, [10, 80, 149], [2., 3., 3.1])
+    lead = np.interp(frame, [20, 60], [2.2, 3.4])
+    ground = np.interp(frame, [20, 60], [2.7, 2.9])
+    put(11, hips, 2.), put(12, hips, 2.)
+    put(15, lead, ground), put(20, lead + .15, ground + .08), put(22, lead + .12, ground + .08), put(24, lead - .05, ground + .08)
+    put(13, (hips + lead) / 2, np.interp(frame, [0, 10, 20], [2.45, 1.8, 2.4]))
+    put(16, 2., 2.9), put(14, (hips + 2.) / 2, 2.45)
+    shoulder = hips + np.interp(frame, [60, 110], [-.1, .3])
+    put(5, shoulder, 1.3), put(6, shoulder, 1.3)
+    put(7, shoulder + .2, 1.6), put(9, shoulder + .45, 1.55)  # glove arm, below the shoulder
+    elbow = shoulder + np.interp(frame, [95, 105, 112], [-.2, .1, .35])
+    angle = np.radians(np.interp(frame, [50, 60, 75, 100, 113], [270, 180, 90, 148, -47]))
+    put(8, elbow, 1.25), put(10, elbow + .3 * np.cos(angle), 1.25 - .3 * np.sin(angle))
+    return p
+
+
+def pose_table(p, hand='right'):
+    """A left-hander throws the same way in the image: the side camera then films the back."""
+    if hand == 'left':
+        p = p.copy()
+        for right in range(6, 17, 2):
+            p[:, [right - 1, right]] = p[:, [right, right - 1]]
+        for left in (20, 22, 24):
+            p[:, [left, left + 1]] = p[:, [left + 1, left]]
+    return pd.DataFrame([{'frame_number': i, 'person_id': 1, 'keypoints': points.tolist()}
+                         for i, points in enumerate(p)])
+
+
+ARM, GLOVE_ARM, LEAD_FOOT = [8, 10], [7, 9], [15, 20, 22, 24]
+
+
+class ThrowingArmTests(unittest.TestCase):
+    """The side camera sees a left-hander's back, where the head hides the arm around lay-back."""
+
+    def check(self, p, fc=60, mer=100, br=105, sure=True):
+        for hand in ('right', 'left'):
+            with self.subTest(hand=hand):
+                event = detect_pitch_events(pose_table(p, hand), 180., hand)
+                self.assertEqual((event.mer, event.br, event.mer_confirmed), (mer, br, sure))
+                self.assertAlmostEqual(event.fc, fc, delta=2)
+
+    def test_arm_in_sight(self):
+        self.check(delivery())
+
+    def test_hidden_arm_taken_for_the_glove_arm(self):
+        # The jump back from the glove arm is faster than the throw, but not the release.
+        p = delivery()
+        p[94:101, ARM] = p[94:101, GLOVE_ARM]
+        self.check(p, mer=101)
+        p[94:104, ARM] = p[94:104, GLOVE_ARM]
+        self.check(p, mer=93, sure=False)  # it may have laid back further while it was hidden
+
+    def test_arm_comes_out_from_behind_the_head_after_release(self):
+        p = delivery()
+        p[94:108, ARM, 2] = .3
+        self.check(p, mer=93, sure=False)
+
+    def test_lay_back_was_never_seen(self):
+        p = delivery()
+        p[76:108, ARM, 2] = .3
+        self.check(p, mer=98, sure=False)  # the usual 40 ms before release
+
+    def test_arm_exchanged_for_something_out_of_reach(self):
+        p = delivery()
+        p[86:89, ARM, 0] += 1.4 * 200
+        self.check(p)
+
+    def test_pivot_foot_steps_past_the_lead_foot_before_release(self):
+        p = delivery()
+        steps = np.interp(np.arange(150), [85, 104], [0., 1.8 * 200])
+        p[:, 16, 0] += steps
+        self.check(p)
+        p[94:108, ARM, 2] = .3  # and the arm is hidden, as with the first left-handers recorded
+        self.check(p, mer=93, sure=False)
+
+    def test_hand_that_was_not_laid_back_is_no_pitch(self):
+        p = delivery()
+        angle = np.radians(np.interp(np.arange(150), [50, 60, 113], [-60, 85, 0]))
+        p[:, 10, 0] = p[:, 8, 0] + 60 * np.cos(angle)
+        p[:, 10, 1] = p[:, 8, 1] - 60 * np.sin(angle)
+        for hand in ('right', 'left'):
+            self.assertIsNone(detect_pitch_events(pose_table(p, hand), 180., hand).br)
+
+    def test_walking_back_with_the_arm_out_is_no_pitch(self):
+        # The hips turn round, and with them the direction to the plate; the arm does not move.
+        p = delivery()
+        p[:, ARM] = p[:, [6, 6]] + [[[-60., -20., 0., 0.], [-120., -50., 0., 0.]]]
+        p[80:, :, 0] -= np.linspace(0, 1.2 * 200, 70)[:, None]
+        for hand in ('right', 'left'):
+            self.assertIsNone(detect_pitch_events(pose_table(p, hand), 180., hand).br)
+
+    def test_foot_contact_survives_the_passing_pivot_foot(self):
+        p = delivery()
+        p[86:89, LEAD_FOOT, 0] += 50.
+        self.check(p)
+        p[74:76, LEAD_FOOT, 0] -= 20.  # noise cuts the time before into short pieces
+        self.check(p)
+
+    def test_a_toe_that_touches_and_slides_on_is_not_the_contact_yet(self):
+        p = delivery()
+        shift = np.interp(np.arange(150), [20, 45, 56, 60], [2.2, 3.32, 3.32, 3.4]) * 200 - p[:, 15, 0]
+        p[:, LEAD_FOOT, 0] += shift[:, None]
+        p[45:, LEAD_FOOT, 1] = p[60, LEAD_FOOT, 1]
+        self.check(p)
 
 
 class PitchEventTests(unittest.TestCase):
@@ -106,6 +224,31 @@ class PitchEventTests(unittest.TestCase):
         detector, signals = self.run_live(100., [{}, {'knee_up': True}, {'arm_up': True}, {'arm_down': True}])
         self.assertEqual(signals, [None, 'START', None, None])   # no stride: no pitch
         self.assertEqual(detector.state, 'KNEEUP')
+
+    def run_timed(self, poses):
+        """(seconds, pose options) pairs, fed with those frame times."""
+        detector = PitchingAnalyzer('right', log=False)
+        detector.init_frames = 0
+        return [detector.process(self.live_pose(100., **pose), now=t) for t, pose in poses]
+
+    def test_a_knee_lift_without_a_pitch_is_forgotten(self):
+        # Knee up, then down for longer than KNEE_DOWN_SECONDS (stepping off the mound): a
+        # stride with the glove raised for the return throw, then the arm hanging, is no pitch.
+        late = PitchingAnalyzer.KNEE_DOWN_SECONDS + 1
+        signals = self.run_timed([(0, {}), (.1, {'knee_up': True}), (.2, {}),
+                                  (late, {'arm_up': True, 'stride': True}), (late + .1, {'arm_down': True})])
+        self.assertEqual(signals, [None, 'START', None, None, None])
+        # The same movements soon after the knee came down are the pitch.
+        signals = self.run_timed([(0, {}), (.1, {'knee_up': True}), (.2, {}),
+                                  (.4, {'arm_up': True, 'stride': True}), (.5, {'arm_down': True})])
+        self.assertEqual(signals, [None, 'START', None, None, 'PITCHED'])
+
+    def test_a_knee_held_up_does_not_time_out(self):
+        held = [(i / 10, {'knee_up': True}) for i in range(1, 60)]  # 6 s at the balance point
+        signals = self.run_timed([(0, {})] + held + [(6.0, {'arm_up': True, 'stride': True}),
+                                                     (6.1, {'arm_down': True})])
+        self.assertEqual(signals.count('START'), 1)
+        self.assertEqual(signals[-1], 'PITCHED')
 
     def test_knee_lift_peak_before_a_given_foot_contact(self):
         from Src.analysis.pitch_events import knee_lift_peak

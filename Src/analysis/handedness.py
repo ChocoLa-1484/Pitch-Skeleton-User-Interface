@@ -52,7 +52,7 @@ class HandednessDetector:
         Returns the other hand when its pitch is seen and the selected hand's is not, else None."""
         now = time.monotonic() if now is None else now
         other = other_hand(self.hand)
-        signals = {name: trigger.process(keypoints) for name, trigger in self.triggers.items()}
+        signals = {name: trigger.process(keypoints, now) for name, trigger in self.triggers.items()}
         if signals[other] == "START":
             self._selected_moved = False
             self._other_since = now

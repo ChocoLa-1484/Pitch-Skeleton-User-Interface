@@ -1,7 +1,22 @@
 import numpy as np
 import pandas as pd
+from Src.analysis.pitch_hand import estimator_hand, pitch_joints
 from Src.pose.detect_skeleton import PoseEstimater
 from Src.UI_Control.viewers.triangulate_3d_viewer import Triangulate3DViewer
+
+# Saved with every 3D result as Analysis.value_rules. A result without it is from before
+# 2026-12-24: with a chessboard calibration the separation angle had the wrong sign, and a
+# left-hander's values were taken from the right arm and the left leg.
+VALUE_RULES = 2
+VALUE_NAMES = ('left_knee_3d', 'ankle_speed', 'ankle_speed_2d', 'ankle_x_diff', 'shoulder_angle',
+               'wrist_speed', 'wrist_speed_2d', 'shoulder_hiple_angle')
+
+
+def values_outdated(metadata, hand):
+    """Whether a saved 3D result holds values that today's rules would not give."""
+    return metadata.get('value_rules') != VALUE_RULES and (
+        hand == 'left' or metadata.get('method') in ('pnp', '8point'))
+
 
 class PoseAnalyzer:
     def __init__(self, pose_estimater:PoseEstimater, K_L, K_R, F):
@@ -28,20 +43,22 @@ class PoseAnalyzer:
             return
         self.viewer3D.add_2d_keypoints(frame_L, frame_R, frame_num= frame_num)
         
-        # 計算 3D 左膝屈曲角（髖 → 膝 → 腳踝）
-        left_knee_angle_3d = self.get_3d_knee_angle(frame_num, hip_idx=11, knee_idx=13, ankle_idx=15)
+        # 手腕、肩外旋取投球手，膝、腳踝取前腳：右投為右手左腳，左投為左手右腳。
+        # 欄位名稱沿用舊存檔，left_knee_3d 其實是前腳膝角（髖 → 膝 → 腳踝）
+        hand = estimator_hand(self.pose_estimater)
+        joints = pitch_joints(hand)
         
         info = {
             'frame_number': frame_num,
             'angle': self._update_analyze_information(person_kpt),
-            'left_knee_3d': left_knee_angle_3d,
-            'ankle_speed': self.viewer3D.compute_joint_velocity_causal(15, 0.014, frame_num, 0.7, 3),
-            'ankle_speed_2d': self._calculate_2d_joint_velocity(15, 0.014, frame_num),
+            'left_knee_3d': self.get_3d_knee_angle(frame_num, joints.hip, joints.knee, joints.ankle),
+            'ankle_speed': self.viewer3D.compute_joint_velocity_causal(joints.ankle, 0.014, frame_num, 0.7, 3),
+            'ankle_speed_2d': self._calculate_2d_joint_velocity(joints.ankle, 0.014, frame_num),
             'ankle_x_diff': self.viewer3D.compute_ankle_x_diff(frame_num, left_idx=15, right_idx=16, absolute=False),
-            'shoulder_angle': self.viewer3D.arm_cocking_angle(frame_num),
-            'wrist_speed': self.viewer3D.compute_joint_velocity_causal(10, 0.014, frame_num, 0.7, 3),
-            'wrist_speed_2d': self._calculate_2d_joint_velocity(10, 0.014, frame_num),
-            'shoulder_hiple_angle': self.viewer3D.calculate_angle_between_shoulder_hip_lines_signed(frame_num)
+            'shoulder_angle': self.viewer3D.arm_cocking_angle(frame_num, hand),
+            'wrist_speed': self.viewer3D.compute_joint_velocity_causal(joints.wrist, 0.014, frame_num, 0.7, 3),
+            'wrist_speed_2d': self._calculate_2d_joint_velocity(joints.wrist, 0.014, frame_num),
+            'shoulder_hiple_angle': self.viewer3D.calculate_angle_between_shoulder_hip_lines_signed(frame_num, hand)
         }
 
         if frame_num not in self.processed_frames:
@@ -61,6 +78,23 @@ class PoseAnalyzer:
             # 清除缓存，因為 DataFrame 已更新
             self._frame_data_cache.pop(frame_num, None)
             self._speed_cache.pop(frame_num, None)
+
+    def restore(self, rows):
+        """Show a saved result's per-frame values instead of calculating them."""
+        self._clear_values()
+        self.analyze_info = rows
+        self.analyze_df = pd.DataFrame(rows)
+        for name in VALUE_NAMES:
+            if name in self.analyze_df:
+                # JSON stores an unmeasured value as null; a column of only null cannot be plotted.
+                self.analyze_df[name] = pd.to_numeric(self.analyze_df[name], errors='coerce')
+        self.processed_frames = {int(row['frame_number']) for row in rows}
+
+    def recalculate(self):
+        """Every per-frame value again, from the 3D joints the viewer already holds."""
+        self._clear_values()
+        for frame_num in sorted(self.viewer3D.all_3d_frames):
+            self.addAnalyzeInfo(frame_num, None, None)
 
     def _calculate_2d_joint_velocity(self, joint_idx: int, dt: float = 0.014, frame_num: int = None):
         """計算特定關節的 2D 速度（像素/秒）。
@@ -441,6 +475,9 @@ class PoseAnalyzer:
 
     def reset(self):
         self.viewer3D.reset()
+        self._clear_values()
+
+    def _clear_values(self):
         self.analyze_info = []
         self.analyze_df = pd.DataFrame()
         self.processed_frames = set()

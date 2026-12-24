@@ -416,7 +416,8 @@ class FramesToVideoWriterThread(QThread):
         if not self.frames_list or len(self.frames_list) == 0:
             self.error.emit("No frames to write")
             return
-        frames = self.frames_list
+        # The thread object is kept after writing: do not keep the raw frames (GBs) with it.
+        frames, self.frames_list = self.frames_list, None
         total = len(frames)
         try:
             write_videos([(pair[0] for pair in frames), (pair[1] for pair in frames)],

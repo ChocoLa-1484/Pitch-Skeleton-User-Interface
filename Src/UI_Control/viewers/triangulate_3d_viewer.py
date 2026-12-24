@@ -2,6 +2,7 @@ import numpy as np
 import cv2
 import json
 from Src.analysis.analysis_io import atomic_json
+from Src.analysis.body_angles import arm_plane_angle, separation_angle
 from vispy import scene, app
 from vispy.scene.visuals import Arrow
 import os
@@ -491,41 +492,15 @@ class Triangulate3DViewer:
             return 0.0
         return np.linalg.norm(points_3d[idx1] - points_3d[idx2])
 
-    def arm_cocking_angle(self, frame_idx=None):
+    def arm_cocking_angle(self, frame_idx=None, hand='right'):
+        """投球手臂平面與軀幹的夾角（整數度）；hand 為投球手，無法計算時回傳 0。"""
         if not self.all_3d_frames:
             print("No 3D frames available.")
             return 0.0
         if frame_idx not in self.all_3d_frames:
             return 0.0
-
-        joints = self.all_3d_frames[frame_idx]
-        shoulder = np.array(joints[6])  # 投球側肩
-        elbow = np.array(joints[8])     # 肘
-        wrist = np.array(joints[10])    # 手腕
-        neck = np.array(joints[18])      # 頸
-        hip = np.array(joints[19])       # 臀
-
-        # 上臂與前臂向量
-        upper = shoulder - elbow
-        forearm = wrist - elbow
-
-        # 前臂與上臂形成的平面法向量
-        plane_normal = np.cross(upper, forearm)
-        if np.linalg.norm(plane_normal) == 0:
-            print("Vectors are collinear; cannot define plane.")
-            return 0.0
-        plane_normal /= np.linalg.norm(plane_normal)
-
-        # XZ 平面法向量 (y軸方向)
-        y_axis = hip - neck
-        y_axis /= np.linalg.norm(y_axis)
-
-        # 計算夾角
-        dot_val = np.clip(np.dot(plane_normal, y_axis), -1.0, 1.0)
-        angle = np.degrees(np.arccos(dot_val))
-
-        # print(f"前臂-上臂平面與XZ平面夾角: {angle:.2f} 度")
-        return int(angle)
+        angle = arm_plane_angle(self.all_3d_frames[frame_idx], hand)
+        return int(angle) if np.isfinite(angle) else 0.0
     
     def calculate_angle_between_shoulder_hip_lines(self, frame_idx=None):
         if not self.all_3d_frames:
@@ -559,45 +534,14 @@ class Triangulate3DViewer:
         # print(f"肩線與臀線夾角: {angle:.2f} 度")
         return int(angle)
 
-    def calculate_angle_between_shoulder_hip_lines_signed(self, frame_idx=None):
+    def calculate_angle_between_shoulder_hip_lines_signed(self, frame_idx=None, hand='right'):
+        """肩髖分離角（整數度）：兩線投影到水平面 xz，肩還在髖後方為正，左右投同義；無法計算時回傳 0。"""
         if not self.all_3d_frames:
             print("No 3D frames available.")
             return 0.0
-
-        joints = self.all_3d_frames[frame_idx]
-        left_shoulder = np.array(joints[5])
-        right_shoulder = np.array(joints[6])
-        left_hip = np.array(joints[11])
-        right_hip = np.array(joints[12])
-
-        # 向量：左→右
-        shoulder_line = right_shoulder - left_shoulder
-        hip_line = right_hip - left_hip
-
-        # 投影到水平平面 xz
-        shoulder_vec = np.array([shoulder_line[0], shoulder_line[2]])
-        hip_vec = np.array([hip_line[0], hip_line[2]])
-
-        # 長度檢查
-        if np.linalg.norm(shoulder_vec) == 0 or np.linalg.norm(hip_vec) == 0:
-            print("One of the lines has zero length; cannot compute angle.")
-            return 0.0
-
-        # dot 與 det（叉積標量）
-        dot = np.dot(hip_vec, shoulder_vec)
-        det = hip_vec[0] * shoulder_vec[1] - hip_vec[1] * shoulder_vec[0]
-
-        # atan2(det, dot) → signed angle (-180~180)
-        angle = np.degrees(np.arctan2(det, dot))
-        angle = -angle
-
-        # ---------------------------------------------------
-        # 若你希望「肩在髖後方時 → 角度為正」但結果相反，
-        # 只需翻轉符號：
-        # angle = -angle
-        # ---------------------------------------------------
-
-        return int(angle)
+        # 座標以側面相機為原點，y 朝下，所以上方是 -y
+        angle = separation_angle(self.all_3d_frames[frame_idx], (0., -1., 0.), hand)
+        return int(angle) if np.isfinite(angle) else 0.0
 
 
     def compute_joint_velocity(self, joint_idx, delta_t, frame_idx=None):

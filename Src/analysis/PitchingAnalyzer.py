@@ -1,4 +1,5 @@
 from collections import deque
+import time
 
 import numpy as np
 from Src.analysis.pitch_hand import pitch_joints
@@ -12,11 +13,19 @@ class PitchingAnalyzer:
     Live poses arrive at a few tens of frames per second at best, so "arm above the
     neck" and "feet in a stride" are remembered once seen during the knee lift instead
     of having to fall on the same sampled frame.
+
+    A knee lift that is not followed by a pitch (stepping off the mound, a stretch) is
+    forgotten once the knee has been down for KNEE_DOWN_SECONDS, so a stride and a glove
+    raised for the return throw seconds later do not complete it into a false pitch.
     """
     KNEE_UP = 0.2        # lead knee within 0.2 L below the pivot hip → knee lift
     STRIDE = 0.55        # ankles more than 0.55 L apart horizontally (as in pitch_events)
     ARM_DOWN = 0.08      # throwing wrist below pivot hip − 0.08 L → arm down, pitch done
     LEG_HISTORY = 30     # frames of leg length kept for the median
+    # From the lead knee coming down to the throwing arm coming down takes well under a second.
+    # Seconds, not frames: live skeletons arrive at a GPU-dependent rate. A knee held up (a long
+    # balance point) never times out: the clock runs only while the knee is down.
+    KNEE_DOWN_SECONDS = 2.0
 
     def __init__(self, hand='right', log=True):
         self.hand = hand
@@ -29,6 +38,7 @@ class PitchingAnalyzer:
         self.follow_frames = 5  # 後續帧数
         self.legs = deque(maxlen=self.LEG_HISTORY)
         self.arm_up = self.striding = False
+        self._knee_up_at = None  # last time the lead knee was seen lifted during a pitch
 
     def set_hand(self, hand):
         pitch_joints(hand)
@@ -45,9 +55,20 @@ class PitchingAnalyzer:
                 self.legs.append(length)
         return float(np.median(self.legs)) if self.legs else None
 
-    def process(self, keypoints):
+    def _knee_lifted(self, points, joints, leg):
+        knee, hip = points[joints.knee], points[joints.rear_hip]
+        return bool(np.isfinite([knee[1], knee[2], hip[1], hip[2]]).all() and knee[2] >= .6
+                    and hip[2] >= .6 and knee[1] < hip[1] + self.KNEE_UP * leg)
+
+    def _forget_knee_lift(self):
+        self.state = "IDLE"
+        self.is_active = False
+        self.arm_up = self.striding = False
+        self._knee_up_at = None
+
+    def process(self, keypoints, now=None):
         """
-        輸入：PoseEstimater 輸出的 keypoints (26, 4)
+        輸入：PoseEstimater 輸出的 keypoints (26, 4)；now 是這一幀的時間（秒，預設 time.monotonic()）
         輸出：action_signal ("START" 抬腿、"PITCHED" 手落下＝投完、"STOP" 回到待機, None)
         """
         if keypoints is None:
@@ -65,6 +86,15 @@ class PitchingAnalyzer:
         leg = self._leg_length(points, joints)
         if leg is None:
             return None
+        now = time.monotonic() if now is None else now
+        if self.state in ("KNEEUP", "DELIVERY"):
+            if self._knee_lifted(points, joints, leg):
+                self._knee_up_at = now
+            elif self._knee_up_at is not None and now - self._knee_up_at > self.KNEE_DOWN_SECONDS:
+                # 抬腿後很久都沒有投球（走下投手丘、伸展）：回到待機，這一幀照待機判斷
+                self._forget_knee_lift()
+                if self.log:
+                    print("[Action] 抬腿後沒有投球，回到待機。")
         required = {'IDLE': [joints.knee, joints.rear_hip],
                     'KNEEUP': [joints.wrist, 18, joints.ankle, joints.rear_ankle],
                     'DELIVERY': [joints.wrist, joints.rear_hip]}.get(self.state, [])
@@ -79,10 +109,11 @@ class PitchingAnalyzer:
         # 狀態機切換邏輯
         if self.state == "IDLE":
             # 偵測抬腿 (膝蓋向上移動，y 值變小)
-            if points[joints.knee, 1] < hip_y + self.KNEE_UP * leg:
+            if self._knee_lifted(points, joints, leg):
                 self.state = "KNEEUP"
                 self.is_active = True
                 self.arm_up = self.striding = False
+                self._knee_up_at = now
                 signal = "START"
                 if self.log:
                     print("[Action] 偵測到抬腿，開始錄影...")
@@ -123,3 +154,4 @@ class PitchingAnalyzer:
         self.follow_frame_count = 0  # 重置後續帧计数器
         self.legs.clear()
         self.arm_up = self.striding = False
+        self._knee_up_at = None

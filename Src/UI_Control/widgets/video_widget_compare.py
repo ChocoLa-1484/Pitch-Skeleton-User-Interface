@@ -22,10 +22,16 @@ from Src.UI_Control.forms.video_ui_compare import Ui_video_widget
 from Src.UI_Control.widgets.compare_video_dialog import CompareVideoDialog, validate_comparison_paths
 from Src.UI_Control.rendering.vis_image_3d import ImageDrawer
 from Src.UI_Control.controllers.selector import PersonSelector, KptSelector
-from Src.cameras.video_control import VideoLoader, JsonLoader, KeyframeJsonLoader
+from pathlib import Path
+import pandas as pd
+from Src.analysis.analysis_io import read_optional_json
+from Src.cameras.pitch_profiles import read_recording_context
+from Src.cameras.video_control import VideoLoader, KeyframeJsonLoader
 from Src.pose.detect_skeleton import PoseEstimater
 from Src.UI_Control.rendering.vis_graph_3d_compare import GraphPlotter
-from Src.analysis.analyze_3d import PoseAnalyzer
+from Src.analysis.analyze_3d import PoseAnalyzer, values_outdated
+from Src.analysis.pitch_events import EVENT_METHOD
+from Src.analysis.pose_replay import pose_timeline, saved_pose_offset
 from Src.pose.model import Model
 import pyqtgraph as pg
 from Src.UI_Control.viewers.triangulate_3d_viewer import Triangulate3DViewer
@@ -248,6 +254,7 @@ class PoseVideoCompareTabControl(QWidget):
         self.ui.frameSlider_3.setToolTip("只調整下組 B 的正面、側面影片。")
         self.ui.graph_widget.setMinimumHeight(190)
         self.graph_status = QLabel("肩髖分離角度比較：載入兩組影片後顯示曲線。")
+        self.graph_status.setWordWrap(True)  # several notices must not widen the page
         self.ui.verticalLayout_5.insertWidget(
             self.ui.verticalLayout_5.indexOf(self.ui.graph_widget), self.graph_status)
         self.ui.verticalLayout_5.setStretch(self.ui.verticalLayout_5.indexOf(self.ui.graph_widget), 2)
@@ -278,12 +285,15 @@ class PoseVideoCompareTabControl(QWidget):
                 layout.addWidget(spin)
                 self.keyframe_edits[group, event] = spin
 
+    def _metric_labels(self, group):
+        """The FC, MER and BR value labels of one group."""
+        return ((self.ui.FC_label, self.ui.MER_label_3, self.ui.BR_label_3),
+                (self.ui.FC_label_3, self.ui.MER_label_4, self.ui.BR_label_7))[group]
+
     def _edit_keyframe(self, group, event, value):
         setattr(self, event + ("_2" if group else ""), value if value >= 0 else None)
         self._sync_keyframe_controls()
-        metrics = ((self.ui.FC_label, self.ui.MER_label_3, self.ui.BR_label_3),
-                   (self.ui.FC_label_3, self.ui.MER_label_4, self.ui.BR_label_7))
-        metric = metrics[group][("foot_contact_frame", "max_shoulder_angle_frame", "wrist_speed_frame").index(event)]
+        metric = self._metric_labels(group)[("foot_contact_frame", "max_shoulder_angle_frame", "wrist_speed_frame").index(event)]
         metric.setText("—")
         metric.setToolTip("關鍵幀已調整；此幀的量測值需重新分析。")
         self._update_phase_visualization()
@@ -680,6 +690,8 @@ class PoseVideoCompareTabControl(QWidget):
         self.graph_plotter = GraphPlotter(self.pose_analyzer, self.pose_analyzer_3, speed_name=self.speed_angle_names, title_names=self.title_names)
         for analyzer in (self.pose_analyzer, self.pose_analyzer_2, self.pose_analyzer_3, self.pose_analyzer_4):
             analyzer.viewer3D.auto_save = False
+            # Every group is loaded with the front view first, but F maps side to front.
+            analyzer.viewer3D.swap_inputs = True
 
         self.spin_direction_widget = SpinDirectionWidget()
         spin_layout = QVBoxLayout(self.ui.spinDirectionWidget)
@@ -785,33 +797,155 @@ class PoseVideoCompareTabControl(QWidget):
     def load2DProcessedData(self):
         self._load_saved_comparison(False)
 
+    # The 3D page saves one result set per calibration method (video_widget_2).
+    SAVED_3D_METHODS = ('pnp', '8point', 'legacy')
+
+    @classmethod
+    def _saved_analysis(cls, loader, is_processed):
+        """The files the 2D or 3D page saved for this pitch.
+
+        Returns (release JSON, event JSON, {camera name: pose JSON}, 3D method or None).
+        The 2D page names its release JSON after the first video it analysed: CF_… for a
+        both-view replay, CS_… for a side video alone. Opening an older pitch there finds
+        its keyframes again by the current rules and saves them as CS_…: they win over a
+        CF_… of older rules, which keeps the Rapsodo picture. The 3D page saves
+        CF_…_<method>_keyframes.json and <camera>_<method>_poses.json; the newest method
+        wins. Pitches analysed before the method suffix keep CF_…_keyframes.json and the
+        2D pose JSON.
+        """
+        folder = Path(loader.folder_path)
+        names = (loader.video_name, loader.video_name_2)
+        candidates = [folder / f"{name}_BRandRapsodo.json" for name in names]
+        release = next((path for path in candidates if path.is_file()), candidates[1])
+        poses = {name: folder / f"{name}.json" for name in names}
+        if not is_processed:
+            current = (path for path in candidates if cls._saved_2d(path).get('event_detection') == EVENT_METHOD)
+            return release, next(current, release), poses, None
+        saved = [(folder / f"{names[0]}_{method}_keyframes.json", method) for method in cls.SAVED_3D_METHODS]
+        saved = [(path, method) for path, method in saved if path.is_file()]
+        if not saved:
+            return release, folder / f"{names[0]}_keyframes.json", poses, None
+        events, method = max(saved, key=lambda item: item[0].stat().st_mtime)
+        return release, events, {name: folder / f"{name}_{method}_poses.json" for name in names}, method
+
+    @staticmethod
+    def _saved_2d(path):
+        """How the 2D page made this release JSON ({} if missing or from an old version)."""
+        try:
+            return read_optional_json(path, {}).get('Analysis') or {}
+        except (OSError, ValueError, AttributeError):
+            return {}
+
+    @staticmethod
+    def _saved_offset(analysis, default=-2):
+        offset = analysis.get('frame_offset')
+        return offset if type(offset) is int else default
+
+    @staticmethod
+    def _read_pose_rows(path):
+        """(rows DataFrame, metadata) from a 2D pose list or a 3D page's {Analysis, records}."""
+        try:
+            data = read_optional_json(path, None)
+        except (OSError, ValueError) as exc:
+            print(f"[Compare] 無法讀取 {path}：{exc}")
+            return None, {}
+        if isinstance(data, dict):
+            data, metadata = data.get('records'), data.get('Analysis') or {}
+        else:
+            metadata = {}
+        if not isinstance(data, list) or not data:
+            return None, metadata
+        rows = pd.DataFrame(data)
+        if not {'frame_number', 'person_id', 'keypoints'} <= set(rows.columns):
+            return None, metadata
+        return rows, metadata
+
+    @staticmethod
+    def _saved_values(loader, method):
+        """The per-frame values the 3D page saved with this method, or None."""
+        if method is None:
+            return None
+        path = Path(loader.folder_path) / f"{loader.video_name}_{method}_analysis.json"
+        try:
+            return (read_optional_json(path, None) or {}).get('frames')
+        except (OSError, ValueError, AttributeError) as exc:
+            print(f"[Compare] 無法讀取 {path}：{exc}")
+            return None
+
+    @staticmethod
+    def _saved_hand(loader, *metadata):
+        """This pitch's throwing hand: from its results, else from the recording, else right."""
+        for meta in metadata:
+            hand = meta.get('pitch_hand') or {24: 'left', 25: 'right'}.get(meta.get('heel_halpe_index'))
+            if hand in ('left', 'right'):
+                return hand
+        try:
+            return (read_recording_context(loader.folder_path) or {}).get('pitch_hand', 'right')
+        except (OSError, ValueError) as exc:
+            print(f"[Compare] 無法讀取投球手別：{exc}")
+            return 'right'
+
     def _load_saved_comparison(self, is_processed):
         loaders = (self.video_loader, self.video_loader_2)
-        rapsodo_paths = [os.path.join(loader.folder_path, f"{loader.video_name_2}_BRandRapsodo.json")
-                         for loader in loaders]
-        event_paths = ([os.path.join(loader.folder_path, f"{loader.video_name}_keyframes.json")
-                        for loader in loaders] if is_processed else rapsodo_paths)
-        self.display_keyframe_data_from_json(*event_paths, is_processed=is_processed)
-        for path, widgets in zip(rapsodo_paths, (
+        sources = [self._saved_analysis(loader, is_processed) for loader in loaders]
+        # A side video analysed alone counts its own frames; this page counts the front video's.
+        shifts = [0 if is_processed else self._saved_offset(self._saved_2d(release))
+                  - self._saved_offset(self._saved_2d(events)) for release, events, _, _ in sources]
+        self.display_keyframe_data_from_json(*(str(events) for _, events, _, _ in sources),
+                                             is_processed=is_processed, shifts=shifts)
+        for (release, _, _, _), widgets in zip(sources, (
                 (self.ui.label_3, self.ui.label_8, self.ui.label_4, self.spin_direction_widget),
                 (self.ui.label_6, self.ui.label_7, self.ui.label_9, self.spin_direction_widget2))):
-            self.display_roi_from_json(path, *widgets)
+            self.display_roi_from_json(str(release), *widgets)
 
         issues = []
-        for group, (loader, estimators, analyzer, metadata_path) in enumerate(zip(
+        for group, (loader, estimators, analyzer, (release, events, pose_paths, method)) in enumerate(zip(
                 loaders, ((self.pose_estimater, self.pose_estimater_2), (self.pose_estimater_3, self.pose_estimater_4)),
-                (self.pose_analyzer, self.pose_analyzer_3), rapsodo_paths)):
-            metadata = KeyframeJsonLoader(metadata_path).load() or {}
-            loader.frame_offset = int(metadata.get('Analysis', {}).get('frame_offset', -2))
+                (self.pose_analyzer, self.pose_analyzer_3), sources)):
+            title = '上組 A' if group == 0 else '下組 B'
+            metadata = KeyframeJsonLoader(str(release)).load() or {}
+            saved = KeyframeJsonLoader(str(events)).load() or {}
+            results = saved.get('Analysis') or {}
+            point = saved.get('wrist_point', metadata.get('wrist_point'))  # the 3D page saves none
+            if isinstance(point, list) and len(point) >= 2:
+                self.br_points.append(point)
+            hand = self._saved_hand(loader, results, metadata.get('Analysis') or {})
+            for estimator in estimators:
+                estimator.setPitchHandId(9 if hand == 'left' else 10)
+            (self.ui.BR_label_2, self.ui.BR_label_6)[group].setText(
+                ('左' if hand == 'left' else '右') + '手腕速度:\n出手點距離:')
+            # The 2D pose JSON is on the timeline of the 2D page's last analysis; the 3D
+            # page's own pose files carry the offset they were saved with.
+            offset = self._saved_offset(metadata.get('Analysis') or {})
+            if (not is_processed and hand == 'left' and events.is_file() and not results.get('manual_events')
+                    and results.get('event_detection') != EVENT_METHOD):
+                issues.append(f"{title} 左投的關鍵幀是舊規則找的，請先在「2D 投球分析」開啟這一球更新")
             for camera_index, (name, estimator) in enumerate(zip((loader.video_name, loader.video_name_2), estimators)):
-                result = JsonLoader(loader.folder_path, name).load()
-                if result is None:
-                    issues.append(f"{'上組 A' if group == 0 else '下組 B'} {('CF', 'CS')[camera_index]} 缺少骨架 JSON")
+                rows, pose_meta = self._read_pose_rows(pose_paths[name])
+                if rows is None:
+                    issues.append(f"{title} {('CF', 'CS')[camera_index]} 缺少骨架 JSON")
                     continue
-                estimator.setProcessedData(result[1])
-            # Prepare each group's complete curve on its own timeline. Alignment
-            # is applied only when drawing, never while building analysis data.
-            for frame in range(int(loader.total_frames or 0)):
+                if method is not None:
+                    offset = self._saved_offset(pose_meta, offset)
+                elif camera_index:
+                    timeline = pose_timeline(loader.folder_path, [name])
+                    if timeline:
+                        rows['frame_number'] += offset - saved_pose_offset(timeline, name)
+                estimator.setProcessedData(rows)
+            loader.frame_offset = offset
+            if is_processed and events.is_file() and values_outdated(results, hand):
+                for label in self._metric_labels(group):
+                    label.setText("—")
+                    label.setToolTip("舊的算法，數值不正確；在「3D 骨架回放」開啟這一球會自動更新。")
+                issues.append(f"{title} 的 3D 數值是舊的算法，請先在「3D 骨架回放」開啟這一球更新")
+                continue
+            # The curve is on each group's own timeline; alignment is applied only when
+            # drawing. The 3D page's own values were made with that pitch's calibration;
+            # without them the program's default matrix gives an estimate.
+            values = self._saved_values(loader, method)
+            if values:
+                analyzer.restore(values)
+            for frame in range(0 if values else int(loader.total_frames or 0)):
                 first, second = (estimator.getPersonDf(frame_num=frame) for estimator in estimators)
                 if first is None or second is None or first.empty or second.empty:
                     continue
@@ -821,7 +955,7 @@ class PoseVideoCompareTabControl(QWidget):
                 except (ValueError, TypeError, IndexError, KeyError, np.linalg.LinAlgError) as exc:
                     print(f"[Compare] group {group + 1}, frame {frame}: {exc}")
             if analyzer.analyze_df.empty:
-                issues.append(f"{'上組 A' if group == 0 else '下組 B'} 沒有可用角度資料")
+                issues.append(f"{title} 沒有可用角度資料")
         self.graph_status.setText("；".join(issues) if issues else
                                  "肩髖分離角度比較｜上下拉桿分別定位；底部同步拖曳保留目前對齊差距。")
         self._update_phase_visualization()
@@ -989,11 +1123,12 @@ class PoseVideoCompareTabControl(QWidget):
         except (TypeError, ValueError):
             return "—"
 
-    def display_keyframe_data_from_json(self, json_file_path, json_file_path_2=None, is_processed=False):
+    def display_keyframe_data_from_json(self, json_file_path, json_file_path_2=None, is_processed=False,
+                                        shifts=(0, 0)):
         loaded = False
         fps_values = []
-        for group, (path, loader) in enumerate(zip((json_file_path, json_file_path_2),
-                                                  (self.video_loader, self.video_loader_2))):
+        for group, (path, loader, shift) in enumerate(zip((json_file_path, json_file_path_2),
+                                                         (self.video_loader, self.video_loader_2), shifts)):
             data = KeyframeJsonLoader(path).load() or {}
             loaded = loaded or bool(data)
             fps_values.append(float(data.get('fps') or loader.video_fps or 60))
@@ -1012,14 +1147,13 @@ class PoseVideoCompareTabControl(QWidget):
                 frame_key = 'frame'
                 values = ((None, events[0].get('stride_distance')), (events[1].get('shoulder_angle'),),
                           (events[2].get('wrist_speed'), events[2].get('extension_distance')))
-            setattr(self, 'preparation_frame' + suffix, preparation if isinstance(preparation, int) else None)
-            labels = ((self.ui.FC_label, self.ui.MER_label_3, self.ui.BR_label_3),
-                      (self.ui.FC_label_3, self.ui.MER_label_4, self.ui.BR_label_7))[group]
+            setattr(self, 'preparation_frame' + suffix, preparation + shift if isinstance(preparation, int) else None)
+            labels = self._metric_labels(group)
             for attr, event, label, metrics in zip(('foot_contact_frame', 'max_shoulder_angle_frame', 'wrist_speed_frame'),
                                                   events, labels, values):
                 frame = event.get(frame_key)
-                valid = isinstance(frame, int) and 0 <= frame < int(loader.total_frames or 0)
-                setattr(self, attr + suffix, frame if valid else None)
+                valid = isinstance(frame, int) and 0 <= frame + shift < int(loader.total_frames or 0)
+                setattr(self, attr + suffix, frame + shift if valid else None)
                 label.setText('\n'.join(self._metric_text(value) for value in metrics))
                 label.setToolTip("")
         self.ui.FC_label_unit.setText("°\ncm")
@@ -1049,9 +1183,6 @@ class PoseVideoCompareTabControl(QWidget):
         # 2. 取得 Base64 字串 (假設我們要看 roi_frame_1)
         base64_str = data.get("roi_frame_1")
         base64_str_2 = data.get("roi_frame_2")
-        wrist_point = data.get("wrist_point", None)
-        if isinstance(wrist_point, list) and len(wrist_point) >= 2:
-            self.br_points.append(wrist_point)
         if not base64_str or not base64_str_2:
             print("找不到影像數據")
             return
