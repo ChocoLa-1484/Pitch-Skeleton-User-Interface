@@ -99,6 +99,39 @@ class VenueStorageTests(TempCalibrationRoot):
         self.assertEqual(pitch_profiles.calibration_path("right", "8point"),
                          self.root / "Lab" / "chessboard" / "8point" / "stereo.json")
 
+    def test_second_calibration_of_a_day_does_not_replace_the_first(self):
+        calib_store.set_venue("Lab")
+        pitch_profiles.save_camera_assignments({"right": ("F1", "S1"), "left": ("", "")})
+
+        def folder(source=None):
+            return Path(calib_store.dated_output_dir("wood_frame", "F1", "S1", "20261210", source))
+
+        def save(path, **rig):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(rig), encoding="utf-8")
+
+        first = folder("D:/sessions/morning")
+        self.assertEqual(first.name, "20261210_CFF1_CSS1")
+        save(first / "stereo.json", source_session="D:\\sessions\\morning")
+        self.assertEqual(folder("D:/sessions/morning"), first)      # the same photos calculated again
+        second = folder("D:/sessions/afternoon")                    # a camera was moved in between
+        self.assertEqual(second.name, "20261210_CFF1_CSS1_2")
+        self.assertEqual(folder(), second)
+        (second / "pnp").mkdir(parents=True)
+        (second / "pnp" / "stereo.json").write_text("{broken", encoding="utf-8")
+        self.assertEqual(folder("D:/sessions/afternoon").name, "20261210_CFF1_CSS1_3")
+        # The main program finds both and takes the later one, whichever file is newer.
+        save(second / "stereo.json")
+        os.utime(second / "stereo.json", (1., 1.))
+        found = pitch_profiles.available_calibrations("F1", "S1")
+        self.assertEqual([(item["path"].parent, item["number"], item["own"]) for item in found],
+                         [(second, 2, True), (first, 1, True)])
+        self.assertEqual(pitch_profiles.available_calibrations("F1", "S9"), [])
+        self.assertEqual(pitch_profiles.calibration_path("right", "pnp"), second / "stereo.json")
+        from Src.UI_Control.widgets.calibration_choice import calibration_title
+        self.assertEqual([calibration_title(item) for item in found],
+                         ["木框 PnP 2026-12-10（第 2 次）", "木框 PnP 2026-12-10"])
+
     def test_calibration_center_settings_reach_the_tools(self):
         os.environ.update({calib_store.ENV_DATE: "20261130", calib_store.ENV_FRONT: "F1",
                            calib_store.ENV_SIDE: "S1"})
@@ -112,6 +145,17 @@ class VenueStorageTests(TempCalibrationRoot):
                          "Intrinsics/Intrinsic_20261130/Intrinsics_all.json")
         os.environ[calib_store.ENV_DATE] = "bad"
         self.assertRegex(calib_store.session_date(), r"^\d{8}$")  # today
+
+    def test_intrinsics_say_which_camera_stood_in_front(self):
+        entries = {"S1": {"view": "CS", "pitch_hand": "right"}, "F1": {"view": "CF", "pitch_hand": "right"},
+                   "old": {}}
+        self.assertEqual(calib_store.roles_from_intrinsics(entries), ("F1", "S1"))
+        self.assertEqual(calib_store.roles_from_intrinsics(entries, "right"), ("F1", "S1"))
+        self.assertIsNone(calib_store.roles_from_intrinsics(entries, "left"))
+        keyed = {"9_Right_CS": {"view": "CS", "serial_number": "9"}, "7_Right_CF": {"view": "CF", "serial_number": "7"}}
+        self.assertEqual(calib_store.roles_from_intrinsics(keyed), ("7", "9"))
+        keyed["8_Left_CF"] = {"view": "CF", "serial_number": "8"}
+        self.assertIsNone(calib_store.roles_from_intrinsics(keyed), "two front cameras: not clear which one")
 
     def test_active_venue_is_remembered(self):
         self.assertIsNone(calib_store.load_active_venue())
@@ -522,6 +566,15 @@ class CalibrationCenterSessionTests(TempCalibrationRoot):
         self.window.run_chessboard()
         out = self.sent[0][1][self.sent[0][1].index("--output") + 1]
         self.assertEqual(Path(out), self.root / "KCGH" / "chessboard" / "20261130_CFF1_CSS1")
+        # The same photos once more use the folder again, others of that day get their own.
+        rig = Path(out) / "8point" / "stereo.json"
+        for source, name in ((images.resolve(), "20261130_CFF1_CSS1"), (self.root / "morning", "20261130_CFF1_CSS1_2")):
+            rig.parent.mkdir(parents=True, exist_ok=True)
+            rig.write_text(json.dumps({"source_images": str(source)}), encoding="utf-8")
+            self.sent.clear()
+            self.window.run_chessboard()
+            self.assertEqual(Path(self.sent[0][1][-1]).name, name)
+            self.assertEqual(Path(self.sent[1][1][self.sent[1][1].index("--calibration") + 1]).name, name)
         env = self.window.session_env()
         self.assertEqual([env.value(name) for name in SESSION_ENV], ["KCGH", "20261130", "F1", "S1"])
         self.assertEqual(calib_store.load_active_venue(), "KCGH")  # the main program's choice is kept

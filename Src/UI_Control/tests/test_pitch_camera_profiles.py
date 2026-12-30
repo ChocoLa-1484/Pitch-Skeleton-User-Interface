@@ -76,6 +76,11 @@ class PitchCameraProfileTests(unittest.TestCase):
         self.assertEqual(context['side_cm_per_px'], .25)
         self.assertEqual(profiles.read_recording_context(self.root)['side_cm_per_px'], .25)
 
+    def test_a_recording_says_how_late_its_side_images_are(self):
+        self.assertNotIn('side_lag_s', profiles.save_recording_context(self.root, 'right', 'old-front', 'old-side'))
+        profiles.save_recording_context(self.root, 'right', 'old-front', 'old-side', side_lag=.0020000001)
+        self.assertEqual(profiles.read_recording_context(self.root)['side_lag_s'], .002)
+
     def test_invalid_second_hand_does_not_partially_save_first_hand(self):
         profiles.save_profile('left', 'front', 'side')
         before = profiles.profile_file().read_bytes()
@@ -104,11 +109,27 @@ class PitchCameraProfileTests(unittest.TestCase):
         self.assertEqual(context['warnings'], [])
         self.assertEqual(context['pitch_hand'], 'left')
         copied = profiles.recording_calibration(folder, 'pnp')
-        self.assertEqual(json.loads(copied.read_text()), original)
+        saved = json.loads(copied.read_text(encoding='utf-8'))
+        self.assertEqual(saved.pop('snapshot_of'), str(source.resolve()))
+        self.assertEqual(saved, original)
         source.write_text('{}', encoding='utf-8')
         profiles.save_profile('left', 'different-front', 'different-side')
-        self.assertEqual(json.loads(copied.read_text()), original)
+        self.assertEqual({key: value for key, value in json.loads(copied.read_text(encoding='utf-8')).items()
+                          if key != 'snapshot_of'}, original)
         self.assertEqual(profiles.read_recording_context(folder)['side'], 'left-side')
+
+    def test_recording_keeps_the_camera_views_of_its_calibration(self):
+        source = self.root / 'wood_frame' / '20261210_CFfront_CSleft-side' / 'stereo.json'
+        source.parent.mkdir(parents=True)
+        source.write_text(json.dumps(self.rig()), encoding='utf-8')
+        for role in ('cf', 'cs'):
+            source.with_name(f'reference_{role}.jpg').write_bytes(role.encode())
+        profiles.save_profile('left', 'front', 'left-side', {'pnp': str(source)})
+        folder = self.root / 'recording'
+        self.assertEqual(profiles.save_recording_context(folder, 'left', 'front', 'left-side')['warnings'], [])
+        # The pitch can be checked after the calibration's folder was replaced or on another computer.
+        self.assertEqual({p.name: p.read_bytes() for p in folder.glob('*.jpg')},
+                         {'calibration_pnp_cf.jpg': b'cf', 'calibration_pnp_cs.jpg': b'cs'})
 
     def test_wrong_camera_rig_is_not_attached_to_recording(self):
         source = self.root / 'wrong-stereo.json'

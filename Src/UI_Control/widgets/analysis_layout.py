@@ -6,6 +6,12 @@ from PyQt5.QtWidgets import QHBoxLayout, QVBoxLayout, QWidget, QSizePolicy, QLab
 SIDEBAR_WIDTH = 440  # fits the 12pt sidebar rows and the 3D tab's five tabs
 
 
+def event_text(frame, note=''):
+    """第492幀, with 候選 when the rules are not sure of it and 標註 when it was set by hand.
+    Short enough to stand beside the event's name on a laptop."""
+    return '未找到' if frame is None else f'第{frame}幀' + (f' {note}' if note else '')
+
+
 def view_title(text):
     label = QLabel(text)
     label.setObjectName('viewTitle')
@@ -36,7 +42,7 @@ def event_card(button, label, view, metrics):
     title.addStretch()
     title.addWidget(label)
     layout.addWidget(button)
-    view.setMinimumSize(0, 180)
+    view.setMinimumSize(0, 112)  # shrinks on a laptop, so that the playback row stays in sight
     view.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
     layout.addWidget(view, 1)
     row = QHBoxLayout()

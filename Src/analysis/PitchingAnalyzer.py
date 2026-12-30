@@ -24,7 +24,8 @@ class PitchingAnalyzer:
     LEG_HISTORY = 30     # frames of leg length kept for the median
     # From the lead knee coming down to the throwing arm coming down takes well under a second.
     # Seconds, not frames: live skeletons arrive at a GPU-dependent rate. A knee held up (a long
-    # balance point) never times out: the clock runs only while the knee is down.
+    # balance point) never times out: the clock runs only while the knee is seen down, not
+    # while it is hidden.
     KNEE_DOWN_SECONDS = 2.0
 
     def __init__(self, hand='right', log=True):
@@ -38,7 +39,8 @@ class PitchingAnalyzer:
         self.follow_frames = 5  # 後續帧数
         self.legs = deque(maxlen=self.LEG_HISTORY)
         self.arm_up = self.striding = False
-        self._knee_up_at = None  # last time the lead knee was seen lifted during a pitch
+        self._knee_down_for = 0.  # seconds the lead knee was seen down since its lift
+        self._knee_down_at = None  # time of the previous frame, when that one showed it down
 
     def set_hand(self, hand):
         pitch_joints(hand)
@@ -56,15 +58,21 @@ class PitchingAnalyzer:
         return float(np.median(self.legs)) if self.legs else None
 
     def _knee_lifted(self, points, joints, leg):
+        """None when the knee or the hip was not seen well enough to tell."""
         knee, hip = points[joints.knee], points[joints.rear_hip]
-        return bool(np.isfinite([knee[1], knee[2], hip[1], hip[2]]).all() and knee[2] >= .6
-                    and hip[2] >= .6 and knee[1] < hip[1] + self.KNEE_UP * leg)
+        if not np.isfinite([knee[1], knee[2], hip[1], hip[2]]).all() or min(knee[2], hip[2]) < .6:
+            return None
+        return bool(knee[1] < hip[1] + self.KNEE_UP * leg)
+
+    def _restart_knee_clock(self):
+        self._knee_down_for = 0.
+        self._knee_down_at = None
 
     def _forget_knee_lift(self):
         self.state = "IDLE"
         self.is_active = False
         self.arm_up = self.striding = False
-        self._knee_up_at = None
+        self._restart_knee_clock()
 
     def process(self, keypoints, now=None):
         """
@@ -88,9 +96,16 @@ class PitchingAnalyzer:
             return None
         now = time.monotonic() if now is None else now
         if self.state in ("KNEEUP", "DELIVERY"):
-            if self._knee_lifted(points, joints, leg):
-                self._knee_up_at = now
-            elif self._knee_up_at is not None and now - self._knee_up_at > self.KNEE_DOWN_SECONDS:
+            lifted = self._knee_lifted(points, joints, leg)
+            if lifted:
+                self._restart_knee_clock()
+            elif lifted is None:
+                self._knee_down_at = None  # the clock stands still
+            else:
+                if self._knee_down_at is not None:
+                    self._knee_down_for += now - self._knee_down_at
+                self._knee_down_at = now
+            if self._knee_down_for > self.KNEE_DOWN_SECONDS:
                 # 抬腿後很久都沒有投球（走下投手丘、伸展）：回到待機，這一幀照待機判斷
                 self._forget_knee_lift()
                 if self.log:
@@ -113,7 +128,7 @@ class PitchingAnalyzer:
                 self.state = "KNEEUP"
                 self.is_active = True
                 self.arm_up = self.striding = False
-                self._knee_up_at = now
+                self._restart_knee_clock()
                 signal = "START"
                 if self.log:
                     print("[Action] 偵測到抬腿，開始錄影...")
@@ -124,6 +139,7 @@ class PitchingAnalyzer:
             self.striding |= bool(abs(points[joints.ankle, 0] - points[joints.rear_ankle, 0]) > self.STRIDE * leg)
             if self.arm_up and self.striding:
                 self.state = "DELIVERY"
+                self._knee_down_for = 0.  # the arm gets the whole time to come down
 
         elif self.state == "DELIVERY":
             # 偵測到手部落下，動作結束
@@ -154,4 +170,4 @@ class PitchingAnalyzer:
         self.follow_frame_count = 0  # 重置後續帧计数器
         self.legs.clear()
         self.arm_up = self.striding = False
-        self._knee_up_at = None
+        self._restart_knee_clock()

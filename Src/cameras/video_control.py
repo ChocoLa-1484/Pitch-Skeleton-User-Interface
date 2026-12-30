@@ -325,7 +325,7 @@ class VideoLoader:
             self.video_frames_2 = []
             self.video_fps = 0
             self.video_size = None
-            QMessageBox.warning(None, "影片載入失敗", "影片沒有有效畫面，請確認檔案是否正確")
+            QMessageBox.warning(None, "影片載入失敗", "影片沒有有效畫面，請確認檔案是否正確；很長的影片也可能是記憶體不足。")
             self.close_thread(self.v_t)
             return
 

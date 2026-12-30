@@ -1,8 +1,10 @@
 """Shared desktop styling and layouts in Qt logical (DPI-independent) pixels."""
-from PyQt5.QtCore import QEvent, Qt
+from pathlib import Path
+
+from PyQt5.QtCore import QEvent, QObject, Qt
 from PyQt5.QtGui import QFont, QGuiApplication
 from PyQt5.QtWidgets import (
-    QApplication, QFrame, QHBoxLayout, QLabel, QLayout, QScrollArea,
+    QApplication, QFileDialog, QFrame, QHBoxLayout, QLabel, QLayout, QScrollArea,
     QSizePolicy, QVBoxLayout, QWidget, QBoxLayout,
 )
 from Src.UI_Control.widgets.analysis_layout import SIDEBAR_WIDTH
@@ -17,6 +19,63 @@ def configure_high_dpi():
             QGuiApplication.setHighDpiScaleFactorRoundingPolicy(
                 Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
 
+
+def tool_application(argv):
+    """The application of a tool window: Windows' display scale, the font of the main program, and
+    errors shown in a message box instead of ending the program."""
+    from Src.common.error_hook import install_error_hook
+    configure_high_dpi()
+    install_error_hook()
+    app = QApplication.instance() or QApplication(argv)
+    app.setFont(QFont('Microsoft JhengHei', 10))
+    return app
+
+
+def fit_to_screen(window, width, height):
+    """Open at ``width`` x ``height`` but never larger than the screen's free area, centred
+    (laptops are often 1280 x 680 logical pixels)."""
+    screen = (window.screen() if hasattr(window, 'screen') else None) or QApplication.primaryScreen()
+    if screen is None:
+        return
+    area = screen.availableGeometry()
+    window.resize(min(width, int(area.width() * 0.95)), min(height, int(area.height() * 0.92)))
+    window.move(area.center() - window.rect().center())
+
+
+def ask_save_path(parent, title, default):
+    """Where to save a JSON file; empty when cancelled.
+
+    The offered folder is made first and removed again when it is not used. Qt drops a start folder that
+    does not exist and opens the last visited one with the same file name, an earlier calibration's.
+    """
+    folder = Path(default).parent
+    made = [place for place in (folder, *folder.parents) if not place.exists()]
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass                    # not writable: another place can still be chosen
+    path, _ = QFileDialog.getSaveFileName(parent, title, str(default), "JSON (*.json)")
+    for place in made:
+        if path and place in Path(path).parents:
+            break
+        try:
+            place.rmdir()       # only when empty
+        except OSError:
+            break
+    return path
+
+
+# As soon as a box has a border of its own, Windows draws only a part of its arrow buttons.
+# 16 px is their usual width: with it no box, and so no page, becomes wider.
+ARROWS = """
+QComboBox::drop-down, QDateEdit::drop-down { border: none; width: 16px; }
+QSpinBox::up-button, QSpinBox::down-button, QDoubleSpinBox::up-button, QDoubleSpinBox::down-button { border: none; width: 16px; }
+QComboBox::down-arrow, QDateEdit::down-arrow, QSpinBox::down-arrow, QDoubleSpinBox::down-arrow { width: 0; height: 0; border-left: 4px solid white; border-right: 4px solid white; border-top: 5px solid #52657c; }
+QSpinBox::up-arrow, QDoubleSpinBox::up-arrow { width: 0; height: 0; border-left: 4px solid white; border-right: 4px solid white; border-bottom: 5px solid #52657c; }
+QLineEdit:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled, QComboBox:disabled, QDateEdit:disabled { color: #8091a5; background: #f0f3f7; border-color: #e0e6ed; }
+QComboBox::down-arrow:disabled, QDateEdit::down-arrow:disabled, QSpinBox::down-arrow:disabled, QDoubleSpinBox::down-arrow:disabled { border-color: #b5c5d5 #f0f3f7 #f0f3f7 #f0f3f7; }
+QSpinBox::up-arrow:disabled, QDoubleSpinBox::up-arrow:disabled { border-color: #f0f3f7 #f0f3f7 #b5c5d5 #f0f3f7; }
+"""
 
 STYLESHEET = """
 QWidget { font-family: 'Microsoft JhengHei', 'Segoe UI'; font-size: 12pt; color: #24354b; }
@@ -46,13 +105,14 @@ QPushButton#pictureButton, QPushButton#recordButton { background: #ffffff; color
 QPushButton#pictureButton:hover, QPushButton#recordButton:hover { background: #eaf6f5; }
 QPushButton#recordButton:checked { background: #ffffff; color: #c62828; border-color: #c62828; font-weight: 600; }
 QPushButton#recordButton:checked:hover { background: #fdf0f0; }
+QPushButton[choice="true"]:checked { background: #d6efeb; color: #087f8c; border-color: #087f8c; font-weight: 600; }
 QPushButton#footContact_ptn, QPushButton#footContact_ptn_2 { border-left: 4px solid #12a486; color: #087861; background: #e9f7f2; }
 QPushButton#maxER_ptn, QPushButton#maxER_ptn_2 { border-left: 4px solid #8672d5; color: #6651ae; background: #f0ecfb; }
 QPushButton#release_ptn, QPushButton#release_ptn_2 { border-left: 4px solid #e1a129; color: #9b6b0d; background: #fff6df; }
 QPushButton#footContact_ptn:disabled, QPushButton#maxER_ptn:disabled, QPushButton#release_ptn:disabled { color: #798799; }
 QGraphicsView { background: #172a3e; border: 1px solid #c4d1df; border-radius: 6px; }
-QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox { background: white; border: 1px solid #cbd8e6; border-radius: 5px; padding: 4px 6px; min-height: 20px; selection-background-color: #087f8c; }
-QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus { border-color: #14a6a1; }
+QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox, QDateEdit { background: white; border: 1px solid #cbd8e6; border-radius: 5px; padding: 4px 6px; min-height: 20px; selection-background-color: #087f8c; }
+QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus, QDateEdit:focus { border-color: #14a6a1; }
 QComboBox QAbstractItemView { background: white; selection-background-color: #d6efeb; selection-color: #24354b; }
 QCheckBox, QRadioButton { spacing: 6px; padding: 3px 0; }
 QTreeWidget, QTableWidget { background: white; alternate-background-color: #f3f7fb; border: 1px solid #dce5ef; border-radius: 5px; selection-background-color: #d6efeb; selection-color: #17504f; }
@@ -68,7 +128,7 @@ QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: trans
 QLabel#StateLabel { padding: 5px 9px; border-radius: 5px; }
 QStatusBar { background: #edf2f7; color: #62768c; }
 QToolTip { color: #ffffff; background: #243c56; border: none; padding: 5px; }
-"""
+""" + ARROWS
 
 
 class FitHolder(QWidget):
@@ -125,8 +185,9 @@ class ResponsivePage(QScrollArea):
         page.setMinimumSize(0, 0)
         if page.layout() is not None:
             page.layout().setSizeConstraint(QLayout.SetMinimumSize)
-        # The camera page's previews and settings scroll themselves; fit it to the window.
-        self.setWidget(FitHolder(page) if kind == 'camera' else page)
+        # The pages' own parts scroll or shrink; fit them to the window.
+        self.holder = FitHolder(page)
+        self.setWidget(self.holder)
 
     def resizeEvent(self, event):
         self._adapt(self.viewport().width())
@@ -143,8 +204,10 @@ class ResponsivePage(QScrollArea):
         if hasattr(ui, 'analysis_grid'):
             grid = ui.analysis_grid
             sidebar, auxiliary = ui.analysis_sidebar, ui.analysis_auxiliary
-            grid.removeWidget(sidebar)
-            grid.removeWidget(auxiliary)
+            column = getattr(ui, 'analysis_column', None)  # the 3D page splits its right side itself
+            for widget in (sidebar, auxiliary):
+                (column or grid).removeWidget(widget)
+                grid.removeWidget(widget)
             if compact:
                 sidebar.setMinimumWidth(0)
                 auxiliary.setMinimumWidth(0)
@@ -161,8 +224,12 @@ class ResponsivePage(QScrollArea):
                 auxiliary.setFixedWidth(SIDEBAR_WIDTH)
                 sidebar.setMinimumHeight(0)
                 auxiliary.setMinimumHeight(0)
-                grid.addWidget(sidebar, 0, 2, 2, 1)
-                grid.addWidget(auxiliary, 2, 2)
+                if column is not None:
+                    column.addWidget(sidebar, 1)
+                    column.addWidget(auxiliary, 1)
+                else:
+                    grid.addWidget(sidebar, 0, 2, 2, 1)
+                    grid.addWidget(auxiliary, 2, 2)
                 grid.setColumnStretch(2, 0)
             grid.invalidate()
         elif self.kind == 'camera':
@@ -177,10 +244,24 @@ class ResponsivePage(QScrollArea):
             for view in (ui.FrameView, ui.FrameView_2):
                 view.setMinimumSize(260, 230)
         self.page.updateGeometry()
-        if isinstance(self.widget(), FitHolder):
-            self.page.layout().activate()
-            self.widget().compact = compact
-            self.widget()._sync()
+        self.page.layout().activate()
+        self.holder.compact = compact
+        self.holder._sync()
+
+
+class BannerRoom(QObject):
+    """Hides the banner while the window is short: on a laptop the pages need its height."""
+    TALL_ENOUGH = 740
+
+    def __init__(self, window, banner):
+        super().__init__(window)
+        self.banner = banner
+        window.installEventFilter(self)
+
+    def eventFilter(self, window, event):
+        if event.type() == QEvent.Resize:
+            self.banner.setVisible(event.size().height() >= self.TALL_ENOUGH)
+        return False
 
 
 def style_main_window(window):
@@ -210,6 +291,7 @@ def style_main_window(window):
     badge.setObjectName('appBadge')
     row.addWidget(badge)
     root.insertWidget(0, header)
+    BannerRoom(window, header)
     tabs = window.ui.Two_d_Tab
     pages = [(window.camera_tab, 'camera', '相機設定'),
              (window.pitch_tab, 'pitch', '2D 投球分析'),

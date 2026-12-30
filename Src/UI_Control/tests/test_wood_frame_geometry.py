@@ -11,6 +11,7 @@ from unittest.mock import Mock, patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import cv2
 import numpy as np
+from PyQt5.QtWidgets import QApplication
 
 from Src.calibration.wood_frame import wood_frame_target, validate_target, fit_wood_frame_rig, load_wood_frame_rig, save_wood_frame_rig
 from Src.calibration.wood_frame_geometry import fit_wood_frame_geometry, POINT_IDS
@@ -112,7 +113,7 @@ class WoodGeometryUiTests(unittest.TestCase):
     def setUpClass(cls):
         from Src.calibration import calibrate_wood_frame_geometry as gui
         cls.gui = gui
-        cls.app = gui.QApplication.instance() or gui.QApplication([])
+        cls.app = QApplication.instance() or QApplication([])
 
     def test_import_annotation_session_resume_and_invalid_data_preserve_work(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -150,6 +151,25 @@ class WoodGeometryUiTests(unittest.TestCase):
                 window.load_session()
             self.assertEqual(window.views, original)
             window.fail.assert_called()
+            # Saved with the side board on the wrong side: corners the program found get their right names.
+            window.fail.reset_mock()
+            side = {"S1": [1., 1.], "S2": [2., 2.], "S3": [3., 3.], "S4": [4., 4.]}
+            data["views"][0].update(points={"F1": [200., 300.], **side}, aruco_detection={"cs": {"points": side}})
+            for point, z in zip(data["target"]["points"][4:], (106., 338., 338., 106.)):
+                point["xyz_mm"][2] = z
+            session.write_text(json.dumps(data), encoding="utf-8")
+            before = session.read_bytes()
+            with patch.object(self.gui.QFileDialog, "getOpenFileName", return_value=(str(session), "")), \
+                    patch.object(window, "detect_aruco_views") as detect:
+                window.load_session()
+            window.fail.assert_not_called()
+            detect.assert_called_once_with([0])
+            self.assertEqual(window.target, wood_frame_target())
+            self.assertEqual(window.views[0]["points"],
+                             {"F1": [200., 300.], "S4": [1., 1.], "S1": [2., 2.], "S2": [3., 3.], "S3": [4., 4.]})
+            self.assertEqual((root / "session_old_target.json").read_bytes(), before)
+            with self.assertRaisesRegex(ValueError, "舊版木框座標"):
+                self.gui.fit_session(json.loads(before.decode("utf-8")))
 
 
 if __name__ == "__main__":

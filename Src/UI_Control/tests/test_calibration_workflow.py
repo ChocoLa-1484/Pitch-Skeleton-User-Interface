@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
 import cv2
 import numpy as np
+from PyQt5.QtWidgets import QApplication
 from Src.calibration import calibration_workflow as workflow
 
 
@@ -52,6 +53,33 @@ class GeometryTests(unittest.TestCase):
         repeated = workflow.estimate_wand_fundamental(front, side, 1.0)
         np.testing.assert_array_equal(result["F"], repeated["F"])
         self.assertEqual(result["inliers"], repeated["inliers"])
+
+    def test_wand_gives_the_angle_and_distance_of_the_cameras(self):
+        """Front and side camera 21.5 m apart at 105 degrees, wands of 6 balls (1 to 4 = 340 mm)."""
+        rng = np.random.RandomState(3)
+        front = {"intrinsic_matrix": [[8533., 0, 960], [0, 8533., 540], [0, 0, 1]],
+                 "distortion_coefficients": [0.] * 5}
+        side = {"intrinsic_matrix": [[1412., 0, 952], [0, 1412., 569], [0, 0, 1]],
+                "distortion_coefficients": [-.05, .02, 0., 0., 0.]}
+        turn = np.radians(105.)
+        R = np.array([[np.cos(turn), 0, -np.sin(turn)], [0, 1, 0], [np.sin(turn), 0, np.cos(turn)]])
+        t = -R @ np.array([-3200., 50., 21500.])
+        points = {"cf": {}, "cs": {}}
+        for i in range(12):
+            direction = rng.normal(size=3)
+            direction /= np.linalg.norm(direction)
+            centre = rng.uniform([-700, -500, 19500], [700, 500, 22500])
+            wand = centre + np.outer(np.array([-170., -60., 50., 170., 230., 290.]), direction)
+            for role, camera, pose in (("cf", front, (np.eye(3), np.zeros(3))), ("cs", side, (R, t))):
+                pixels = cv2.projectPoints(wand, cv2.Rodrigues(pose[0])[0], pose[1], np.array(camera["intrinsic_matrix"]),
+                                           np.array(camera["distortion_coefficients"]))[0].reshape(-1, 2)
+                points[role]["{:02d}.jpg".format(i)] = pixels.tolist()
+        cross = np.array([[0, -t[2], t[1]], [t[2], 0, -t[0]], [-t[1], t[0], 0]])
+        F = np.linalg.inv(np.array(side["intrinsic_matrix"])).T @ cross @ R @ np.linalg.inv(np.array(front["intrinsic_matrix"]))
+        found = workflow.wand_geometry({"F": (F.T / np.linalg.norm(F)).tolist()}, points, front, side)
+        self.assertAlmostEqual(found["camera_angle_deg"], 105., delta=.5)
+        self.assertAlmostEqual(found["camera_distance_m"], np.linalg.norm(t) / 1000., delta=.3)
+        self.assertTrue(found["plausible"])
 
     def test_rejects_incomplete_nonfinite_and_collinear_input(self):
         front, side, _ = sample_data()
@@ -112,8 +140,10 @@ class StorageTests(unittest.TestCase):
                                                  {"cf": front, "cs": side})
             self.assertEqual(roles_path.read_bytes(), before)
             self.assertEqual(list(root.glob("Intrinsics/**/*.json")), [])
+            view = np.full((40, 60, 3), 90, np.uint8)
             workflow.publish_calibration(root, session, tuple(entries), entries, report,
-                                         {"cf": front, "cs": side})
+                                         {"cf": front, "cs": side}, {"cf": view, "cs": view})
+            self.assertEqual({p.name for p in (root / "extrinsic").glob("*.jpg")}, {"reference_cf.jpg", "reference_cs.jpg"})
             self.assertEqual((session / "previous_calibration/camera_roles.json").read_bytes(), before)
             from Src.calibration import calib_store
             with patch.multiple(calib_store, ROLES_JSON=str(roles_path),
@@ -161,7 +191,7 @@ class GuiTests(unittest.TestCase):
         cls.addClassCleanup(sdk_patch.stop)
         import Src.calibration.calib as calib
         cls.gui = calibrate
-        cls.app = calibrate.QApplication.instance() or calibrate.QApplication([])
+        cls.app = QApplication.instance() or QApplication([])
 
     def test_point_mapping_zoom_and_undo(self):
         from PyQt5.QtCore import Qt, QPointF
@@ -208,17 +238,86 @@ class GuiTests(unittest.TestCase):
                     window.check_image_size(image[:500], "cf")
                 window.points = {"cf": front, "cs": side}
                 window.begin_annotation()
-                window.calculate_extrinsic()
-                deadline = time.monotonic() + 10
-                while window.job is not None and time.monotonic() < deadline:
-                    self.app.processEvents()
-                    time.sleep(0.01)
-                self.assertIsNone(window.job)
-                self.assertEqual(failures, [])
-                self.assertEqual(window.state, "done")
+                # These cameras look the same way (8 degrees apart), which no front / side pair does.
+                for answer, state in ((self.gui.QMessageBox.No, "annotate"), (self.gui.QMessageBox.Yes, "done")):
+                    with patch.object(self.gui.QMessageBox, "question", return_value=answer) as question:
+                        window.calculate_extrinsic()
+                        deadline = time.monotonic() + 10
+                        while window.job is not None and time.monotonic() < deadline:
+                            self.app.processEvents()
+                            time.sleep(0.01)
+                    self.assertIsNone(window.job)
+                    self.assertIn("夾角 8°", question.call_args[0][2])
+                    self.assertEqual(failures, [])
+                    self.assertEqual(window.state, state)
+                    self.assertEqual((Path(directory) / "extrinsic/fundamental.json").exists(), state == "done")
                 report = json.loads((window.session / "report.json").read_text(encoding="utf-8"))
                 self.assertEqual(report["front"], "F")
                 self.assertTrue((Path(directory) / "extrinsic/fundamental.json").exists())
+                window.close()
+
+    def test_extrinsic_choice_changes_the_steps_and_opens_the_wood_frame_window(self):
+        import Src.calibration.calibrate_wood_frame as wood
+        _, _, entry = sample_data()
+        opened = []
+
+        class Window(wood.WoodFrameWindow):
+            def start_session(window):
+                opened.append(([window.serials[r].text() for r in wood.ROLES],
+                               [window.combos[r].currentText() for r in wood.ROLES],
+                               [window.entries[window.combos[r].currentText()]["serial_number"] for r in wood.ROLES]))
+
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(self.gui.CalibrationWindow, "scan_cameras"), \
+                 patch.object(self.gui.calib_store, "CALIB_DIR", directory), \
+                 patch.object(wood, "WoodFrameWindow", Window), \
+                 patch.object(self.gui.calib_store, "find_intrinsic", side_effect=lambda sn, hand=None, view=None: entry):
+                window = self.gui.CalibrationWindow("wood_frame")
+                self.assertEqual(window.extrinsic_combo.currentData(), "wood_frame")
+                self.assertEqual(window.step_label.text(), "1 設定 → 2 正面內參 → 3 側面內參 → 4 木框外參（另開視窗）")
+                window.front_combo.setCurrentText("F")
+                window.side_combo.setCurrentText("S")
+                window.reuse.setChecked(True)
+                self.assertEqual(window.step_label.text(), "1 設定 → 2 木框外參（另開視窗）")
+                window.start_session()
+                self.assertEqual(opened, [(["F", "S"], ["F_CF", "S_CS"], ["F", "S"])])
+                self.assertEqual(window.state, "setup")     # the wood-frame window has its own session
+                self.assertFalse((Path(directory) / "sessions").exists())
+                with self.assertRaisesRegex(ValueError, "已經開啟"):
+                    window.start_session()
+                window.wood_frame.close()
+                window.extrinsic_combo.setCurrentIndex(window.extrinsic_combo.findData("none"))
+                with self.assertRaisesRegex(ValueError, "沒有要做的事"):
+                    window.start_session()
+                # After fresh intrinsics the same window follows by itself, with the new values published.
+                window.reuse.setChecked(False)
+                window.extrinsic_combo.setCurrentIndex(window.extrinsic_combo.findData("wood_frame"))
+                window.roles, window.entries = ("F", "S"), {"F": entry, "S": entry}
+                window.session = Path(directory) / "sessions" / "run"
+                window.finish_intrinsics()
+                self.assertEqual((window.state, len(opened)), ("done", 2))
+                self.assertTrue(list(Path(directory).glob("Intrinsics/*/Intrinsics_all.json")))
+                window.wood_frame.close()
+                window.close()
+
+    def test_intrinsics_that_fail_the_check_are_not_accepted(self):
+        import Src.calibration.calib as calib
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(self.gui.CalibrationWindow, "scan_cameras"), \
+                 patch.object(self.gui.calib_store, "CALIB_DIR", directory), \
+                 patch.object(calib, "list_cameras", return_value=[]):
+                window = self.gui.CalibrationWindow()
+                window.roles, window.state = ("F", "S"), "intrinsic_0"
+                window.panel = calib.CalibWindow()
+                window.panel.image_size, window.panel.captured_count = (1920, 1080), 20
+                window.panel.spn_focal.setValue(50.)     # 8532 px, but the board gave 10926 px (2026-12-10)
+                K = np.array([[10926., 0, 960], [0, 10926., 540], [0, 0, 1]])
+                with self.assertRaisesRegex(ValueError, "不合格"):
+                    window.intrinsic_finished((.12, K, np.zeros((1, 5)), np.full(20, .1), np.linspace(0, 40, 20)))
+                self.assertEqual(window.entries, {})
+                window.panel.close()
+                window.panel = None
+                window.state = "setup"
                 window.close()
 
     def test_both_intrinsics_are_staged_before_publication(self):

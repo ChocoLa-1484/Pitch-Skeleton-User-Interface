@@ -73,8 +73,10 @@ def stage_pairs(folder, session, cameras, read_image, cancelled=lambda: False,
 class PairImportWorker(QThread):
     progress = pyqtSignal(int, int, str)
 
-    def __init__(self, folder, session, cameras, read_image, parent=None):
+    def __init__(self, folder, session, cameras, read_image, parent=None, stage=None):
+        """``stage`` replaces stage_pairs (same arguments and result), e.g. for a recording."""
         super().__init__(parent)
+        self.stage = stage or stage_pairs
         self.folder, self.session = folder, session
         self.cameras, self.read_image = copy.deepcopy(cameras), read_image
         self.result, self.error, self.cancelled = None, None, False
@@ -87,9 +89,9 @@ class PairImportWorker(QThread):
 
     def run(self):
         try:
-            self.result = stage_pairs(self.folder, self.session, self.cameras, self.read_image,
-                                      lambda: self.cancelled or self.isInterruptionRequested(),
-                                      self.progress.emit)
+            self.result = self.stage(self.folder, self.session, self.cameras, self.read_image,
+                                     lambda: self.cancelled or self.isInterruptionRequested(),
+                                     self.progress.emit)
         except ImportCancelled:
             self.cancelled = True
         except Exception as exc:

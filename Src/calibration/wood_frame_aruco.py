@@ -1,8 +1,8 @@
 """Decode physical marker corners, never sort corners by image coordinates.
 
-The supplied board has ID 0 rotated 90 degrees CCW on the front, and ID 1
-upright on the side. OpenCV returns canonical TL/TR/BR/BL regardless of image
-rotation, hence front canonical corners correspond to F4/F1/F2/F3.
+Both markers are mounted rotated 90 degrees CCW: ID 0 on the front, ID 1 on the
+side. OpenCV returns canonical TL/TR/BR/BL regardless of image rotation, hence
+the canonical corners correspond to F4/F1/F2/F3 and S4/S1/S2/S3.
 """
 import cv2
 import numpy as np
@@ -86,6 +86,87 @@ def corner_check(gray, corners, dictionary, ident):
     return ("ok" if worst <= MAX_EDGE_OFFSET_PX else "misaligned"), worst
 
 
+def _cell_edges(white):
+    """Unit segments between a black and a white cell: start x, y, direction, normal toward white."""
+    cells = white.shape[0]
+    padded = np.ones((cells + 2, cells + 2), bool)      # the white margin around the border
+    padded[1:-1, 1:-1] = white
+    edges = []
+    for row in range(cells + 1):
+        for col in range(cells + 1):
+            if row < cells and padded[row + 1, col] != padded[row + 1, col + 1]:     # vertical edge at x = col
+                edges.append((col, row, 0., 1., 1. if padded[row + 1, col + 1] else -1., 0.))
+            if col < cells and padded[row, col + 1] != padded[row + 1, col + 1]:     # horizontal edge at y = row
+                edges.append((col, row, 1., 0., 0., 1. if padded[row + 1, col + 1] else -1.))
+    return np.asarray(edges, float)
+
+
+def refine_corners(gray, corners, dictionary, ident, rounds=6, samples=5):
+    """Marker corners from every black/white edge of its pattern.
+
+    Over-exposed white spreads into the black by the same amount along every edge
+    (0.9 px in the front view of 2026-12-10), which makes the marker look smaller
+    and the frame 2 % farther away. All edges are fitted together with that one
+    shared spread, so the true corners come out. Returns (corners, info), or
+    (None, reason) when too few clean edges are visible.
+    """
+    gray = np.asarray(gray, np.float32)
+    corners = np.asarray(corners, float).reshape(4, 2).copy()
+    white = _marker_cells(dictionary, ident)
+    cells = white.shape[0]
+    edges = _cell_edges(white)
+    square = np.float32([[0, 0], [cells, 0], [cells, cells], [0, cells]])
+    along = (np.arange(samples) + 1.5) / (samples + 2)
+    base = (edges[:, None, :2] + edges[:, None, 2:4] * along[None, :, None]).reshape(-1, 2)
+    normal = np.repeat(edges[:, 4:6], samples, axis=0)
+    steps = np.linspace(-1., 1., 41)
+
+    def warp(points, quad):
+        H = cv2.getPerspectiveTransform(square, quad.astype(np.float32)).astype(float)
+        mapped = np.c_[points, np.ones(len(points))] @ H.T
+        return mapped[:, :2] / mapped[:, 2:]
+
+    info = {}
+    for _ in range(rounds):
+        centre = warp(base, corners)
+        ahead = warp(base + normal * .05, corners) - centre
+        length = np.linalg.norm(ahead, axis=1)
+        direction = ahead / length[:, None]
+        reach = np.minimum(.42 * length / .05, 7.)      # stay inside the cells on both sides
+        points = centre[:, None] + direction[:, None] * (reach[:, None] * steps)[..., None]
+        values = cv2.remap(gray, points[..., 0].astype(np.float32), points[..., 1].astype(np.float32),
+                           cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
+        dark, bright = values[:, :6].mean(axis=1), values[:, -6:].mean(axis=1)
+        half = ((dark + bright) / 2.)[:, None]
+        rises = (values[:, :-1] < half) & (values[:, 1:] >= half)
+        clean = (rises.sum(axis=1) == 1) & (
+            bright - dark > .5 * (np.percentile(bright, 60) - np.percentile(dark, 30)))
+        if clean.sum() < max(40, .4 * len(base)):
+            return None, "清楚的黑白邊緣太少"
+        at = rises.argmax(axis=1)[clean]
+        row = np.flatnonzero(clean)
+        low, high = values[row, at], values[row, at + 1]
+        offset = (steps[at] + (half[row, 0] - low) / (high - low) * (steps[1] - steps[0])) * reach[row]
+        # offset along the normal = n . d(point)/d(corners) . change - spread
+        J = np.full((len(row), 9), -1.)
+        for k in range(8):
+            moved = corners.copy()
+            moved[k // 2, k % 2] += 1e-3
+            J[:, k] = np.sum((warp(base[row], moved) - centre[row]) / 1e-3 * direction[row], axis=1)
+        weight = np.ones(len(row))
+        for _ in range(15):
+            change = np.linalg.lstsq(J * weight[:, None], offset * weight, rcond=None)[0]
+            error = offset - J @ change
+            scale = 1.4826 * np.median(np.abs(error)) + 1e-3
+            weight = 1. / np.sqrt(1. + (error / (2. * scale)) ** 2)
+        corners += change[:8].reshape(4, 2)
+        info = {"white_growth_px": round(float(change[8]), 3), "samples": int(len(row)),
+                "edge_rms_px": round(float(np.sqrt(np.sum((error * weight) ** 2) / np.sum(weight ** 2))), 3)}
+        if np.abs(change[:8]).max() < .005:
+            break
+    return corners, info
+
+
 def marker_config(target):
     config = target.get("aruco")
     if not isinstance(config, dict) or config.get("corner_basis") != "marker_black_border":
@@ -164,6 +245,11 @@ def detect_frame_markers(image, target, roles=("cf", "cs")):
                 if check == "ok":
                     result.update(points=points, status="detected", edge_offset_px=round(offset, 2),
                                   note="已辨識 ID {}；請核對角點疊圖。".format(ident))
+                    refined, info = refine_corners(gray, xy, dictionary, ident)
+                    if (refined is not None and np.abs(refined - xy).max() <= MAX_EDGE_OFFSET_PX + 1.
+                            and np.all(refined >= 0) and np.all(refined < size)):
+                        result.update(info, corner_refinement="pattern_edges", points=dict(
+                            zip(entry["point_ids_in_canonical_order"], refined.tolist())))
                 elif check == "no_margin":
                     result.update(rejected_points=points, status="no_margin",
                                   note="ID {} 的黑框外沒有清楚的白色留白，角點不可靠；"

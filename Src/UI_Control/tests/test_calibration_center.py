@@ -71,6 +71,16 @@ class CalibrationCenterTests(unittest.TestCase):
         titles = [self.window.methods.item(i).text() for i in range(self.window.methods.count())]
         self.assertFalse(any('十字架' in t for t in titles))
 
+    def test_the_wizard_opens_with_the_extrinsic_method_of_its_page(self):
+        with patch.object(center.QProcess, 'startDetached', return_value=(True, 1)), \
+             patch.object(center.QProcess, 'setArguments') as arguments:
+            for title, method in (('即時拍攝棋盤格', 'none'), ('校正桿手點（學姊方法）', 'wand')):
+                row = next(i for i in range(self.window.methods.count()) if self.window.methods.item(i).text() == title)
+                button = next(b for b in self.window.pages.widget(row).findChildren(center.QPushButton) if b.text() == '開啟')
+                button.click()
+                self.assertEqual(arguments.call_args[0][0],
+                                 [str(center.CAL / 'calibrate.py'), '--extrinsic', method])
+
     def test_window_tools_exist(self):
         for script in (center.CAL / 'calibrate.py', center.CAL / 'calib.py',
                        center.ROOT_DIR / 'Src' / 'legacy' / 'calibration' / '03_3d.py',

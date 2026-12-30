@@ -8,6 +8,7 @@ if __package__ in (None, ""):
 import argparse
 import copy
 import json
+import re
 import time
 from datetime import datetime
 
@@ -16,44 +17,53 @@ import numpy as np
 from PyQt5.QtCore import Qt, QTimer
 from PyQt5.QtGui import QImage, QKeySequence
 from PyQt5.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout,
+    QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout,
     QAbstractItemView, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QMainWindow,
-    QMessageBox, QProgressBar, QProgressDialog, QPushButton, QShortcut, QSpinBox, QSplitter,
+    QMessageBox, QProgressBar, QProgressDialog, QPushButton, QScrollArea, QShortcut, QSpinBox, QSplitter,
     QStackedWidget, QTableWidget, QTableWidgetItem, QTextEdit,
     QVBoxLayout, QWidget,
 )
 
+from Src.UI_Control.widgets.appearance import ask_save_path, fit_to_screen
 from Src.calibration import calib_store
 from Src.calibration.calibration_workflow import (
     save_json, validate_intrinsic, validate_roles,
 )
 from Src.calibration.wood_frame import (
-    wood_frame_target, validate_target, fit_wood_frame_rig, save_wood_frame_rig,
+    JOINT_FIT_PAIRS, MEASURED_FACES_ANGLE_DEG, corrected_points, faces_angle, fit_frame_pairs,
+    keep_old_session, outdated_target, save_wood_frame_rig, validate_target, wood_frame_target,
 )
 from Src.calibration.calibrate import CaptureWorker, Job, write_image
 from Src.calibration.calibrate_manual_coordinates import AnnotationCanvas
 from Src.calibration.calibration_import import PairImportWorker, remove_staged_images
+from Src.calibration.camera_position import save_with_pictures
+from Src.calibration.environment_check import check_environment, join_matches, skeleton_matches, verdict
+from Src.UI_Control.widgets.environment_table import EnvironmentTable
+from Src.calibration.frame_recording import recording_videos, stage_recording
 from Src.calibration.wood_frame_aruco import detect_frame_markers, marker_config
 
 
 ROLES = ("cf", "cs")
 POINT_IDS = {"cf": ["F1", "F2", "F3", "F4"], "cs": ["S1", "S2", "S3", "S4"]}
+MEASURED_SOURCE = "重新實測座標（圖上 cm 換算為 mm）"
+# Tilts decide how well the angle between the cameras comes out; moving the frame
+# without turning it adds almost nothing.
 GUIDANCE = (
-    "中央位置：木框完整入鏡，兩面標記都要清楚。",
-    "保持相機固定，將木框向左移動，停穩再拍。",
-    "將木框向右移動，確認兩台仍看得見各自四點。",
-    "將木框提高，避免標記貼近畫面邊界。",
-    "將木框降低，四點不要被支架遮住。",
-    "將木框移近一些，保持兩面都清楚。",
-    "將木框移遠一些，標記仍須足夠大。",
-    "木框輕微向左轉，兩面不可接近側刃。",
-    "木框輕微向右轉，兩面不可接近側刃。",
-    "木框輕微前傾，四點不要重疊。",
-    "木框輕微後傾，保持影像清晰。",
-    "左上區域：改變位置並略微旋轉木框。",
-    "右上區域：改變位置並略微旋轉木框。",
-    "較近的中央位置：確認清晰度與兩面可見性。",
-    "回到測量區域中央，最後確認兩台相機都沒有移動。",
+    "中央位置：木框站直、完整入鏡，兩面標記都要清楚。",
+    "木框向左轉約 20–30°，兩面都還看得見。",
+    "木框向右轉約 20–30°，兩面都還看得見。",
+    "木框往前傾約 20–30°，扶穩再拍。",
+    "木框往後傾約 20–30°，扶穩再拍。",
+    "木框向左側倒約 20–30°（像時鐘指針轉動）。",
+    "木框向右側倒約 20–30°。",
+    "前傾加左轉，四點不要重疊。",
+    "前傾加右轉，四點不要重疊。",
+    "後傾加左轉，四點不要重疊。",
+    "後傾加右轉，四點不要重疊。",
+    "移到投手板附近再換一個傾斜角度。",
+    "移到前腳落地處附近再換一個傾斜角度。",
+    "提高木框並傾斜，避免標記貼近畫面邊界。",
+    "回到測量區域中央站直，最後確認兩台相機都沒有移動。",
 )
 
 
@@ -101,8 +111,9 @@ class WoodFrameWindow(QMainWindow):
     point_ids = POINT_IDS
     session_schema = "wood_frame_session_v1"
     session_suffix = "_wood_frame"
-    minimum_pairs = 5
+    minimum_pairs = 1       # from JOINT_FIT_PAIRS tilted poses on, all are fitted together
     maximum_pairs = 30
+    import_text = "匯入照片（cf／cs）或錄影資料夾…"
 
     def target_definition(self):
         return copy.deepcopy(self.selected_target)
@@ -110,7 +121,7 @@ class WoodFrameWindow(QMainWindow):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("木框 PnP 外參校正")
-        self.resize(1280, 860)
+        fit_to_screen(self, 1280, 860)
         self.session = None
         self.pairs = []
         self.cameras = {}
@@ -127,9 +138,10 @@ class WoodFrameWindow(QMainWindow):
         self.index = 0
         self.phase = "setup"
         self.entries = {}
-        self.selected_target = wood_frame_target()
-        self.target_source = "重新實測座標（圖上 cm 換算為 mm）"
+        self.selected_target = wood_frame_target(MEASURED_FACES_ANGLE_DEG)
+        self.target_source = MEASURED_SOURCE
         self.world_pair_id = None
+        self.skeleton_folders = []      # pitches recorded with the cameras in this position
         self.intrinsic_source = str(Path(calib_store.latest_intrinsics_json()))
         self._build_ui()
         self.preview_timer = QTimer(self)
@@ -153,24 +165,42 @@ class WoodFrameWindow(QMainWindow):
         title = QLabel("木框外參校正")
         title.setStyleSheet("font-size: 23px; font-weight: 600;")
         self.title_label = title
-        layout.addWidget(title)
-        self.steps = QLabel("1 設定內參  →  2 拍攝約 15 組  →  3 核對自動辨識角點  →  4 儲存最佳組")
-        layout.addWidget(self.steps)
+        self.steps = QLabel("1 設定內參  →  2 拍攝約 15 組，或匯入錄影  →  3 核對自動辨識角點  →  4 檢查是否符合現場並儲存")
+        self.steps.setWordWrap(True)
+        heading = QHBoxLayout()
+        heading.setSpacing(18)
+        heading.addWidget(title)
+        heading.addWidget(self.steps, 1)
+        layout.addLayout(heading)
         self.instruction = QLabel()
         self.instruction.setWordWrap(True)
-        self.instruction.setStyleSheet("background:#eaf2fb; color:#15334e; padding:12px;")
+        self.instruction.setStyleSheet("background:#eaf2fb; color:#15334e; padding:8px 12px;")
         layout.addWidget(self.instruction)
         self.pages = QStackedWidget()
         layout.addWidget(self.pages, 1)
         setup = QWidget()
-        self.setup_page = setup
-        form = QVBoxLayout(setup)
+        form = self.setup_form = QVBoxLayout(setup)
         geometry = QLabel()
         geometry.setWordWrap(True)
         self.geometry_label = geometry
         form.addWidget(geometry)
+        self.faces_angle = QDoubleSpinBox()
+        self.faces_angle.setRange(60., 120.)
+        self.faces_angle.setDecimals(1)
+        self.faces_angle.setSingleStep(.5)
+        self.faces_angle.setSuffix("°")
+        self.faces_angle.setValue(MEASURED_FACES_ANGLE_DEG)
+        self.faces_angle.valueChanged.connect(self.use_measured_target)
         if self.session_schema == "wood_frame_session_v1":
             self.update_target_label()
+            angle_row = QHBoxLayout()
+            angle_row.addWidget(QLabel("木框兩面夾角"))
+            angle_row.addWidget(self.faces_angle)
+            angle_note = QLabel("照片量出約 87°。{} 組以上不同傾斜角度會自動算出實際夾角；組數較少時直接用這個值，"
+                                "差 1° 相機夾角就差 1°。".format(JOINT_FIT_PAIRS))
+            angle_note.setWordWrap(True)
+            angle_row.addWidget(angle_note, 1)
+            form.addLayout(angle_row)
             target_actions = QHBoxLayout()
             self.button("載入木框幾何 JSON…", self.choose_target, target_actions)
             self.button("使用重新實測座標", self.use_measured_target, target_actions)
@@ -195,7 +225,7 @@ class WoodFrameWindow(QMainWindow):
             combo.currentTextChanged.connect(
                 lambda key, r=role: self.serials[r].setText(self._serial_of(key)))
         self.target_count = QSpinBox()
-        self.target_count.setRange(5, 30)
+        self.target_count.setRange(1, 30)
         self.target_count.setValue(15)
         fields.addRow("目標雙機組數", self.target_count)
         self.threshold = QDoubleSpinBox()
@@ -209,25 +239,35 @@ class WoodFrameWindow(QMainWindow):
         self.button("載入未完成的工作階段…", self.resume_session, setup_actions)
         self.button("開始木框校正", self.start_session, setup_actions)
         form.addLayout(setup_actions)
-        note = QLabel("先用 calib.py 完成兩台內參。拍外參時保持相機位置、焦距、解析度及裁切不變。\n"
-                      "每一組是同一木框姿態的正面＋側面照片；即時拍攝需接 GPIO 同步線。")
+        note = QLabel("先用 calib.py 完成兩台內參。拍外參時保持相機位置、焦距、解析度及裁切不變；相機只要轉動過就要重拍。\n"
+                      "每一組是同一木框姿態的正面＋側面照片；即時拍攝需接 GPIO 同步線。\n"
+                      "也可以用主程式「相機設定」的手動錄影：木框擺好停 1 秒、換角度再停 1 秒，之後匯入錄影資料夾。")
         note.setWordWrap(True)
         form.addWidget(note)
         form.addStretch()
-        self.pages.addWidget(setup)
+        self.setup_page = QScrollArea()   # all settings are taller than a laptop screen
+        self.setup_page.setWidgetResizable(True)
+        self.setup_page.setFrameShape(QScrollArea.NoFrame)
+        self.setup_page.setWidget(setup)
+        self.pages.addWidget(self.setup_page)
 
         pair_page = QWidget()
         self.pair_page = pair_page
         pair_layout = QVBoxLayout(pair_page)
+        row = QHBoxLayout()
         self.progress = QProgressBar()
-        pair_layout.addWidget(self.progress)
+        self.progress.setMaximumWidth(260)
+        row.addWidget(self.progress, 1)
         self.pair_label = QLabel()
-        pair_layout.addWidget(self.pair_label)
+        self.pair_label.setWordWrap(True)
+        row.addWidget(self.pair_label, 3)
+        pair_layout.addLayout(row)
         splitter = QSplitter(Qt.Horizontal)
         self.views, self.point_combos = {}, {}
         for role, title in zip(ROLES, ("正面 CF · F1 → F4", "側面 CS · S1 → S4")):
             pane = QWidget()
             col = QVBoxLayout(pane)
+            col.setContentsMargins(0, 0, 0, 0)
             col.addWidget(QLabel(title))
             view = AnnotationCanvas()
             self.views[role] = view
@@ -246,15 +286,17 @@ class WoodFrameWindow(QMainWindow):
         pair_layout.addWidget(splitter, 1)
         self.capture_bar = QWidget()
         row = QHBoxLayout(self.capture_bar)
+        row.setContentsMargins(0, 0, 0, 0)
         self.connect_button = self.button("連接雙相機", self.connect_pair, row)
         self.shot_button = self.button("拍攝一組（空白鍵）", self.capture_pair, row)
         self.shot_button.setEnabled(False)
         self.stop_button = self.button("停止相機", lambda: self.stop_capture(), row)
-        self.import_button = self.button("匯入 cf／cs 照片資料夾…", self.import_pairs, row)
+        self.import_button = self.button(self.import_text, self.import_pairs, row)
         self.annotate_button = self.button("完成拍攝，開始標記", self.begin_annotation, row)
         pair_layout.addWidget(self.capture_bar)
         self.annotation_bar = QWidget()
         row = QHBoxLayout(self.annotation_bar)
+        row.setContentsMargins(0, 0, 0, 0)
         self.include_pair = QCheckBox("採用這組（取消可略過誤拍）")
         self.include_pair.setChecked(True)
         self.include_pair.toggled.connect(self.set_pair_included)
@@ -271,8 +313,14 @@ class WoodFrameWindow(QMainWindow):
         self.annotation_bar.hide()
         self.aruco_bar = QWidget()
         aruco_actions = QHBoxLayout(self.aruco_bar)
+        aruco_actions.setContentsMargins(0, 0, 0, 0)
         self.button("重新偵測本組 ArUco", lambda: self.detect_aruco_pairs([self.index], overwrite=True), aruco_actions)
         self.button("自動補齊全部 ArUco", lambda: self.detect_aruco_pairs(list(range(len(self.pairs)))), aruco_actions)
+        self.skeleton_button = self.button("加入投球骨架…", self.add_skeleton_folder, aruco_actions)
+        self.skeleton_button.setToolTip("選一球在相機目前位置錄的投球資料夾（已在 3D 分頁分析過）。\n"
+                                        "用來檢查外參是否符合現場；木框姿態少時也用來修正正面相機的高度。")
+        self.skeleton_label = QLabel()
+        aruco_actions.addWidget(self.skeleton_label, 1)
         pair_layout.addWidget(self.aruco_bar)
         self.aruco_bar.hide()
         self.pages.addWidget(pair_page)
@@ -290,15 +338,21 @@ class WoodFrameWindow(QMainWindow):
         self.result_table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.result_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
         self.result_table.horizontalHeader().setSectionResizeMode(5, QHeaderView.Stretch)
-        result_layout.addWidget(self.result_table, 1)
+        tables = QSplitter(Qt.Horizontal)
+        tables.addWidget(self.result_table)
+        self.environment_table = EnvironmentTable()
+        self.environment_table.setVisible(self.session_schema == "wood_frame_session_v1")
+        tables.addWidget(self.environment_table)
+        tables.setSizes([520, 700])
+        result_layout.addWidget(tables, 1)
         self.result_text = QTextEdit()
         self.result_text.setReadOnly(True)
-        self.result_text.setMaximumHeight(160)
+        self.result_text.setMaximumHeight(115)
         result_layout.addWidget(self.result_text)
         row = QHBoxLayout()
         self.button("檢視最佳組照片", self.show_best_pair, row)
         self.button("返回標記／修正", self.begin_annotation, row)
-        self.button("儲存最佳一組外參…", self.export_result, row)
+        self.button("儲存外參…", self.export_result, row)
         self.button("開啟手動原點／XYZ／尺度 UI", self.open_manual, row)
         result_layout.addLayout(row)
         self.pages.addWidget(result_page)
@@ -314,7 +368,8 @@ class WoodFrameWindow(QMainWindow):
     def set_setup(self):
         self.phase = "setup"
         self.pages.setCurrentWidget(self.setup_page)
-        self.instruction.setText("選擇正面與側面內參；木框可載入多張照片校正後的幾何 JSON。最後在場地原點固定木框拍 3 組，標記時選其中一組為場地原點／XYZ。")
+        self.instruction.setText("選擇正面與側面內參後開始。木框停在一個姿態只能算出相機位置，兩台相機的夾角可能差 2–4°；"
+                                 "拍 {} 組以上、每組換 20–30° 的傾斜角度才準。".format(JOINT_FIT_PAIRS))
 
     def validate_wood_target(self, target):
         ids, _ = validate_target(target)
@@ -331,7 +386,8 @@ class WoodFrameWindow(QMainWindow):
             lines.append(title + "：" + " → ".join(
                 "{} ({})".format(key, ",".join("{:g}".format(v) for v in points[key]))
                 for key in POINT_IDS[role]))
-        lines.append("依實體編號標記，不依畫面左右重排。以這份座標為準，不額外加紙板厚度。")
+        lines.append("兩面夾角 {:.1f}°。各面從自己的相機看：1 左上、2 右上、3 右下、4 左下；厚度已包含在內。".format(
+            faces_angle(self.selected_target)))
         if "aruco" in self.selected_target:
             config = self.selected_target["aruco"]
             lines.append("自動偵測 {}：正面 ID {}、側面 ID {}；座標為黑色外框四角。".format(
@@ -346,17 +402,20 @@ class WoodFrameWindow(QMainWindow):
         if path:
             try:
                 target = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+                target = target.get("wood_frame", target)       # a finished rig also holds the frame it fitted
                 self.validate_wood_target(target)
+                if outdated_target(target):
+                    raise ValueError("這是舊版木框座標（側面板放錯邊），算出的外參會錯，請改用「使用重新實測座標」。")
                 self.selected_target, self.target_source = copy.deepcopy(target), str(path)
                 self.update_target_label()
             except (ValueError, KeyError, TypeError, AttributeError, OSError) as exc:
                 self.fail("無法載入木框幾何：" + str(exc))
 
-    def use_measured_target(self):
+    def use_measured_target(self, *_):
         if self.phase != "setup" or self.job is not None or self.capture is not None:
             return
-        self.selected_target = wood_frame_target()
-        self.target_source = "重新實測座標（圖上 cm 換算為 mm）"
+        self.selected_target = wood_frame_target(self.faces_angle.value())
+        self.target_source = MEASURED_SOURCE
         self.update_target_label()
 
     def open_geometry(self):
@@ -374,7 +433,7 @@ class WoodFrameWindow(QMainWindow):
         try:
             if Path(self.intrinsic_source).exists():
                 self.set_intrinsics(load_intrinsic_choices(self.intrinsic_source), self.intrinsic_source)
-            saved = calib_store.load_roles()
+            saved = calib_store.load_roles() or calib_store.roles_from_intrinsics(self.entries)
             if saved:
                 for role, sn in zip(ROLES, saved):
                     # Keys are <serial>[_Right]_CF; pick this camera's entry for this view if present.
@@ -407,6 +466,15 @@ class WoodFrameWindow(QMainWindow):
             else:
                 self.combos[role].setCurrentIndex(min(i, len(keys) - 1))
 
+    def use_cameras(self, serials, entries):
+        """Front and side camera with their intrinsics, straight from the calibration wizard."""
+        named = {"{}_{}".format(sn, role.upper()): dict(entries[sn], serial_number=str(sn))
+                 for role, sn in zip(ROLES, serials)}
+        self.set_intrinsics(named, "校正精靈剛使用的兩台內參")
+        for role, sn, key in zip(ROLES, serials, named):
+            self.combos[role].setCurrentText(key)
+            self.serials[role].setText(str(sn))
+
     def choose_intrinsics(self):
         path, _ = QFileDialog.getOpenFileName(self, "選擇內參 JSON", self.intrinsic_source, "JSON (*.json)")
         if path:
@@ -438,6 +506,7 @@ class WoodFrameWindow(QMainWindow):
             self.roles = tuple(self.serials[r].text().strip() for r in ROLES)
             self.pairs, self.result = [], None
             self.world_pair_id = None
+            self.skeleton_folders = []
             self.last_capture_time = None
             self.active_target_count = self.target_count.value()
             self.active_threshold = self.threshold.value()
@@ -455,6 +524,7 @@ class WoodFrameWindow(QMainWindow):
             "cameras": self.cameras, "roles": list(self.roles),
             "target_count": self.active_target_count, "max_rms_px": self.active_threshold,
             "intrinsic_source": self.intrinsic_source, "pairs": self.pairs,
+            "skeleton_folders": self.skeleton_folders,
             "updated_at": datetime.now().isoformat(timespec="seconds"),
         })
 
@@ -514,10 +584,19 @@ class WoodFrameWindow(QMainWindow):
                     and (not isinstance(world_pair_id, str) or not any(
                         p["id"] == world_pair_id and not p.get("excluded", False) for p in pairs))):
                 raise ValueError("場地原點參考組必須存在且不能略過。")
+            folders = data.get("skeleton_folders", [])
+            if not isinstance(folders, list) or not all(isinstance(f, str) for f in folders):
+                raise ValueError("工作階段的投球骨架資料夾無效。")
+            old_target = outdated_target(data["target"]) if self.session_schema == "wood_frame_session_v1" else None
+            if old_target:
+                keep_old_session(path)
             self.session, self.pairs, self.cameras = Path(path).parent, pairs, cameras
+            self.skeleton_folders = [f for f in folders if Path(f).is_dir()]
             if self.session_schema == "wood_frame_session_v1":
                 self.selected_target = copy.deepcopy(data["target"])
                 self.target_source = data.get("target_source", "工作階段保存的木框幾何")
+                if old_target:
+                    self.correct_old_target(old_target)
                 self.update_target_label()
             self.world_pair_id = world_pair_id
             self.roles = tuple(roles)
@@ -528,10 +607,24 @@ class WoodFrameWindow(QMainWindow):
                 self.begin_annotation()
             else:
                 self.return_to_capture()
+            if old_target:
+                self.status.setText("這個工作階段用的是舊版木框座標（側面板放錯邊），已改成正確座標；角點會重新對應，請核對後重算。")
+                self.detect_aruco_pairs(list(range(len(self.pairs))))
             return True
         except (ValueError, KeyError, TypeError, AttributeError, OSError, cv2.error) as exc:
             self.fail("無法載入工作階段：" + str(exc))
             return False
+
+    def correct_old_target(self, version):
+        """The right frame coordinates for a session saved with wrong ones."""
+        self.selected_target = wood_frame_target(self.faces_angle.value())
+        self.target_source = MEASURED_SOURCE
+        for pair in self.pairs:
+            for role in ROLES:
+                detection = pair[role].get("aruco_detection") or {}
+                pair[role]["points"] = corrected_points(pair[role]["points"], detection.get("points"), version)
+                if detection.get("points"):
+                    detection["points"] = corrected_points(detection["points"], detection["points"], version)
 
     def return_to_capture(self):
         if self.job is not None:
@@ -553,7 +646,7 @@ class WoodFrameWindow(QMainWindow):
         self.progress.setValue(total)
         self.pair_label.setText("已拍攝／匯入 {} 組（目標 {} 組，每組正面＋側面各一張）".format(
             total, self.active_target_count))
-        self.instruction.setText("第 {} 組提示：{} 相機全程保持固定，木框停穩後再拍。".format(
+        self.instruction.setText("第 {} 組提示：{}\n相機全程保持固定，木框停穩後再拍。".format(
             total + 1, GUIDANCE[total % len(GUIDANCE)]) if total < self.active_target_count else
             "已達目標組數。可繼續補拍，或按「完成拍攝，開始標記」。")
         self.status.setText("工作階段：" + str(self.session))
@@ -669,15 +762,28 @@ class WoodFrameWindow(QMainWindow):
         if self.capture is not None or self.job is not None or self.phase != "capture":
             return
         if not folder:
-            folder = QFileDialog.getExistingDirectory(self, "選擇包含 cf 與 cs 的同名成對照片資料夾")
+            folder = QFileDialog.getExistingDirectory(self, "選擇包含 cf 與 cs 照片，或 CF_／CS_ 錄影的資料夾"
+                                                      if self.session_schema == "wood_frame_session_v1" else
+                                                      "選擇包含 cf 與 cs 的同名成對照片資料夾")
         if not folder:
             return
+        stage = None
+        if self.session_schema == "wood_frame_session_v1" and "aruco" in self.selected_target:
+            try:
+                if recording_videos(folder):
+                    target = self.target_definition()
+                    stage = lambda folder, session, cameras, read, cancelled, progress: stage_recording(
+                        folder, session, cameras, target, cancelled, progress)
+            except (ValueError, OSError) as exc:
+                self.fail(str(exc))
+                return
         self.pages.setEnabled(False)
         self.reset_button.setEnabled(False)
-        self.status.setText("正在背景匯入照片，可取消；完成後才會保存工作階段。")
-        self.job = PairImportWorker(folder, self.session, self.cameras, read_image, self)
-        self.import_dialog = QProgressDialog("準備匯入照片…", "取消匯入", 0, 0, self)
-        self.import_dialog.setWindowTitle("匯入雙機照片")
+        self.status.setText("正在背景從錄影找出木框停住的畫面，可取消。" if stage else
+                            "正在背景匯入照片，可取消；完成後才會保存工作階段。")
+        self.job = PairImportWorker(folder, self.session, self.cameras, read_image, self, stage)
+        self.import_dialog = QProgressDialog("準備匯入…" if stage else "準備匯入照片…", "取消匯入", 0, 0, self)
+        self.import_dialog.setWindowTitle("從錄影匯入" if stage else "匯入雙機照片")
         # The main controls are disabled. Non-modal progress avoids setValue()
         # pumping nested events while the finished handler commits the import.
         self.import_dialog.setWindowModality(Qt.NonModal)
@@ -692,7 +798,8 @@ class WoodFrameWindow(QMainWindow):
     def import_progress(self, completed, total, name):
         if self.import_dialog is not None:
             self.import_dialog.setRange(0, total)
-            self.import_dialog.setLabelText("匯入照片 {}/{}：{}".format(completed, total, name))
+            self.import_dialog.setLabelText("{} {}/{}：{}".format(
+                self.import_dialog.windowTitle(), completed, total, name))
             self.import_dialog.setValue(completed)
 
     def import_finished(self):
@@ -857,9 +964,39 @@ class WoodFrameWindow(QMainWindow):
             "核對自動角點 F1 → F4、S1 → S4；缺點可手動標記（以實體標籤為準，不依畫面左右重新排序）。\n"
             "左鍵標記；滾輪縮放、中鍵平移。最後固定在場地原點的照片，勾選「以本組木框位置設定場地原點／XYZ」。\n"
             "目前場地原點參考組：" + (self.world_pair_id or "未指定，將使用自動選出的最佳組木框位置"))
+        if self.session_schema == "wood_frame_session_v1":
+            names = [Path(folder).name for folder in self.skeleton_folders]
+            self.skeleton_label.setText("投球骨架：" + ("未加入（可省略）" if not names else
+                                                   "{} 球（{}{}）".format(len(names), "、".join(names[:2]), " 等" if names[2:] else "")))
+            self.skeleton_label.setToolTip("\n".join(names))
+            if completed < JOINT_FIT_PAIRS:
+                self.instruction.setText(self.instruction.text() + "\n目前 {} 組：可以先計算，但夾角可能差 2–4°；{} 組以上不同傾斜角度才準。".format(
+                    completed, JOINT_FIT_PAIRS))
         self.previous_button.setEnabled(self.index > 0)
         self.next_button.setEnabled(self.index < len(self.pairs) - 1)
         self.calculate_button.setEnabled(completed == len(selected) and completed >= self.minimum_pairs)
+
+    def add_skeleton_folder(self, folder=None):
+        """A pitch recorded with the cameras in this position; its skeletons test the result."""
+        if self.phase != "annotate" or self.job is not None:
+            return
+        if not folder:
+            folder = QFileDialog.getExistingDirectory(self, "選擇投球資料夾（同一相機位置，已在 3D 分頁分析過）")
+        if not folder or str(folder) in self.skeleton_folders:
+            return
+        try:
+            skeleton_matches(folder)
+        except (ValueError, KeyError, TypeError, OSError) as exc:
+            self.fail(str(exc))
+            return
+        self.skeleton_folders.append(str(folder))
+        try:
+            self.persist()
+            self.result = None
+        except OSError as exc:
+            self.skeleton_folders.pop()
+            self.fail("投球骨架未保存：" + str(exc))
+        self.update_annotation_status()
 
     def set_pair_included(self, included):
         if self.phase != "annotate" or self.job is not None:
@@ -949,19 +1086,30 @@ class WoodFrameWindow(QMainWindow):
         if self.job is not None:
             return
         selected = [p for p in self.pairs if not p.get("excluded", False)]
-        if len(selected) < 5 or any(set(p[r]["points"]) != set(self.point_ids[r])
-                                   for p in selected for r in ROLES):
-            self.fail("至少需要 5 組，且每組必須完成正面及側面各 4 點；建議拍攝 15 組。")
+        if len(selected) < self.minimum_pairs or any(set(p[r]["points"]) != set(self.point_ids[r])
+                                                     for p in selected for r in ROLES):
+            self.fail("每組必須完成正面及側面各 4 點；沒拍好的組請取消「採用這組」。建議 15 組。")
             return
         cameras, pairs = copy.deepcopy(self.cameras), copy.deepcopy(selected)
         target, world_pair_id = self.target_definition(), self.world_pair_id
-        threshold = self.active_threshold
+        threshold, folders = self.active_threshold, list(self.skeleton_folders)
+
+        def work():
+            options = {"max_rms_px": threshold, "world_pair_id": world_pair_id}
+            rig, matches = fit_frame_pairs(cameras, target, pairs, **options), None
+            if folders:
+                # The first result tells the pitcher from other people in the picture.
+                matches = join_matches([skeleton_matches(folder, rig) for folder in folders])
+                if rig["fit"].get("still_poses"):
+                    rig = fit_frame_pairs(cameras, target, pairs, matches=(matches["cf"], matches["cs"]), **options)
+            rig["environment_check"] = check_environment(rig, matches)
+            rig["environment_pitches"] = folders
+            return rig
+
         self.pages.setEnabled(False)
         self.reset_button.setEnabled(False)
-        self.status.setText("正在解算各組 PnP，檢查平面解與雙機一致性…")
-        self.job = Job(lambda: fit_wood_frame_rig(cameras, target, pairs,
-                                                 min_pairs=5, max_rms_px=threshold,
-                                                 world_pair_id=world_pair_id), self)
+        self.status.setText("正在解算各組 PnP，檢查平面解、雙機一致性與現場環境…")
+        self.job = Job(work, self)
         self.job.finished.connect(self.calculation_finished)
         self.job.start()
 
@@ -981,7 +1129,7 @@ class WoodFrameWindow(QMainWindow):
             save_wood_frame_rig(self.session / "best_stereo.json", self.result)
             self.phase = "result"
             self.pages.setCurrentWidget(self.result_page)
-            self.instruction.setText("已比較完成。下方保留評分與各組診斷；按「儲存最佳一組外參」匯出供後續讀取。")
+            self.instruction.setText("計算完成。先看右邊「現場檢查」是否都打勾，再按「儲存外參」；主程式 3D 分頁會列出這份校正。")
             self.show_results()
             self.status.setText("工作階段結果已保存：" + str(self.session / "best_stereo.json"))
         except (ValueError, OSError) as exc:
@@ -994,12 +1142,15 @@ class WoodFrameWindow(QMainWindow):
         fit = self.result["fit"]
         best = self.result["best_pair_id"]
         number = next(i + 1 for i, p in enumerate(self.pairs) if p["id"] == best)
+        fits, words = verdict(self.result.get("environment_check", []))
+        side = fit.get("side_board")
         self.result_summary.setText(
-            "最佳：第 {} 組　｜　雙機基線 {:.1f} mm\n"
-            "本組 RMS {:.3f} px　｜　其他組中位跨相機誤差 {:.3f} px　｜　一致組數 {}/{}".format(
-                number, self.result["baseline_mm"], fit["pair_rms_px"],
-                fit["other_pairs_median_rms_px"], fit["support_pairs"],
-                len(self.result["candidate_diagnostics"])))
+            "{}　{}\n共同誤差 {:.3f} px　｜　採用 {}/{} 組（最佳第 {} 組）　｜　木框兩面夾角 {:.1f}°{}".format(
+                "✔" if fits else "✘", words, fit["score_px"], fit["support_pairs"],
+                len(self.result["candidate_diagnostics"]), number, faces_angle(self.result["wood_frame"]),
+                "（一起算出）" if side else "（設定值）"))
+        self.result_summary.setStyleSheet("font-size:16px; padding:10px; color:{};".format("#14532d" if fits else "#991b1b"))
+        self.environment_table.show_rows(self.result.get("environment_check", []))
         diagnostics = self.result["candidate_diagnostics"]
         self.result_table.setRowCount(len(diagnostics))
         statuses = {"best": "★ 最佳", "accepted": "通過", "rejected": "未採用"}
@@ -1013,11 +1164,17 @@ class WoodFrameWindow(QMainWindow):
                      value(diagnostic.get("cross_projection_rms_px")), diagnostic.get("reason", "")]
             for col, item in enumerate(items):
                 self.result_table.setItem(row, col, QTableWidgetItem(item))
-        notes = ["依其他照片的雙機幾何一致性與本組重投影誤差選出一組；所有評分隨外參一起保存。",
-                 "世界座標參考組：{}。原點與 XYZ 依該組木框的實際位置與方向；雙機相對外參仍由多組檢查。".format(
-                     self.result.get("world_reference_pair_id", self.result["best_pair_id"])),
-                 "世界座標轉換矩陣已存入 JSON；主程式目前的 3D 顯示仍使用側面相機座標。",
-                 "誤差為照片檢查結果，請再以現場已知距離確認實際量測精度。"]
+        world = self.result.get("world_reference_pair_id", best)
+        number_of = {p["id"]: i + 1 for i, p in enumerate(self.pairs)}
+        notes = ["所有採用的照片一起算出一組外參；誤差是照片之間的一致程度，不等於實際量測精度。",
+                 "場地原點與 XYZ 依第 {} 組木框的實際位置與方向。".format(number_of[world])]
+        scene = fit.get("scene") or {}
+        if scene.get("upright") and scene.get("pair_id") in number_of:
+            notes.append(("相機高度暫依第 {} 組木框推算，只供參考：看不出哪一組是直立的，請把直立放在地上的那一組設為場地原點後重算。"
+                          if scene.get("undecided") else "相機高度依第 {} 組木框（場地原點）推算。"
+                          if scene["pair_id"] == self.world_pair_id else "相機高度依第 {} 組木框（最直立的一組）推算。")
+                         .format(number_of[scene["pair_id"]]))
+        notes.append("相機之後只要被碰到或轉動，這份外參就不再適用；3D 分頁的「檢查校正與現場」會比對背景。")
         notes.extend(self.result.get("warnings", []))
         self.result_text.setPlainText("\n".join(notes))
 
@@ -1030,17 +1187,40 @@ class WoodFrameWindow(QMainWindow):
     def export_result(self):
         if self.result is None:
             return
-        default = Path(calib_store.dated_output_dir("wood_frame")) / "stereo.json"
-        path, _ = QFileDialog.getSaveFileName(self, "儲存最佳一組 PnP 外參", str(default), "JSON (*.json)")
+        fits, words = verdict(self.result.get("environment_check", []))
+        if not fits and QMessageBox.question(
+                self, "外參不符合現場", words + "\n這份外參算出的 3D 數值會不對，仍要儲存嗎？",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        path = ask_save_path(self, "儲存木框外參", Path(self.output_folder()) / "stereo.json")
         if not path:
             return
         try:
-            save_wood_frame_rig(path, self.result)
+            pair = next(p for p in self.pairs if p["id"] == self.result["world_reference_pair_id"])
+            kept = save_with_pictures(path, lambda: save_wood_frame_rig(path, self.result),
+                                      {role: pair[role]["path"] for role in ROLES})
             self.status.setText("已儲存：" + str(path))
-            QMessageBox.information(self, "校正完成", "最佳一組外參已儲存。\n" + str(path)
-                                    + "\n可由公制 3D／量測工具讀取此 stereo.json。")
+            QMessageBox.information(self, "校正完成", "木框外參已儲存。\n" + str(path) + "\n" + (
+                "主程式 3D 分頁的「可用校正」會列出這份校正。" if self.is_listed(path, "wood_frame") else
+                "檔名或位置和預設不同，主程式不會自動列出；請在 3D 分頁的「校正設定」自己選這個檔案。") + (
+                "" if kept else "\n讀不到照片，沒有保存參考畫面：3D 分頁無法比對相機之後有沒有移動。"))
         except (ValueError, OSError) as exc:
             self.fail("儲存失敗，可重試：" + str(exc))
+
+    @staticmethod
+    def is_listed(path, kind):
+        """The main program looks for <venue>/<kind>/<folder>/stereo.json only."""
+        path = Path(path).resolve()
+        return path.name == "stereo.json" and path.parent.parent == Path(calib_store.CALIB_DIR, kind).resolve()
+
+    def output_folder(self):
+        """<venue>/wood_frame/<date>_CF<serial>_CS<serial>: the date the photos were taken, not today's."""
+        dates = []
+        for pair in self.pairs:
+            dates += (re.findall(r"(?<!\d)(20\d{6})(?!\d)", str(pair["cf"].get("source_path") or ""))[-1:]
+                      or re.findall(r"^(20\d{6})_\d{6}_", pair["id"]))        # taken live: its id is the time
+        return calib_store.dated_output_dir("wood_frame", *self.roles, date=max(dates, default=None),
+                                            source=self.session.resolve())
 
     def open_manual(self):
         from Src.calibration.calibrate_manual_coordinates import ManualCoordinatesWindow
@@ -1057,6 +1237,7 @@ class WoodFrameWindow(QMainWindow):
             return
         self.session, self.result = None, None
         self.world_pair_id = None
+        self.skeleton_folders = []
         self.pairs = []
         self.index = 0
         self.set_setup()
@@ -1089,7 +1270,8 @@ def main(argv=None):
         from Src.cameras.two_cameras.dual_flir_system import DualFlirSystem
     except ImportError:
         pass  # Offline photo import remains available; capture reports the error.
-    app = QApplication.instance() or QApplication(sys.argv)
+    from Src.UI_Control.widgets.appearance import tool_application
+    app = tool_application(sys.argv)
     window = WoodFrameWindow()
     window.show()
     return app.exec_()

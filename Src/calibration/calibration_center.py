@@ -1,14 +1,13 @@
 """校正中心：內參、外參的所有方法集中在一個視窗，點選方法、填好欄位就能執行。
 
-場地、日期與正面／側面相機序號沿用主程式「相機設定 → 場地與左右投相機」的設定（最上方只顯示，
-要改請到主程式），所有方法的結果都存到 Db/Calibration/<場地代碼>/ 底下（內參 Intrinsics/Intrinsic_<日期>/，外參 <方法>/<日期>_CF<序號>_CS<序號>/）。
+場地、日期與投球手別在最上方選，和主程式「相機設定 → 場地與左右投相機」共用，任一邊修改都會同步；
+正面／側面相機序號依手別帶入。所有方法的結果都存到 Db/Calibration/<場地代碼>/ 底下（內參 Intrinsics/Intrinsic_<日期>/，外參 <方法>/<日期>_CF<序號>_CS<序號>/）。
 這些設定以環境變數傳給另開的校正工具（見 calib_store.ENV_*）。
 
 雙擊專案根目錄的 start_calibrate.bat 開啟（Pitcher 環境）。各方法仍呼叫原本的程式，計算結果與單獨執行相同：
 - 有自己視窗的工具（calibrate.py、calib.py、03_3d.py、木框、雙棒、手動座標）另開視窗
 - 指令型工具（RoMa、棋盤格）在本視窗執行，訊息顯示在下方；RoMa 自動改用 Roma 環境執行
 """
-import json
 import os
 import shutil
 import sys
@@ -21,7 +20,7 @@ if __package__ in (None, ""):
 from PyQt5.QtCore import QDate, QEvent, QProcess, QProcessEnvironment, Qt
 from PyQt5.QtCore import QSize
 from PyQt5.QtGui import QColor, QFont
-from PyQt5.QtWidgets import (QApplication, QCheckBox, QComboBox, QDateEdit, QFileDialog, QFormLayout, QFrame,
+from PyQt5.QtWidgets import (QCheckBox, QComboBox, QDateEdit, QFileDialog, QFormLayout, QFrame,
                              QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow,
                              QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSplitter, QStackedWidget,
                              QVBoxLayout, QWidget)
@@ -30,6 +29,7 @@ from Src.paths import DB_DIR, ROOT_DIR
 from Src.calibration import calib_store
 from Src.common.players import VENUE_CODES, DEFAULT_VENUE
 from Src.cameras import pitch_profiles
+from Src.UI_Control.widgets.appearance import ARROWS
 
 CAL = ROOT_DIR / 'Src' / 'calibration'
 
@@ -69,7 +69,7 @@ QScrollBar:vertical { background: transparent; width: 10px; margin: 0; }
 QScrollBar::handle:vertical { background: #cbd5e1; border-radius: 5px; min-height: 30px; }
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
 QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }
-'''
+''' + ARROWS
 
 
 def conda_exe():
@@ -118,30 +118,35 @@ class CalibrationCenter(QMainWindow):
         self.pages = QStackedWidget()
         self._add_header('內參（每台相機各做一次）')
         self._add_window_method('即時拍攝棋盤格', CAL / 'calibrate.py',
-                                '開啟校正精靈。只要內參時，請勾選「只做內參」，兩台相機完成後會自動儲存內參與正面／側面角色。'
-                                '板子要上下、左右、斜向都傾斜。')
+                                '開啟校正精靈：兩台相機各拍至少 15 組棋盤格，完成後自動儲存內參與正面／側面角色。'
+                                '板子要上下、左右、斜向都傾斜；長焦鏡頭請填焦距。'
+                                '外參預設「先不做」；想接著做，在精靈裡改選木框或校正桿。', args=('--extrinsic', 'none'))
         self._add_window_method('讀取已拍好的照片資料夾', CAL / 'calib.py',
                                 '開啟單台內參工具，在「從照片校正」填相機序號後讀取該台相機的照片資料夾。每台相機各做一次，最後在第 4 區指定正面／側面。')
         self._add_header('外參（選一種方法）')
         self._add_roma()
         self._add_window_method('校正桿手點（學姊方法）', CAL / 'calibrate.py',
                                 '開啟校正精靈：兩台內參 → 雙機拍校正桿 → 左右各點 6 個球心 → RANSAC 求 F。'
-                                '已有內參時可勾「沿用這兩台已有內參」直接做外參。', tag=('baseline', 'baseline'))
+                                '已有內參時可勾「沿用這兩台已有內參」直接做外參。算完會推算兩台相機的夾角與距離，供現場核對。',
+                                tag=('baseline', 'baseline'), args=('--extrinsic', 'wand'))
         self._add_window_method('校正桿 3D 驗證（學姊 03）', ROOT_DIR / 'Src' / 'legacy' / 'calibration' / '03_3d.py',
                                 '讀取校正桿外參的標註點，以第 1、4 球實距 340 mm 換算尺度並畫出 3D 點。需先完成「校正桿手點」。',
                                 tag=('baseline', 'baseline'))
         self._add_chessboard()
         self._add_window_method('木框幾何／夾角校正', CAL / 'calibrate_wood_frame_geometry.py',
                                 '使用一台已有內參的相機拍 12–20 張（至少 5 張），每張都須看見 F1–F4 與 S1–S4。'
-                                '自動辨識正面 ArUco 0、側面 ArUco 1 的八角，核對後估計夾角、儲存 target JSON，再到「木框 PnP」載入。')
+                                '自動辨識正面 ArUco 0、側面 ArUco 1 的八角，核對後估計夾角、儲存 target JSON，再到「木框 PnP」載入。'
+                                '目前的木框由照片量得約 87°，已是預設值；木框沒有改裝就不必重做。')
         self._add_window_method('木框 PnP', CAL / 'calibrate_wood_frame.py',
-                                '木框正面 ArUco 0、側面 ArUco 1（DICT_4X4_50），拍約 15 組照片自動辨識四角，核對後選出最好的一組。'
-                                '需先有兩台內參。結果存到 Db/Calibration/wood_frame/stereo.json，3D 分頁選「PnP」並選擇此檔。'
-                                '尚未用實體相機驗證。', tag=('classmate', '同學方法'))
+                                '木框正面 ArUco 0、側面 ArUco 1（DICT_4X4_50）。拍 5 組以上、每組換 20–30° 的傾斜角度，'
+                                '或匯入主程式手動錄影的資料夾；自動辨識四角後，所有照片一起算出外參，'
+                                '並檢查相機高度、距離、夾角與投手身高是否符合現場。需先有兩台內參。'
+                                '結果存到 Db/Calibration/<場地>/wood_frame/<日期>_CF<序號>_CS<序號>/，3D 分頁的「可用校正」會列出。'
+                                '相機只要被碰到或轉動過就要重拍。', tag=('classmate', '同學方法'))
         self._add_window_method('雙棒八球 8-point', CAL / 'calibrate_two_rods.py',
                                 '兩根棒各 4 顆螢光球（球徑 50 mm、已知球距），拍或匯入 15 組以上照片，自動找球後確認球號再計算。'
-                                '需先有兩台內參。結果存到 Db/Calibration/two_rods/stereo.json，3D 分頁選「8Points」並選擇此檔。'
-                                '尚未用實體相機驗證。', tag=('classmate', '同學方法'))
+                                '需先有兩台內參。結果存到 Db/Calibration/<場地>/two_rods/<日期>_CF<序號>_CS<序號>/，'
+                                '3D 分頁的「可用校正」會列出。尚未用實體相機驗證。', tag=('classmate', '同學方法'))
         self._add_header('其他')
         self._add_window_method('手動座標標註', CAL / 'calibrate_manual_coordinates.py',
                                 '在正面、側面照片上標出原點、XYZ 方向與已知長度，存成 JSON。只是人工標註，不能單獨當作外參。',
@@ -314,7 +319,7 @@ class CalibrationCenter(QMainWindow):
         return Path(calib_store.CALIB_ROOT) / self._session[0]
 
     def session_label(self):
-        """外參資料夾名稱：<日期>_CF<序號>_CS<序號>（與 calib_store.dated_output_dir 相同）。"""
+        """外參資料夾名稱：<日期>_CF<序號>_CS<序號>（與 calib_store.dated_output_dir 相同，同一天再做會加 _2）。"""
         _, date, front, side = self.session()
         return date + (f'_CF{front}' if front else '') + (f'_CS{side}' if side else '')
 
@@ -329,7 +334,7 @@ class CalibrationCenter(QMainWindow):
         self.save_path.setText(f'{hand}相機：正面 CF {front or "未設定"}、側面 CS {side or "未設定"}\n'
                                f'存檔位置：{base}\n'
                                f'內參 → Intrinsics/Intrinsic_{date}/　'
-                               f'外參 → chessboard、wood_frame、two_rods/{self.session_label()}/，'
+                               f'外參 → chessboard、wood_frame、two_rods/{self.session_label()}/（同一天再做一次是 _2、_3…），'
                                f'F 矩陣 → extrinsic/')
 
     def session_env(self):
@@ -400,11 +405,11 @@ class CalibrationCenter(QMainWindow):
         self.methods.addItem(QListWidgetItem(title))
         self.pages.addWidget(page)
 
-    def _add_window_method(self, title, script, description, tag=None):
+    def _add_window_method(self, title, script, description, tag=None, args=()):
         page, layout = self._page(title, description, tag)
         button = QPushButton('開啟')
         button.setObjectName('primary')
-        button.clicked.connect(lambda: self.open_window(script))
+        button.clicked.connect(lambda: self.open_window(script, args))
         layout.addWidget(button, 0, Qt.AlignLeft)
         layout.addStretch()
         self._add_method(title, page)
@@ -456,7 +461,8 @@ class CalibrationCenter(QMainWindow):
             '兩台相機同時拍的棋盤格照片（資料夾內含 cf、cs 兩個子資料夾、同名照片）。先各自算內參，再求雙機外參；'
             '預設 8×7 個內角點（實體棋盤 9×8 格），每格 100×100 mm。結果寫到 Db/Calibration/<場地>/chessboard/<日期>_CF<序號>_CS<序號>/，'
             '3D 分頁選「PnP／8Points」時會依該手別的相機序號自動找到最新的一份。'
-            '注意：只適用拍棋盤那天的相機位置。', tag=('classmate', '同學方法'))
+            '只適用拍棋盤時的相機位置；3D 分頁的「檢查校正與現場」會比對背景，看相機之後有沒有移動。',
+            tag=('classmate', '同學方法'))
         self.cb_images = FolderField(DB_DIR / 'Record')
         self.cb_method = QComboBox()
         for label, value in (('兩種都算', 'both'), ('PnP', 'pnp'), ('8Points', '8point')):
@@ -478,12 +484,12 @@ class CalibrationCenter(QMainWindow):
         self.log.insertPlainText(text)
         self.log.moveCursor(self.log.textCursor().End)
 
-    def open_window(self, script):
+    def open_window(self, script, args=()):
         if not self._check_session():
             return
         process = QProcess()
         process.setProgram(sys.executable)
-        process.setArguments([str(script)])
+        process.setArguments([str(script), *args])
         process.setWorkingDirectory(str(ROOT_DIR))
         process.setProcessEnvironment(self.session_env())
         result = process.startDetached()
@@ -512,7 +518,8 @@ class CalibrationCenter(QMainWindow):
             return
         if not self._check_session():
             return
-        out = self.session_dir() / 'chessboard' / self.session_label()
+        # A second calibration of the day (a camera was moved) gets its own folder; the same photos do not.
+        out = calib_store.unused_output_dir(self.session_dir() / 'chessboard' / self.session_label(), Path(images).resolve())
         py, folder = sys.executable, CAL / 'chessboard_cross'
         self.start([(py, ['-u', str(folder / 'calibrate_chessboard.py'), '--input', images, '--output', str(out)]),
                     (py, ['-u', str(folder / 'calibrate_chessboard_extrinsic.py'), '--calibration', str(out),
@@ -566,17 +573,10 @@ class CalibrationCenter(QMainWindow):
 
 
 def main():
-    from Src.UI_Control.widgets.appearance import configure_high_dpi
-    configure_high_dpi()  # follow Windows' 125% / 150% display scale, as main.py does
-    from Src.common.error_hook import install_error_hook
-    install_error_hook()
-    app = QApplication(sys.argv)
+    from Src.UI_Control.widgets.appearance import fit_to_screen, tool_application
+    app = tool_application(sys.argv)
     window = CalibrationCenter()
-    screen = app.primaryScreen()
-    if screen is not None:  # never open larger than the screen's free area
-        area = screen.availableGeometry()
-        window.resize(min(1100, int(area.width() * 0.95)), min(760, int(area.height() * 0.92)))
-        window.move(area.center() - window.rect().center())
+    fit_to_screen(window, 1100, 760)
     window.show()
     sys.exit(app.exec_())
 

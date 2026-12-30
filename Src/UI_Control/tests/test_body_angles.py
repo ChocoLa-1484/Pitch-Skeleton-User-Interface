@@ -197,21 +197,26 @@ class PitcherValueTests(unittest.TestCase):
         for hand, wrist, ankle in (('right', 10, 15), ('left', 9, 16)):
             with self.subTest(hand=hand):
                 analyzer, bodies = self.analyzer(hand, calibrated=True)
+                analyzer.recalculate()      # as after a scan: each speed also uses the next frame
                 flat = [np.asarray(Rig.poses(body)[0])[:, :2] for body in bodies]
-                for n, row in enumerate(analyzer.analyze_info[1:], 1):
+                for n, row in enumerate(analyzer.analyze_info):
+                    before, after = max(n - 1, 0), min(n + 1, len(bodies) - 1)
+                    speed = lambda path, joint: FPS * np.linalg.norm(path[after][joint] - path[before][joint]) / (after - before)
                     self.assertAlmostEqual(row['ankle_speed'], .05 * FPS, places=4)
-                    self.assertAlmostEqual(row['wrist_speed'], FPS * np.linalg.norm(bodies[n][wrist] - bodies[n - 1][wrist]), places=4)
-                    for name, joint in (('ankle_speed_2d', ankle), ('wrist_speed_2d', wrist)):
-                        self.assertAlmostEqual(row[name], np.linalg.norm(flat[n][joint] - flat[n - 1][joint]) / .014, places=4)
+                    self.assertAlmostEqual(row['wrist_speed'], speed(bodies, wrist), places=4)
+                    self.assertAlmostEqual(row['ankle_speed_2d'], speed(flat, ankle), places=4)
+                    self.assertAlmostEqual(row['wrist_speed_2d'], speed(flat, wrist), places=4)
 
     def test_a_left_hander_has_the_values_of_the_same_right_handed_delivery(self):
         names = ('left_knee_3d', 'ankle_speed', 'ankle_x_diff', 'shoulder_angle', 'wrist_speed', 'shoulder_hiple_angle')
         for calibrated in (False, True):
             right, left = (self.analyzer(hand, calibrated)[0] for hand in ('right', 'left'))
+            for analyzer in (right, left):
+                analyzer.recalculate()
             drawers = [self.ImageDrawer(analyzer.pose_estimater, analyzer) for analyzer in (right, left)]
             for frame in range(8):
                 with self.subTest(calibrated=calibrated, frame=frame):
-                    for name in names if frame else names[3:4]:
+                    for name in names:
                         if name == 'ankle_x_diff' and calibrated:
                             continue  # along the front camera's x axis: not a value of the body
                         self.assertAlmostEqual(right.analyze_info[frame][name], left.analyze_info[frame][name], delta=1e-6, msg=name)
@@ -239,9 +244,12 @@ class PitcherValueTests(unittest.TestCase):
                 analyzer, _ = self.analyzer('left', calibrated)
                 before = self.pd.DataFrame(analyzer.analyze_info)
                 analyzer.recalculate()
+                after = self.pd.DataFrame(analyzer.analyze_info)
                 self.assertEqual(analyzer.processed_frames, set(range(8)))
-                self.pd.testing.assert_frame_equal(before.drop(columns='angle'),
-                                                   self.pd.DataFrame(analyzer.analyze_info).drop(columns='angle'))
+                # Only a speed changes: during the scan the frames after it were not there yet.
+                speeds = [name for name in before if 'speed' in name]
+                self.pd.testing.assert_frame_equal(before.drop(columns=['angle', *speeds]), after.drop(columns=['angle', *speeds]))
+                self.assertTrue(np.isfinite(after[speeds].to_numpy(float)).all())
 
     def test_restored_values_can_be_plotted_when_none_was_measured(self):
         analyzer, _ = self.analyzer('right', calibrated=True)
@@ -254,26 +262,64 @@ class PitcherValueTests(unittest.TestCase):
         analyzer.restore([])
         self.assertTrue(analyzer.analyze_df.empty)
 
-    def test_keyframe_overlay_marks_the_throwing_arm_and_the_front_leg(self):
-        expected = {'右投': dict(手腕速度=10, 肘彎曲=8, 膝彎曲=13, 最大肩外旋角度=6, 跨步距離=15, 出手點距離=10),
-                    '左投': dict(手腕速度=9, 肘彎曲=7, 膝彎曲=14, 最大肩外旋角度=5, 跨步距離=16, 出手點距離=9)}
-        image = np.zeros((1080, 1920, 3), np.uint8)
-        for hand, title in (('right', '右投'), ('left', '左投')):
-            analyzer, bodies = self.analyzer(hand, calibrated=False)
-            drawer, marked = self.ImageDrawer(analyzer.pose_estimater, analyzer), {}
-            points = np.asarray(Rig.poses(bodies[5])[0])
+    def keyframe_labels(self, analyzer, frame=5):
+        """What the three keyframe pictures say: {keyframe: {label: (joint it points at, value)}}."""
+        drawer, image = self.ImageDrawer(analyzer.pose_estimater, analyzer), np.zeros((1080, 1920, 3), np.uint8)
+        points = np.asarray(analyzer.pose_estimater.getPersonDf(frame_num=frame, is_select=True, is_kpt=True), float)
+        drawn = {}
+        for kind in ('foot_contact', 'max_shoulder_er', 'release'):
+            marked = drawn[kind] = {}
 
-            def record(img, point, label, *args, **kwargs):
-                marked[label] = int(np.argmin(np.linalg.norm(points[:, :2] - np.asarray(point[:2], float), axis=1)))
+            def record(img, point, label, value, *args, **kwargs):
+                joint = np.argmin(np.linalg.norm(points[:, :2] - np.asarray(point[:2], float), axis=1))
+                marked[label] = int(joint), str(value)
                 return img
 
             with patch.object(drawer, 'draw_styled_metric', side_effect=record), \
                     patch.object(drawer, '_draw_keypoint_trajectory', side_effect=lambda img, *a, **k: img) as path:
-                for kind in ('foot_contact', 'max_shoulder_er', 'release'):
-                    drawer.drawAngleInfo(image.copy(), 5, keyframe_type=kind, start_frame=0)
-            with self.subTest(hand=hand):
-                self.assertEqual({label: marked.get(label) for label in expected[title]}, expected[title])
-                self.assertEqual(path.call_args.kwargs['kpt_index'], expected[title]['手腕速度'])
+                drawer.drawAngleInfo(image.copy(), frame, keyframe_type=kind, start_frame=0)
+        self.assertEqual(path.call_args.kwargs['kpt_index'], drawer.pitch_joints.wrist)
+        return drawn
+
+    def test_keyframe_overlay_marks_the_throwing_arm_and_the_front_leg(self):
+        for hand, wrist, elbow, shoulder, knee, ankle, heel in (('right', 10, 8, 6, 13, 15, 25), ('left', 9, 7, 5, 14, 16, 24)):
+            for calibrated in (False, True):
+                with self.subTest(hand=hand, calibrated=calibrated):
+                    analyzer, _ = self.analyzer(hand, calibrated)
+                    drawn = {kind: {label: joint for label, (joint, _) in labels.items()}
+                             for kind, labels in self.keyframe_labels(analyzer).items()}
+                    stride, reach, turn = (('後腳3D位移', '初始腳跟至手腕3D距離', '手臂平面/軀幹角') if calibrated
+                                           else ('跨步距離', '出手點距離', '最大肩外旋角度'))
+                    self.assertEqual(drawn, {
+                        'foot_contact': {'肩髖分離角度': 19, '肘彎曲': elbow, '前膝彎曲': knee, stride: heel if calibrated else ankle},
+                        'max_shoulder_er': {turn: shoulder, '前膝彎曲': knee},
+                        'release': {'手腕速度': wrist, reach: wrist, '前膝彎曲': knee}})
+
+    def test_bends_on_the_keyframe_pictures_are_those_of_the_body_and_not_of_the_picture(self):
+        """The front leg bends towards the front camera, whose picture shows it nearly straight."""
+        for hand in ('right', 'left'):
+            for calibrated in (False, True):
+                with self.subTest(hand=hand, calibrated=calibrated):
+                    analyzer, bodies = self.analyzer(hand, calibrated)
+                    bend = str(180 - int(KNEE))
+                    drawn = self.keyframe_labels(analyzer)
+                    self.assertEqual([labels['前膝彎曲'][1] for labels in drawn.values()], [bend] * 3)
+                    side = bodies[5][[5, 7, 9] if hand == 'left' else [6, 8, 10]]
+                    upper, lower = side[1] - side[0], side[2] - side[1]
+                    elbow = np.degrees(np.arccos(upper @ lower / np.linalg.norm(upper) / np.linalg.norm(lower)))
+                    self.assertAlmostEqual(float(drawn['foot_contact']['肘彎曲'][1]), elbow, delta=1.)
+
+    def test_a_bend_that_was_not_measured_in_3d_is_not_written(self):
+        for calibrated in (False, True):
+            with self.subTest(calibrated=calibrated):
+                analyzer, _ = self.analyzer('right', calibrated)
+                analyzer.viewer3D.all_3d_frames[5][13] = np.nan
+                drawn = self.keyframe_labels(analyzer)
+                self.assertFalse([kind for kind, labels in drawn.items() if '前膝彎曲' in labels])
+                self.assertIn('肘彎曲', drawn['foot_contact'])          # each one by itself
+                analyzer.viewer3D.all_3d_frames.pop(0), analyzer.viewer3D.all_3d_frames.pop(1)
+                analyzer.viewer3D.all_3d_frames[2][:] = np.nan          # nowhere to measure the stride from
+                self.assertIn('肘彎曲', self.keyframe_labels(analyzer)['foot_contact'])
 
 
 if __name__ == '__main__':

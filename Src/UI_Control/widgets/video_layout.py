@@ -2,7 +2,7 @@
 from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QFont
 from PyQt5.QtWidgets import (
-    QGridLayout, QHBoxLayout, QVBoxLayout, QGroupBox, QLabel, QWidget,
+    QButtonGroup, QGridLayout, QHBoxLayout, QVBoxLayout, QGroupBox, QLabel, QPushButton, QWidget,
     QTabWidget, QScrollArea, QSizePolicy,
 )
 from Src.UI_Control.widgets.analysis_layout import event_card, playback_row, view_title, SIDEBAR_WIDTH
@@ -17,7 +17,23 @@ def _empty_layout(layout):
             item.layout().deleteLater()
 
 
-def align_video_layout(ui, settings, events, status):
+def _view_buttons(views):
+    """One row of exclusive buttons; returns it with {view name: button}."""
+    row, group, buttons = QHBoxLayout(), None, {}
+    row.setSpacing(4)
+    for name, title in views:
+        button = QPushButton(title)
+        button.setCheckable(True)
+        button.setProperty('choice', True)
+        button.setMinimumWidth(0)
+        group = group or QButtonGroup(button)
+        group.addButton(button)
+        row.addWidget(button, 1)
+        buttons[name] = button
+    return row, buttons
+
+
+def align_video_layout(ui, settings, events, status, views=()):
     root = ui.verticalLayout_6
     _empty_layout(root)
     root.setContentsMargins(8, 8, 8, 8)
@@ -45,7 +61,7 @@ def align_video_layout(ui, settings, events, status):
         row.addWidget(label, 1)
         header.setFixedHeight(34)
         grid.addWidget(header, 0, column)
-        view.setMinimumSize(280, 190)
+        view.setMinimumSize(280, 165)
         view.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
         grid.addWidget(view, 1, column)
         grid.setColumnStretch(column, 1)
@@ -97,17 +113,22 @@ def align_video_layout(ui, settings, events, status):
     sidebar.addTab(manual_scroll, '關鍵幀')
     rapsodo = QWidget()
     data_layout = QVBoxLayout(rapsodo)
-    data_layout.addWidget(ui.RapsodoDataLabel_2)
-    data_layout.addWidget(ui.spinDirectionWidget_2)
-    for label in (ui.RoiLabel, ui.RoiLabel_2):
-        label.setMinimumSize(0, 0)
-        label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
-        data_layout.addWidget(label, 1)
+    # Same arrangement as on the 2D page: the pictures, then the numbers beside the spin clock.
+    ui.RoiLabel_2.hide()
+    ui.RoiLabel.setMinimumSize(0, 0)
+    ui.RoiLabel.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
+    data_layout.addWidget(ui.RoiLabel, 1)
+    numbers = QHBoxLayout()
+    ui.RapsodoDataLabel_2.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
+    ui.RapsodoDataLabel_2.setMinimumHeight(84)
+    ui.spinDirectionWidget_2.setFixedSize(84, 84)
+    numbers.addWidget(ui.RapsodoDataLabel_2, 1)
+    numbers.addWidget(ui.spinDirectionWidget_2)
+    data_layout.addLayout(numbers)
     sidebar.addTab(rapsodo, '球路資料')
     ui.graph_widget.setMinimumSize(0, 200)
     ui.graph_widget.setMaximumHeight(16777215)
     sidebar.addTab(ui.graph_widget, '分析曲線')
-    grid.addWidget(sidebar, 0, 2, 2, 1)
     ui.replay_sidebar = sidebar
 
     cards = QHBoxLayout()
@@ -128,11 +149,21 @@ def align_video_layout(ui, settings, events, status):
     reconstruction.setFixedWidth(SIDEBAR_WIDTH)
     reconstruction_layout = QVBoxLayout(reconstruction)
     reconstruction_layout.setContentsMargins(4, 4, 4, 4)
-    reconstruction_layout.addWidget(ui.vispy_widget)
-    grid.addWidget(reconstruction, 2, 2)
+    reconstruction_layout.setSpacing(4)
+    row, ui.view_buttons = _view_buttons(views)
+    reconstruction_layout.addLayout(row)
+    reconstruction_layout.addWidget(ui.vispy_widget, 1)
+    # The right column is split on its own: the 3D view is taller than the event cards, and the
+    # videos and cards keep the sizes they have on the 2D page.
+    column = QVBoxLayout()
+    column.setSpacing(8)
+    column.addWidget(sidebar, 1)
+    column.addWidget(reconstruction, 1)
+    grid.addLayout(column, 0, 2, 3, 1)
     grid.setRowStretch(1, 3)
     grid.setRowStretch(2, 2)
     ui.analysis_grid = grid
+    ui.analysis_column = column
     ui.analysis_sidebar = sidebar
     ui.analysis_auxiliary = reconstruction
     root.addLayout(grid, 1)

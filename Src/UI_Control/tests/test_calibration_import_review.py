@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
 import numpy as np
 from PyQt5.QtCore import QTimer
+from PyQt5.QtWidgets import QApplication
 
 from Src.calibration import calibrate_wood_frame as gui
 from Src.calibration.calibration_import import ImportCancelled, stage_pairs
@@ -23,7 +24,7 @@ from Src.calibration.calibration_import import ImportCancelled, stage_pairs
 class CalibrationImportReviewTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.app = gui.QApplication.instance() or gui.QApplication([])
+        cls.app = QApplication.instance() or QApplication([])
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()

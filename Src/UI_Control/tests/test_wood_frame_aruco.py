@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import cv2
 import numpy as np
+from PyQt5.QtWidgets import QApplication
 
 from Src.calibration.wood_frame import wood_frame_target
 from Src.calibration.wood_frame_aruco import detect_frame_markers
@@ -26,7 +27,7 @@ def marker(ident):
 def scene():
     image = np.full((600, 1000), 255, np.uint8)
     image[150:390, 100:340] = np.rot90(marker(0))
-    image[150:390, 600:840] = marker(1)
+    image[150:390, 600:840] = np.rot90(marker(1))
     points = {"cf": np.array([[100., 150.], [339., 150.], [339., 389.], [100., 389.]]),
               "cs": np.array([[600., 150.], [839., 150.], [839., 389.], [600., 389.]])}
     return image, points
@@ -93,7 +94,7 @@ class ArucoTests(unittest.TestCase):
         from Src.calibration.wood_frame_aruco import corner_check, marker_config
         _, dictionary = marker_config(wood_frame_target())
         image, expected = scene()
-        corners = expected["cs"]            # ID 1 is upright: S1..S4 are its canonical corners
+        corners = expected["cs"][[3, 0, 1, 2]]      # canonical order S4, S1, S2, S3: the marker is turned
         status, offset = corner_check(image, corners, dictionary, 1)
         self.assertEqual(status, "ok")
         self.assertLess(offset, 1.)
@@ -102,8 +103,34 @@ class ArucoTests(unittest.TestCase):
             self.assertEqual(corner_check(image, centre + (corners - centre) * scale, dictionary, 1)[0],
                              "misaligned")
         image[120:420, 570:870] = 0         # black surround: the border has no edge to find
-        image[150:390, 600:840] = marker(1)
+        image[150:390, 600:840] = np.rot90(marker(1))
         self.assertEqual(corner_check(image, corners, dictionary, 1), ("no_margin", None))
+
+    def test_overexposed_white_does_not_shrink_the_marker(self):
+        # White spreads 0.9 px into the black, as in the front view of 2026-12-10: the corners found
+        # on the border are too far in, the ones from all cell edges are not.
+        scale = 8
+        big = np.full((100 * scale, 130 * scale), 255, np.uint8)
+        side = 60 * scale
+        big[15 * scale:15 * scale + side, 30 * scale:30 * scale + side] = cv2.resize(
+            np.rot90(marker(0)), (side, side), interpolation=cv2.INTER_NEAREST)
+        spread = cv2.dilate(big, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15)))      # 7 of 8 sub-pixels
+        image = cv2.GaussianBlur(cv2.resize(spread, (130, 100), interpolation=cv2.INTER_AREA), (0, 0), .7)
+        image = cv2.copyMakeBorder(image, 250, 250, 400, 470, cv2.BORDER_CONSTANT, value=255)
+        result = detect_frame_markers(image, wood_frame_target(), ("cf",))["cf"]
+        truth = np.array([[430., 265.], [490., 265.], [490., 325.], [430., 325.]]) - .5
+        found = np.array([result["points"][name] for name in ("F1", "F2", "F3", "F4")])
+        np.testing.assert_allclose(found, truth, atol=.2)
+        self.assertEqual(result["corner_refinement"], "pattern_edges")
+        self.assertAlmostEqual(result["white_growth_px"], .87, delta=.2)
+
+    def test_corners_stay_as_detected_when_the_pattern_has_no_clean_edges(self):
+        from Src.calibration.wood_frame_aruco import marker_config, refine_corners
+        _, dictionary = marker_config(wood_frame_target())
+        noise = np.random.default_rng(4).integers(0, 256, (400, 400)).astype(np.uint8)
+        corners, reason = refine_corners(noise, [[100, 100], [300, 100], [300, 300], [100, 300]], dictionary, 0)
+        self.assertIsNone(corners)
+        self.assertIn("邊緣", reason)
 
     def test_legacy_target_is_not_silently_assigned_new_marker_mapping(self):
         target = wood_frame_target()
@@ -118,7 +145,7 @@ class ArucoUiTests(unittest.TestCase):
         from Src.calibration import calibrate_wood_frame as wood_gui
         from Src.calibration import calibrate_wood_frame_geometry as geometry_gui
         cls.wood, cls.geometry = wood_gui, geometry_gui
-        cls.app = wood_gui.QApplication.instance() or wood_gui.QApplication([])
+        cls.app = QApplication.instance() or QApplication([])
 
     def wait_job(self, window):
         deadline = time.monotonic() + 10

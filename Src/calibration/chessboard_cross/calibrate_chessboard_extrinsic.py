@@ -15,6 +15,16 @@ import numpy as np
 from Src.calibration.chessboard_cross.chessboard_metric import (DEFAULT_CALIBRATION, detect_folder,
     read_json, write_json)
 from Src.calibration.chessboard_cross.chessboard_extrinsic import fit_chessboard_rig
+from Src.calibration.camera_position import save_with_pictures
+from Src.calibration.environment_check import check_environment, verdict
+
+
+def photo_pair(detections, name):
+    """Both views of one photo pair, kept next to stereo.json: the 3D tab compares them with a pitch
+    to notice a camera that was moved after the calibration."""
+    photos = {camera: next((v.get('path') for v in detections['cameras'][camera]['views'] if v['name'] == name), None)
+              for camera in ('cf', 'cs')}
+    return photos if all(photos.values()) else {}
 
 
 def main(argv=None):
@@ -55,11 +65,17 @@ def main(argv=None):
         result['source_intrinsics'] = str((args.calibration / 'intrinsics.json').resolve())
         result['source_images'] = detections['input']
         folder = output / method
-        write_json(folder / 'stereo.json', result)
+        kept = save_with_pictures(folder / 'stereo.json', lambda: write_json(folder / 'stereo.json', result),
+                                  photo_pair(detections, result['training_pairs'][0]))
+        fits, words = verdict(check_environment({**result, 'R_cs_from_cf': np.asarray(result['R_cs_from_cf']).tolist(),
+                                                 't_cs_from_cf_mm': np.asarray(result['t_cs_from_cf_mm']).ravel().tolist()}))
         checks = result['held_out_board_checks']
         summary = [f'Method: {method}', f"Baseline: {result['baseline_mm']:.2f} mm",
                    f"Training pairs: {len(result['training_pairs'])}; held out: {len(checks)}; rejected: {len(result['rejected_pairs'])}",
                    f"Held-out median square edge RMSE: {np.median([r['square_rmse_mm'] for r in checks]):.3f} mm",
+                   ('Scene check: ' if fits else 'REVIEW: scene check: ') + words,
+                   'Reference pictures of both views saved (used to notice a moved camera).' if kept else
+                   'REVIEW: the photos were not found, so no reference pictures were saved.',
                    'Calibration only; no measurement videos or annotations were used.',
                    'Independent physical-distance validation is still required.']
         summary += ['REVIEW: ' + w for w in result['warnings']]

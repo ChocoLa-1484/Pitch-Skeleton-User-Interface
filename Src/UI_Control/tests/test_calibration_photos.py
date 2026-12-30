@@ -302,6 +302,26 @@ class CalibrationPhotoTests(unittest.TestCase):
         np.testing.assert_array_equal(dist, 0)
         self.assertLess(abs(mtx[0, 0] / 8500 - 1), .05)
 
+    def test_a_long_lens_locks_the_distortion_without_being_told(self):
+        """Nobody filled in the 50 mm lens on 2026-12-10: k2 came out as 33 and bent every picture."""
+        window = self.window
+        window.objpoints, window.imgpoints = self.synthetic_views(
+            np.array([[8533., 0, 959.5], [0, 8533., 539.5], [0, 0, 1]]))
+        window.captured_count, window.image_size = len(window.objpoints), (1920, 1080)
+        self.assertFalse(window.chk_lock_dist.isChecked())
+        _, mtx, dist, _, _ = window._calibrate()
+        self.assertTrue(window.distortion_locked)
+        np.testing.assert_array_equal(dist, np.zeros_like(dist))
+        self.assertLess(abs(mtx[0, 0] / 8533. - 1), .05)
+        self.assertFalse(window.chk_lock_dist.isChecked())   # it may run in a worker thread
+        window.show_distortion_lock()
+        self.assertTrue(window.chk_lock_dist.isChecked())
+        # Unticked on purpose with the focal length filled in: respected.
+        window.spn_focal.setValue(50.)
+        window.chk_lock_dist.setChecked(False)
+        window._calibrate()
+        self.assertFalse(window.distortion_locked)
+
     def test_fx_far_from_the_lens_focal_length_fails_the_calibration(self):
         window = self.window
         window.captured_count = 20

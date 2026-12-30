@@ -25,6 +25,11 @@ class FlirCameraSystem(SingleCameraSystem):
         get_width() -> int
         get_height() -> int
         release() -> bool
+        start() -> None
+        stop() -> None
+        grab() -> bool
+        image() -> np.ndarray
+        drop() -> None
         configure_gpio_primary() -> None
         configure_gpio_secondary() -> None
         enable_trigger_mode() -> None
@@ -59,6 +64,9 @@ class FlirCameraSystem(SingleCameraSystem):
         # Times acquisition was restarted after a failed grab: the other camera's queued images
         # are not restarted with it, so a pair taken after it may no longer be one moment.
         self.restarts = 0
+        # The camera's own clock at the last image, None when it gave none (see PairClock).
+        self.timestamp = None
+        self._grabbed = None  # an image fetched but not converted yet
         self.config_yaml_path = config_yaml_path
         self.full_config = parse_yaml_config(config_yaml_path)
         if self.full_config is None:
@@ -98,6 +106,27 @@ class FlirCameraSystem(SingleCameraSystem):
                         logging.warning('Cannot restore %s for camera %s: %s', key, self.serial_number, exc)
         FlirCameraSystem._active_instances += 1
 
+    def start(self) -> None:
+        """
+        Start taking images, unless the camera already does.
+
+        returns:
+        No return.
+        """
+        if not self.cam.IsStreaming():
+            self.cam.BeginAcquisition()
+
+    def stop(self) -> None:
+        """
+        Stop taking images and drop the ones not fetched yet.
+
+        returns:
+        No return.
+        """
+        self.drop()
+        if self.cam.IsStreaming():
+            self.cam.EndAcquisition()
+
     def get_grayscale_image(self) -> Tuple[bool, np.ndarray]:
         """
         Get grayscale image for the camera.
@@ -110,8 +139,19 @@ class FlirCameraSystem(SingleCameraSystem):
             - bool: Whether image grabbing is successful or not.
             - np.ndarray: grayscale image.
         """
-        if not self.cam.IsStreaming():
-            self.cam.BeginAcquisition()
+        return (True, self.image()) if self.grab() else (False, None)
+
+    def grab(self) -> bool:
+        """
+        Fetch the next image without converting it: image() does that, and drop() gives it back.
+
+        returns:
+        bool:
+            - bool: Whether image grabbing is successful or not.
+        """
+        self.start()
+        self.drop()
+        self.timestamp = None
 
         serial_number = self.serial_number
 
@@ -129,28 +169,53 @@ class FlirCameraSystem(SingleCameraSystem):
                     logging.info('SN %s: Restarted acquisition after error', serial_number)
             except Exception as recovery_error:
                 logging.error('SN %s: Failed to recover: %s', serial_number, str(recovery_error))
-            return False, None
-            
+            return False
+
+        self.timestamp = image_result.GetTimeStamp() or None
         if image_result.IsIncomplete():
             logging.warning('SN %s: Image incomplete with image status %d',
                             serial_number,
                             image_result.GetImageStatus())
             image_result.Release()
-            return False, None
+            return False
 
         logging.info("Grabbed Frame for %s", serial_number)
+        self._grabbed = image_result
+        return True
+
+    def image(self) -> np.ndarray:
+        """
+        Convert the image fetched by grab().
+
+        returns:
+        np.ndarray:
+            - np.ndarray: grayscale image.
+        """
+        serial_number = self.serial_number
 
         logging.info("Converting Frame for %s...", serial_number)
         image_converted: PySpin.ImagePtr =  \
-            self.image_processor.Convert(image_result, PySpin.PixelFormat_BayerRG8)
+            self.image_processor.Convert(self._grabbed, PySpin.PixelFormat_BayerRG8)
         image_data = image_converted.GetNDArray()
-        
+
         # Release image resources to prevent memory leaks
-        image_result.Release()
-        
+        self.drop()
+
         logging.info("Convertion Frame for %s done", serial_number)
 
-        return True, image_data
+        return image_data
+
+    def drop(self) -> None:
+        """
+        Give the image fetched by grab() back to the camera, if there is one.
+
+        returns:
+        No return.
+        """
+        image, self._grabbed = self._grabbed, None
+        if image is not None:
+            image.Release()
+
     def get_depth_image(self) -> Tuple[bool, np.ndarray]:
         """
         Get depth images for the camera system.
@@ -226,6 +291,7 @@ class FlirCameraSystem(SingleCameraSystem):
         if cam is not None:
             logging.info("Stopping camera acquisition...")
             try:
+                self.drop()
                 if cam.IsStreaming():
                     cam.EndAcquisition()
             except PySpin.SpinnakerException as e:

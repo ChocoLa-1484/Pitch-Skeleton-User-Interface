@@ -1,8 +1,11 @@
-"""單一入口：兩台棋盤格內參 → 校正桿雙機拍照 → 標註 → 外參。
+"""單一入口：兩台棋盤格內參 → 外參（校正桿、木框，或先不做）。
 
-啟動：python Src/calibration/calibrate.py（可從任何工作目錄執行）
-相機固定後，依畫面指示移動棋盤格／校正桿；左右影像均依相同順序點 6 個球心。
-本工具不載入 YOLO / ViTPose。既有 calib.py、01、02 工具仍可獨立使用。
+啟動：python Src/calibration/calibrate.py [--extrinsic wand|wood_frame|none]（可從任何工作目錄執行）
+相機固定後，依畫面指示移動棋盤格，再做所選的外參：
+- 校正桿：雙機拍照，左右影像依相同順序點 6 個球心，算 F 矩陣
+- 木框：內參完成後開啟木框視窗（自動辨識 ArUco），算有實際尺寸的外參並檢查是否符合現場
+- 先不做：只發布內參，之後用 RoMa、棋盤格或木框
+本工具不載入 YOLO / ViTPose。calib.py（單台內參）仍可獨立使用。
 """
 
 # Support both python -m and direct file execution from any working directory.
@@ -39,16 +42,18 @@ if qt_plugins.is_dir():
 
 import cv2
 import numpy as np
+import argparse
 from PyQt5.QtCore import Qt, QThread, QTimer, pyqtSignal
 from PyQt5.QtGui import QColor, QImage, QKeySequence, QPen, QPixmap
 from PyQt5.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog,
+    QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog,
     QFormLayout, QFrame, QGraphicsScene, QGraphicsView, QGroupBox, QHBoxLayout,
     QLabel, QMainWindow, QMessageBox, QPushButton, QScrollArea, QShortcut, QSpinBox,
     QStackedWidget, QTabWidget, QTextEdit, QVBoxLayout, QWidget,
 )
 from types import SimpleNamespace
 
+from Src.UI_Control.widgets.appearance import fit_to_screen
 from Src.UI_Control.widgets.camera_tuning import CameraTuningPage
 
 from Src.calibration import calib_store
@@ -57,6 +62,18 @@ from Src.calibration.board_defaults import WIZARD_PATTERN, WIZARD_SQUARE_MM
 from Src.calibration.calibration_workflow import (
     MIN_PAIRS, estimate_wand_fundamental, match_image_pairs,
     publish_calibration, publish_intrinsics, save_json, validate_intrinsic, validate_roles,
+    wand_geometry,
+)
+
+# How the extrinsics follow the intrinsics: (shown, key, steps after the intrinsics, note).
+EXTRINSICS = (
+    ("校正桿（左右照片各點 6 個球心）", "wand", ("拍照", "標註與計算"),
+     "外參：接 GPIO 同步線，拍至少 4 組不同位置、角度與深度的校正桿；也可匯入含 cf / cs 的既有照片資料夾。"),
+    ("木框（自動辨識，有實際尺寸）", "wood_frame", ("木框外參（另開視窗）",),
+     "外參：內參完成後開啟木框視窗。拍 5 組以上、每組換 20–30° 傾斜角度的木框，或匯入主程式手動錄影的資料夾；"
+     "算完會檢查相機高度、距離、夾角與投手身高是否符合現場。"),
+    ("先不做（之後用 RoMa、棋盤格或木框）", "none", (),
+     "外參：這次不做，只更新兩台內參與正面／側面角色。"),
 )
 
 
@@ -226,9 +243,9 @@ class PointView(QGraphicsView):
 
 
 class CalibrationWindow(QMainWindow):
-    def __init__(self):
+    def __init__(self, extrinsic="wand"):
         super().__init__()
-        self.setWindowTitle("相機校正精靈 — 棋盤格內參 / 校正桿外參")
+        self.setWindowTitle("相機校正精靈 — 內參與外參")
         self.resize(1200, 900)
         self.state = "setup"
         self.session = None
@@ -243,6 +260,8 @@ class CalibrationWindow(QMainWindow):
         self.after_capture = None
         self.last_capture_time = None
         self.tune_capture = None
+        self.wood_frame = None      # the wood-frame window opened for the extrinsics
+        self.extrinsic = extrinsic  # "wand", "wood_frame" or "none"; fixed when a session starts
         self.hand = calib_store.session_hand()  # 右投／左投：選哪一手的正面、側面相機
         self.tabs = QTabWidget()
         self.setCentralWidget(self.tabs)
@@ -251,7 +270,7 @@ class CalibrationWindow(QMainWindow):
         layout = QVBoxLayout(central)
         # Steps and the cancel / next buttons share one row, leaving the height to the pages.
         header = QHBoxLayout()
-        self.step_label = QLabel("1 設定 → 2 正面內參 → 3 側面內參 → 4 拍照 → 5 標註與計算")
+        self.step_label = QLabel()
         self.step_label.setStyleSheet("font-size: 18px; font-weight: bold; padding: 4px;")
         header.addWidget(self.step_label, 1)
         self.cancel_button = QPushButton("取消本次校正")
@@ -373,6 +392,8 @@ class CalibrationWindow(QMainWindow):
             return "內參拍攝中，相機由「校正流程」使用；完成或取消這一步後再調整。"
         if self.capture is not None:
             return "相機由「校正流程」的拍照步驟使用中，下方可直接調整；要關閉請回到「校正流程」。"
+        if self.wood_frame is not None and self.wood_frame.capture is not None:
+            return "相機由木框視窗使用中；在木框視窗按「停止相機」後再連接。"
         return ""
 
     def _set_tuning_open(self, checked):
@@ -454,9 +475,12 @@ class CalibrationWindow(QMainWindow):
         self.reuse = QCheckBox("沿用這兩台已有內參，只重做外參")
         self.reuse.setToolTip("鏡頭、焦距、解析度須與當時內參相同。")
         form.addRow(self.reuse)
-        self.intrinsic_only = QCheckBox("只做內參（外參改用 RoMa）")
-        self.intrinsic_only.setToolTip("外參改在校正中心選 RoMa，不拍校正桿。")
-        form.addRow(self.intrinsic_only)
+        self.extrinsic_combo = QComboBox()
+        for text, key, _, _ in EXTRINSICS:
+            self.extrinsic_combo.addItem(text, key)
+        self.extrinsic_combo.setCurrentIndex(max(0, self.extrinsic_combo.findData(self.extrinsic)))
+        self.extrinsic_combo.setToolTip("內參完成後接著用哪一種方法算兩台相機的相對位置。")
+        form.addRow("外參方法", self.extrinsic_combo)
         columns.addWidget(cameras, 3)
         board = QGroupBox("棋盤格與外參")
         form = QFormLayout(board)
@@ -481,20 +505,31 @@ class CalibrationWindow(QMainWindow):
         self.threshold.setRange(0.1, 10)
         self.threshold.setValue(3)
         self.threshold.setSuffix(" px")
-        form.addRow("外參內點誤差門檻", self.threshold)
+        form.addRow("校正桿內點誤差門檻", self.threshold)
         self._update_board_hint()
         columns.addWidget(board, 2)
         layout.addLayout(columns)
-        note = QLabel("準備：固定兩台相機與焦距，關閉 main.py / SpinView 等占用相機的程式。\n"
-                      "內參：每台拍至少 15 組不同位置、距離及傾斜角度的棋盤格。\n"
-                      "外參：接 GPIO 同步線，拍至少 4 組不同位置、角度與深度的校正桿。\n"
-                      "照片可在同一視窗拍攝，也可匯入含 cf / cs 的既有照片資料夾。\n"
-                      "完成後才更新目前校正值；每次資料獨立保存，供日後方法比較。")
-        note.setWordWrap(True)
-        layout.addWidget(note)
+        self.setup_note = QLabel()
+        self.setup_note.setWordWrap(True)
+        layout.addWidget(self.setup_note)
         layout.addStretch()
+        self.extrinsic_combo.currentIndexChanged.connect(self._extrinsic_changed)
+        self.reuse.toggled.connect(self._extrinsic_changed)
+        self._extrinsic_changed()
         self.setup_page.setWidget(content)
         self.pages.addWidget(self.setup_page)
+
+    def _extrinsic_changed(self, *_):
+        """Steps and preparation notes of the chosen extrinsic method."""
+        self.extrinsic = self.extrinsic_combo.currentData()
+        steps, note = next((steps, note) for _, key, steps, note in EXTRINSICS if key == self.extrinsic)
+        names = ("設定",) + (() if self.reuse.isChecked() else ("正面內參", "側面內參")) + steps
+        self.step_label.setText(" → ".join("{} {}".format(i + 1, name) for i, name in enumerate(names)))
+        self.setup_note.setText("\n".join((
+            "準備：固定兩台相機與焦距，關閉 main.py / SpinView 等占用相機的程式。",
+            "內參：沿用這兩台已有的內參，鏡頭、焦距、解析度須與當時相同。" if self.reuse.isChecked() else
+            "內參：每台拍至少 15 組不同位置、距離及傾斜角度的棋盤格；長焦鏡頭請在鏡頭欄填焦距，才能檢查算出的 fx。",
+            note, "完成後才更新目前校正值；每次資料獨立保存，供日後方法比較。")))
 
     def _update_board_hint(self):
         self.board_hint.setText("內角點＝格子數 − 1：{} × {} 內角點的棋盤是 {} × {} 格。".format(
@@ -549,13 +584,7 @@ class CalibrationWindow(QMainWindow):
             self.panel.log(message)
 
     def fit_to_screen(self):
-        """Never open larger than the screen's free area (laptops are often 1280 × 680 logical)."""
-        screen = (self.screen() if hasattr(self, "screen") else None) or QApplication.primaryScreen()
-        if screen is None:
-            return
-        area = screen.availableGeometry()
-        self.resize(min(1200, int(area.width() * 0.95)), min(900, int(area.height() * 0.92)))
-        self.move(area.center() - self.rect().center())
+        fit_to_screen(self, 1200, 900)
 
     def fail(self, message):
         self.log(message)
@@ -567,7 +596,9 @@ class CalibrationWindow(QMainWindow):
             saved = calib_store.load_roles()
             if saved:
                 serials.update(saved)
-            serials.update(calib_store.load_intrinsics())
+            entries = calib_store.load_intrinsics()
+            serials.update(entries)
+            saved = saved or calib_store.roles_from_intrinsics(entries, self.hand)
         except Exception as exc:
             self.log("既有校正檔無法讀取：{}".format(exc))
         connected = []
@@ -649,8 +680,8 @@ class CalibrationWindow(QMainWindow):
     def start_session(self):
         roles = (self.front_combo.currentText().strip(), self.side_combo.currentText().strip())
         validate_roles(*roles)
-        if self.reuse.isChecked() and self.intrinsic_only.isChecked():
-            raise ValueError("「沿用已有內參」與「只做內參」只能擇一。")
+        if self.reuse.isChecked() and self.extrinsic == "none":
+            raise ValueError("沿用已有內參又不做外參就沒有要做的事；請選校正桿或木框，或取消「沿用這兩台已有內參」。")
         entries = {}
         if self.reuse.isChecked():
             for sn, view in zip(roles, ("CF", "CS")):
@@ -660,8 +691,11 @@ class CalibrationWindow(QMainWindow):
                     raise ValueError("SN{} 尚無內參，請取消「沿用已有內參」。".format(sn))
                 validate_intrinsic(entry)
                 entries[sn] = entry
+        if entries and self.extrinsic == "wood_frame":
+            self.open_wood_frame(roles, entries)    # it keeps its own session; nothing is taken here
+            return
         self.roles, self.entries = roles, entries
-        method = "intrinsic" if self.intrinsic_only.isChecked() else "wand"
+        method = "wand" if self.extrinsic == "wand" else "intrinsic"
         self.session = Path(calib_store.new_session_dir(method, roles))
         self.names, self.points = [], {"cf": {}, "cs": {}}
         self.index = 0
@@ -677,7 +711,8 @@ class CalibrationWindow(QMainWindow):
 
     def persist_session(self, status):
         save_json(self.session / "session.json", {
-            "method": "intrinsic_only" if self.intrinsic_only.isChecked() else "wand_manual_ransac",
+            "method": "wand_manual_ransac" if self.extrinsic == "wand" else "intrinsic_only",
+            "extrinsic": self.extrinsic,
             "front": self.roles[0], "side": self.roles[1],
             "status": status, "intrinsics": self.entries,
             "pattern": [self.cols.value(), self.rows.value()], "square_size_mm": self.square.value(),
@@ -724,7 +759,7 @@ class CalibrationWindow(QMainWindow):
         self.state = "intrinsic_{}".format(role_index)
         self.panel = Collector()
         self.panel.timer.stop()
-        self.panel.lbl_view.setMinimumHeight(220)
+        self.panel.lbl_view.setMinimumHeight(165)  # taller, the rows below overlap on a laptop screen
         self.fit_panel_log(self.panel)
         # The wizard owns camera, method, output location and board spec.
         for card in (self.panel.method_card, self.panel.camera_card, self.panel.target_card):
@@ -815,10 +850,12 @@ class CalibrationWindow(QMainWindow):
     def intrinsic_finished(self, result):
         rms, K, dist, errors, tilts = result
         panel = self.panel
+        panel.show_distortion_lock()
         verdict, problems, _ = panel._assess(rms, errors, tilts, K)
-        if not np.isfinite(rms) or rms > panel.RMS_MAX:
-            raise ValueError("內參 RMS {:.3f} px，須低於或等於 {} px。請清空樣本後改善光線、清晰度再拍。"
-                             .format(rms, panel.RMS_MAX))
+        if not np.isfinite(rms) or verdict.startswith("不合格"):
+            # Published intrinsics scale every later 3D distance, so a failed one stops here.
+            raise ValueError("這台內參不合格（RMS {:.3f} px），不會採用：\n{}\n請補拍或清空樣本後重拍，再計算一次。"
+                             .format(rms, "\n".join("・" + p for p in problems)))
         role_index = int(self.state.rsplit("_", 1)[1])
         sn = self.roles[role_index]
         entry = {
@@ -842,13 +879,13 @@ class CalibrationWindow(QMainWindow):
         self.dispose_panel()
         if role_index == 0:
             self.begin_intrinsic(1)
-        elif self.intrinsic_only.isChecked():
-            self.finish_intrinsic_only()
+        elif self.extrinsic != "wand":
+            self.finish_intrinsics()
         else:
             self.begin_capture()
 
-    def finish_intrinsic_only(self):
-        """兩台內參完成就發布（內參＋正面／側面角色），不拍校正桿；外參之後用 RoMa 計算。"""
+    def finish_intrinsics(self):
+        """兩台內參完成就發布（內參＋正面／側面角色）；選木框時接著開木框視窗，否則外參之後再做。"""
         publish_intrinsics(calib_store.CALIB_DIR, self.session, self.roles, self.entries,
                            datetime.now().isoformat(timespec="seconds"))
         self.state = "done"
@@ -856,11 +893,29 @@ class CalibrationWindow(QMainWindow):
             self.persist_session("complete")
         except OSError as exc:
             self.log("內參已套用，但工作階段狀態無法更新：{}".format(exc))
-        self.instructions.setText("內參完成，已更新 Db/Calibration。外參請到校正中心（start_calibrate.bat）選 RoMa，用當天的錄影計算。")
-        self.log("兩台內參與正面／側面角色已更新；外參（fundamental.json）沒有改動，若相機有移動請用 RoMa 重新計算。")
+        self.log("兩台內參與正面／側面角色已更新；F 矩陣（fundamental.json）沒有改動。")
         self.log("照片與內參樣本：{}".format(self.session))
         self.next_button.setText("開始另一次校正")
         self.cancel_button.setEnabled(False)
+        if self.extrinsic == "wood_frame":
+            self.instructions.setText("內參完成，已更新 Db/Calibration。外參請在木框視窗繼續。")
+            self.open_wood_frame(self.roles, self.entries)
+        else:
+            self.instructions.setText("內參完成，已更新 Db/Calibration。外參請到校正中心（start_calibrate.bat）選一種方法："
+                                      "木框、棋盤格、校正桿，或用當天錄影的 RoMa。相機有移動過就要重做外參。")
+
+    def open_wood_frame(self, roles, entries):
+        """Go on in the wood-frame window with both cameras and their intrinsics."""
+        from Src.calibration.calibrate_wood_frame import WoodFrameWindow
+        if self.wood_frame is not None and self.wood_frame.isVisible():
+            self.wood_frame.raise_()
+            raise ValueError("木框視窗已經開啟；請先完成或關閉它，再開始新的木框校正。")
+        self.stop_tuning_capture()
+        self.wood_frame = WoodFrameWindow()
+        self.wood_frame.use_cameras(roles, entries)
+        self.wood_frame.show()
+        self.wood_frame.start_session()
+        self.log("已開啟木框視窗：正面 SN{}、側面 SN{}。".format(*roles))
 
     def begin_capture(self):
         self.state = "capture"
@@ -1050,8 +1105,20 @@ class CalibrationWindow(QMainWindow):
 
     def extrinsic_finished(self, report):
         report.update(front=self.roles[0], side=self.roles[1])
+        report.update(wand_geometry(report, self.points, *(self.entries[sn] for sn in self.roles)))
         save_json(self.session / "report.json", report)
-        publish_calibration(calib_store.CALIB_DIR, self.session, self.roles, self.entries, report, self.points)
+        placed = "兩台相機夾角 {:.0f}°、相距約 {:.2f} m（以校正桿第 1、4 球相距 340 mm 換算）".format(
+            report["camera_angle_deg"], report["camera_distance_m"] or 0.)
+        self.log("由外參推算：{}，請和現場核對。".format(placed))
+        if not report["plausible"] and QMessageBox.question(
+                self, "外參可能不對", "由外參推算：" + placed + "。\n正面與側面相機的夾角應該在 40°–140°，"
+                "請檢查兩張照片的球號順序是否相同。\n\n仍要採用這次的外參嗎？",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            self.log("沒有採用這次的外參；請修正標註後重新計算。")
+            return
+        pictures = {role: self.session / role / self.names[0] for role in ("cf", "cs")}
+        publish_calibration(calib_store.CALIB_DIR, self.session, self.roles, self.entries, report, self.points,
+                            pictures)
         self.state = "done"
         try:
             self.persist_session("complete")
@@ -1104,20 +1171,20 @@ class CalibrationWindow(QMainWindow):
         event.accept()
 
 
-def main():
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="相機校正精靈：兩台內參與外參")
+    parser.add_argument("--extrinsic", choices=[key for _, key, _, _ in EXTRINSICS], default="wand",
+                        help="內參之後的外參方法（可在畫面上改）")
+    options = parser.parse_args(argv)
     # Load native camera dependencies before starting Qt and calculation workers.
     # Missing SDK is still handled by the camera scan UI.
     try:
         import Src.calibration.calib as calib
     except ImportError:
         pass
-    from Src.UI_Control.widgets.appearance import configure_high_dpi
-    # Scale with Windows display scaling (125 % / 150 % on laptops) like main.py.
-    configure_high_dpi()
-    from Src.common.error_hook import install_error_hook
-    install_error_hook()
-    app = QApplication(sys.argv)
-    window = CalibrationWindow()
+    from Src.UI_Control.widgets.appearance import tool_application
+    app = tool_application(sys.argv)
+    window = CalibrationWindow(options.extrinsic)
     window.fit_to_screen()
     window.show()
     return app.exec_()

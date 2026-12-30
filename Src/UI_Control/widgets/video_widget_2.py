@@ -5,158 +5,58 @@ from pathlib import Path as _Path
 if __package__ in (None, ""):
     _sys.path.insert(0, str(_Path(__file__).resolve().parents[3]))
 
-import base64
-import json
 import os
 from pathlib import Path
 
-from Src.UI_Control.widgets.pitch_widget import SpinDirectionWidget
 os.environ["QT_QPA_PLATFORM_PLUGIN_PATH"] = os.path.join(os.environ["CONDA_PREFIX"], "Library", "plugins", "platforms")
 import vispy
 vispy.use('pyqt5')
 from PyQt5.QtWidgets import *
-from PyQt5.QtGui import QColor, QImage, QPixmap, QPainter, QFont
-from PyQt5.QtCore import Qt, QTimer, QRect
+from PyQt5.QtGui import QColor, QImage, QPixmap
+from PyQt5.QtCore import Qt, QTimer
 import numpy as np
-from Src.analysis.pitch_events import detect_pitch_events, PitchEventDetector, EVENT_METHOD
-from Src.UI_Control.widgets.keyframe_navigation import bind_keyframe_navigation
+from Src.analysis.pitch_events import detect_pitch_events, knee_lift_peak, PitchEventDetector, EVENT_METHOD
+from Src.UI_Control.widgets.keyframe_navigation import PageKeys, bind_keyframe_navigation
 import sys
 import cv2
 from Src.UI_Control.forms.video_ui_2 import Ui_video_widget
 # from video_ui_graph import Ui_video_widget
 from Src.UI_Control.rendering.vis_image_3d import ImageDrawer
 from Src.UI_Control.controllers.selector import PersonSelector, KptSelector
-from Src.cameras.video_control import VideoLoader, JsonLoader
+from Src.cameras.video_control import VideoLoader
 from Src.pose.detect_skeleton import PoseEstimater
 from Src.UI_Control.rendering.vis_graph_3d import GraphPlotter
-from Src.analysis.analyze_3d import PoseAnalyzer, VALUE_RULES, values_outdated
+from Src.analysis.analyze_3d import PoseAnalyzer
 from Src.pose.model import Model
 import pyqtgraph as pg
-from Src.UI_Control.viewers.triangulate_3d_viewer import Triangulate3DViewer
+from Src.UI_Control.viewers.triangulate_3d_viewer import Triangulate3DViewer, VIEWS
 import time
 from Src.analysis.keyframe_export import SimpleKeyframeLogger
+from Src.analysis.keyframe_labels import load_labels
 from Src.calibration import calib_store
 from Src.cameras.pitch_profiles import (calibration_path, load_profile_legacy,
     read_recording_context, recording_calibration, get_profile)
 from Src.analysis.analysis_io import atomic_json, read_optional_json
+from Src.analysis.camera_sync import SideOffset, joint_tracks, measured_offset, side_offset_of_pitch
 from Src.analysis.pose_replay import pose_timeline, pose_input_signature, remap_pose_rows
+from Src.analysis.saved_pitch import VALUE_RULES, camera_names, event_files, rapsodo_data, recorded_hand, results_3d
 from Src.calibration.chessboard_cross.chessboard_metric import DEFAULT_CALIBRATION
 from Src.analysis.metric_session import load_rig
 from Src.UI_Control.viewers.metric_3d_viewer import MetricTriangulate3DViewer
-from Src.analysis.analyze import PoseAnalyzer as PoseAnalyzer2D
+from Src.UI_Control.widgets.analysis_layout import event_text
+from Src.UI_Control.widgets.calibration_choice import AUTOMATIC, OWN, CalibrationChoice
+from Src.UI_Control.widgets.phase_timeline import SliderColorOverlay, phase_segments
+from Src.UI_Control.widgets.rapsodo_box import RapsodoPicture, SpinDirectionWidget, show_saved_rapsodo
 from Src.UI_Control.widgets.video_layout import align_video_layout
 from Src.UI_Control.rendering.release_points import release_point, draw_release_points
 from Src.paths import DB_DIR
 
-class SliderColorOverlay(QWidget):
-    def __init__(self, slider: QSlider, segments: list, segment_half_thickness: int = 10, fps=67.):
-        """
-        slider: 你要疊的 QSlider
-        segments: list of tuples (start_frame, end_frame, color)
-        """
-        super().__init__(slider.parent())
-        self.slider = slider
-        self.fps = float(fps) if fps and fps > 0 else 67.
-        self.segments = segments
-        self.segment_half_thickness = max(2, int(segment_half_thickness))
-        self.setAttribute(Qt.WA_TransparentForMouseEvents)  # 透明且不阻擋滑鼠
-        self.setGeometry(self.slider.geometry())
-        self.show()
+# The three keyframes in the order they must have: attribute, key in the saved result, key of a 2D label.
+KEYFRAMES = (('foot_contact_frame', 'foot_contact', 'fc'), ('max_shoulder_angle_frame', 'max_shoulder_er', 'mer'),
+             ('wrist_speed_frame', 'release', 'br'))
 
-    def updateSegments(self, segments):
-        self.segments = segments
-        self.update()
 
-    def resizeEvent(self, event):
-        """當覆蓋層本身被 resize 時，確保尺寸與 Slider 相同"""
-        self.setGeometry(self.slider.geometry())
-        super().resizeEvent(event)
-
-    def paintEvent(self, event):
-        self.setGeometry(self.slider.geometry())
-        center_y = self.slider.height() // 2
-        groove_rect = QRect(
-            2,
-            max(0, center_y - self.segment_half_thickness),
-            max(1, self.slider.width() - 4),
-            min(self.slider.height(), self.segment_half_thickness * 2),
-        )
-        total = self.slider.maximum() - self.slider.minimum()
-
-        if self.segments:
-            start = self.segments[0][0]
-            end = self.segments[-1][1]
-            if start is None or end is None:
-                return
-            per_total = end - start
-        else:
-            per_total = self.slider.maximum() - self.slider.minimum()
-
-        if per_total == 0:
-            return
-
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
-
-        # 計算上下可用空間高度
-        top_area_height = groove_rect.top()
-        bottom_area_height = self.height() - groove_rect.bottom()
-
-        # 設置文字字體
-        font = QFont("Arial", 18, QFont.Bold)
-        painter.setFont(font)
-
-        for i, (start, end, color) in enumerate(self.segments):
-            # 1. 檢查是否為 None
-            if end is None or total is None:
-                return  # 如果資料還沒準備好，就不要畫這個部分，直接結束繪圖
-            # 2. 檢查分母是否為 0 (避免 ZeroDivisionError)
-            if total == 0:
-                return 
-            # 3. 確保 start 也不為 None (如果有用到的話)
-            start_val = start if start is not None else 0
-            duration = end - start_val
-            x1 = groove_rect.left() + (start_val / total) * groove_rect.width()
-            x2 = groove_rect.left() + (end / total) * groove_rect.width()
-            segment_width = int(x2 - x1)
-            painter.fillRect(QRect(int(x1), groove_rect.top(), segment_width, groove_rect.height()), color)
-            painter.setPen(color)
-            
-            # 計算百分比
-            percentage = (duration / per_total) * 100
-            
-            # 格式化標籤：Frame 數 / 百分比
-            label = f"{duration/self.fps:.2f}s"
-            # label = f"{duration*0.047:.2f}s ({percentage:.1f}%)"
-            
-            # 定義文字繪圖區域
-            # 讓文字繪製在軌道上方，並位於該區塊的中心
-            metrics = painter.fontMetrics()
-            text_width_needed = metrics.horizontalAdvance(label) + 10 # 4px padding
-            text_x = int(x1 + segment_width / 2 - text_width_needed / 2)
-            # 第2個phase (i=1) 的文字標籤往左移
-            # if i == 1:
-            #     text_x -= 20
-            # elif i == 3:
-            #     text_x += 20
-            # 決定 Y 層次： i 為偶數畫上方，i 為奇數畫下方
-            if i % 2 == 0:
-                # 繪製在上方區域 (Y 從 0 開始)
-                text_y_start = 0
-                text_height = top_area_height
-                
-            else:
-                # 繪製在下方區域 (Y 從軌道底部開始)
-                text_y_start = groove_rect.bottom()
-                text_height = bottom_area_height
-            
-            # 文字矩形：使用整個區塊寬度，但高度只佔上半部分
-            text_rect = QRect(text_x, text_y_start, text_width_needed, text_height)
-
-            # 確保文字區塊足夠大，避免繪製過多小區塊的標籤
-            painter.drawText(text_rect, Qt.AlignCenter, label)
-
-class PoseVideoTabControl(QWidget):
+class PoseVideoTabControl(CalibrationChoice, QWidget):
     def __init__(self, model:Model, parent = None):
         super(PoseVideoTabControl, self).__init__(parent)
         self.ui = Ui_video_widget()
@@ -174,8 +74,14 @@ class PoseVideoTabControl(QWidget):
             self.calibration_combo.addItem(label, method)
         self.calibration_path = QLineEdit(str(DEFAULT_CALIBRATION / 'pnp' / 'stereo.json'))
         self.calibration_path.setMinimumWidth(0)
-        # 預設用學姊原本的方法：讀該球的 calibration.json（沒有才用內建 F）。
-        # stereo.json 只對拍棋盤那天的相機位置有效，預設 PnP 會讓其他天的錄影無聲無息套錯校正
+        self._context = None            # recording_context.json of the loaded pitch
+        self._recording_hand = None     # the hand that threw it; None when no file says so
+        self._manual_events = {}        # keyframes corrected in this tab: attribute -> frame
+        self._label_frames = {}         # keyframes labelled in the 2D tab, on this tab's timeline
+        self._sources = {}
+        self._setup_calibration_choice()
+        # 預設用學姊原本的方法：讀該球的 calibration.json（沒有才用內建 F）。stereo.json 只對
+        # 校正當時的相機位置有效，所以只在比對過這一球的背景、或使用者自己指定時才套用。
         self.calibration_combo.setCurrentIndex(self.calibration_combo.findData('legacy'))
         self.calibration_path.setEnabled(False)
         browse = QPushButton('選擇校正檔')
@@ -183,6 +89,10 @@ class PoseVideoTabControl(QWidget):
         self.offset_spin = QSpinBox()
         self.offset_spin.setRange(-1000, 1000)
         self.offset_spin.setToolTip('側面原始幀 = 正面播放幀 − 偏移；變更後套用設定以重新分析。')
+        self.offset_auto = QCheckBox('自動')
+        self.offset_auto.setToolTip('由兩台相機拍到的同一個動作算出時間差；取消勾選可自己設定。')
+        self.offset_note = QLabel()
+        self.offset_note.setWordWrap(True)
         self.reference_spin = QSpinBox()
         self.reference_spin.setRange(0, 1000000)
         self.heel_combo = QComboBox()
@@ -191,24 +101,31 @@ class PoseVideoTabControl(QWidget):
         settings = QGroupBox('3D 分析設定')
         form = QFormLayout(settings)
         form.setRowWrapPolicy(QFormLayout.WrapAllRows)
+        form.addRow('可用校正', self.calibration_list)
         form.addRow('校正方式', self.calibration_combo)
         form.addRow('雙機校正檔', self.calibration_path)
         buttons = QHBoxLayout()
         buttons.addWidget(browse)
         buttons.addWidget(apply)
         form.addRow(buttons)
-        form.addRow('側面幀偏移', self.offset_spin)
+        form.addRow(self.environment_button)
+        offset = QHBoxLayout()
+        offset.addWidget(self.offset_spin, 1)
+        offset.addWidget(self.offset_auto)
+        form.addRow('側面幀偏移', offset)
+        form.addRow(self.offset_note)
         form.addRow('位移參考幀', self.reference_spin)
         form.addRow('參考腳跟', self.heel_combo)
         self.calibration_status = QLabel('載入同一次投球的正面 CF 與側面 CS；有結果直接回放，無結果自動分析並儲存。')
         self.calibration_status.setWordWrap(True)
         self.calibration_combo.currentIndexChanged.connect(self._calibration_method_changed)
         browse.clicked.connect(self._browse_calibration)
-        apply.clicked.connect(lambda: self._apply_selected_calibration(resume=True))
-        self.offset_spin.valueChanged.connect(self._invalidate_calibration)
+        apply.clicked.connect(self.apply_calibration)
+        self.offset_spin.valueChanged.connect(self._offset_entered)
+        self.offset_auto.clicked.connect(self._offset_mode_changed)
         self.reference_spin.valueChanged.connect(self._invalidate_calibration)
         self.heel_combo.currentIndexChanged.connect(self._pitch_hand_changed)
-        self.calibration_path.textEdited.connect(self._invalidate_calibration)
+        self.calibration_path.textEdited.connect(self._calibration_file_entered)
         events = QGroupBox('手動修正關鍵幀')
         event_layout = QVBoxLayout(events)
         hint = QLabel('移到正確畫面後，將目前幀設為：')
@@ -222,10 +139,15 @@ class PoseVideoTabControl(QWidget):
             row.addWidget(button)
             self.event_buttons.append(button)
         event_layout.addLayout(row)
-        align_video_layout(self.ui, settings, events, self.calibration_status)
+        align_video_layout(self.ui, settings, events, self.calibration_status, VIEWS)
+        for name, button in self.ui.view_buttons.items():
+            button.clicked.connect(lambda checked=False, view=name: self._show_view(view))
+        self.ui.view_buttons['oblique'].setChecked(True)
         self._analysis_dirty = False
         self._calibration_ready = False
-        self._manual_events = set()
+        self._measured_offset = None    # of the loaded pitch, also while another one is set by hand
+        self._show_offset(SideOffset(0, 'usual'))
+        self.offset_note.clear()        # no pitch yet
         self.frame_offset = 0
         self._analysis_running = False
         self._analysis_complete = False
@@ -234,20 +156,91 @@ class PoseVideoTabControl(QWidget):
         self._analysis_timer.timeout.connect(self._analyze_next_frame)
         self._set_analysis_running(False)
 
+    def _show_view(self, name):
+        if self.viewer3d is not None:
+            self.viewer3d.set_view(name)
+
+    def _show_offset(self, offset):
+        """How many frames this pitch's side video is off, and how that is known."""
+        self._offset = offset
+        if offset.source == 'measured':
+            self._measured_offset = offset
+        by_hand = offset.source == 'hand'
+        self.offset_spin.blockSignals(True)
+        self.offset_spin.setValue(offset.frames)
+        self.offset_spin.blockSignals(False)
+        self.offset_spin.setEnabled(by_hand)
+        self.offset_auto.setChecked(not by_hand)
+        self.offset_note.setText(offset.text(self.video_loader.video_fps))
+
+    def _find_offset(self, by_hand=True):
+        loader = self.video_loader
+        self._show_offset(side_offset_of_pitch(loader.folder_path, loader.video_name, loader.video_name_2,
+                                               loader.video_fps, self._context, by_hand))
+
+    def _offset_entered(self, frames):
+        self._show_offset(SideOffset(frames, 'hand'))
+        self._invalidate_calibration()
+
+    def _offset_mode_changed(self, automatic):
+        before = self._offset
+        if not automatic:
+            self._show_offset(before._replace(source='hand', exact=None))
+        elif self.video_loader.total_frames:
+            if self._measured_offset is not None:
+                self._show_offset(self._measured_offset)
+            else:
+                self._find_offset(by_hand=False)
+            if self._offset.frames != before.frames:
+                self._invalidate_calibration()
+
+    def _offset_from_scan(self):
+        """The offset measured on the skeletons just found, None when it is known or cannot be measured."""
+        if self._offset.source in ('hand', 'measured'):
+            return None
+        tracks = [joint_tracks(estimator.person_df.to_dict('records'), shift)
+                  for estimator, shift in ((self.pose_estimater, 0), (self.pose_estimater_2, self.frame_offset))]
+        return measured_offset(*tracks, self.video_loader.video_fps, self._offset)
+
     def _calibration_method_changed(self):
-        method = self.calibration_combo.currentData()
-        if method != 'legacy':
-            folder = self.video_loader.folder_path
+        self._set_choice(OWN)
+        self._forget_comparison()
+        self._fill_calibration_path()
+        self._invalidate_calibration()
+
+    def _usual_calibration(self):
+        """File of the chosen method: the recording's own, else its cameras' newest, else this hand's."""
+        method, folder = self.calibration_combo.currentData(), self.video_loader.folder_path
+        try:
             saved = recording_calibration(folder, method) if folder else None
-            self.calibration_path.setText(str(saved or calibration_path(self.pitch_hand, method)))
-        self.calibration_path.setEnabled(method != 'legacy')
+        except ValueError:
+            saved = None        # its copy in the pitch's folder was deleted
+        listed = next((item['path'] for item in self._calibrations if item['own'] and item['method'] == method), None)
+        return str(saved or listed or calibration_path(self.pitch_hand, method))
+
+    def _fill_calibration_path(self):
+        real_size = self.calibration_combo.currentData() != 'legacy'
+        if real_size:
+            self.calibration_path.setText(self._usual_calibration())
+        self.calibration_path.setEnabled(real_size)
+
+    def _calibration_file_entered(self):
+        self._set_choice(OWN)
+        self._forget_comparison()
         self._invalidate_calibration()
 
     def _pitch_hand_changed(self):
         hand = 'right' if self.heel_combo.currentData() == 25 else 'left'
+        if self._switch_hand(hand) and self._recording_hand is not None:
+            self._recording_hand = hand     # chosen for this pitch, whatever its files say
+
+    def _switch_hand(self, hand):
+        """Set the whole program to this hand; False while a recording blocks that."""
         handler = getattr(self, 'pitch_hand_handler', None)
-        if handler is None or handler(hand):
-            self.set_pitch_hand(hand)
+        if handler is not None and not handler(hand):
+            return False
+        self.set_pitch_hand(hand)
+        return True
 
     def set_pitch_hand(self, hand, force=False):
         self.heel_combo.blockSignals(True)
@@ -255,16 +248,25 @@ class PoseVideoTabControl(QWidget):
         self.heel_combo.blockSignals(False)
         if hand == self.pitch_hand and not force:
             return
+        # The usual file can be another one for the other hand's cameras. One that was picked, or
+        # found for this recording, stays: another tab may have changed the hand.
+        usual = (self.calibration_list.currentData() == OWN and self.calibration_combo.currentData() != 'legacy'
+                 and self.calibration_path.text() == self._usual_calibration())
         self.pitch_hand = hand
         for estimator in (self.pose_estimater, self.pose_estimater_2):
             estimator.setPitchHandId(10 if hand == 'right' else 9)
-        self._calibration_method_changed()
+        if usual:
+            self._fill_calibration_path()
+        self._invalidate_calibration()
 
     def _browse_calibration(self):
         path, _ = QFileDialog.getOpenFileName(self, '選擇棋盤 stereo.json', self.calibration_path.text(), 'JSON (*.json)')
         if path:
+            method = read_optional_json(path, {}).get('method')
+            if method in ('pnp', '8point'):
+                self._use_calibration(method, path)
             self.calibration_path.setText(path)
-            self._invalidate_calibration()
+            self._calibration_file_entered()
 
     def _invalidate_calibration(self, *args):
         self._set_analysis_running(False)
@@ -274,6 +276,7 @@ class PoseVideoTabControl(QWidget):
         if hasattr(self, '_play_timer'):
             self._play_timer.stop()
         self._calibration_ready = False
+        self._environment = None
         self._analysis_dirty = False
         self.pose_estimater.reset()
         self.pose_estimater_2.reset()
@@ -297,11 +300,16 @@ class PoseVideoTabControl(QWidget):
         if not self.video_loader.total_frames:
             self.calibration_status.setText('請先載入兩部影片。')
             return False
+        # Another tab may have set the program to the other hand since this pitch was loaded.
+        if self._recording_hand not in (None, self.pitch_hand) and not self._switch_hand(self._recording_hand):
+            self.calibration_status.setText('請先停止錄影，再分析不同手別的影片。')
+            return False
         self._invalidate_calibration()
         try:
             self._create_viewer()
             self.initGraph()
             self.loadProcessedData()
+            self._load_corrections()
             self.calibration_status.setText(self._calibration_description)
             self.calibration_status.setToolTip(self._calibration_description)
         except (ValueError, OSError, KeyError, TypeError) as exc:
@@ -315,9 +323,6 @@ class PoseVideoTabControl(QWidget):
     def _create_viewer(self):
         loader = self.video_loader
         method = self.calibration_combo.currentData()
-        self._sources = {name: {'path': str(Path(path).resolve()), 'size': Path(path).stat().st_size,
-                                'mtime_ns': Path(path).stat().st_mtime_ns}
-                         for name, path in zip((loader.video_name, loader.video_name_2), (loader.video_path, loader.video_path_2))}
         if method == 'legacy':
             self.applyCalibration(loader.folder_path)
             # coordinate_frame：2026-10-20 前的快取是正面相機座標，沒有這個欄位 → 比對不符，自動重算
@@ -328,6 +333,8 @@ class PoseVideoTabControl(QWidget):
             # CF 在前時由 viewer 內部對調輸入，不改內參與 F 的對應。
             viewer = Triangulate3DViewer(self.K_S, self.K_F, self.F,
                                          swap_inputs=loader.video_name.upper().startswith('CF'))
+            if np.isfinite(loader.video_fps) and loader.video_fps > 0:
+                viewer.fps = float(loader.video_fps)
             description = '舊版估算：固定倍率，距離與速度不具校正精度。'
         else:
             rig = load_rig(self.calibration_path.text())
@@ -362,7 +369,7 @@ class PoseVideoTabControl(QWidget):
                                        'video_name': loader.video_name, 'video_name_2': loader.video_name_2,
                                        'frame_number_space': 'playback_timeline',
                                        'second_source_frame': 'frame_number - frame_offset'}
-            description = f'{method}｜{fps_values[0]:g} fps｜後腳 3D 位移；無效關節不計值。校正尚需實尺驗證。'
+            description = f'{method}｜{fps_values[0]:g} fps｜後腳 3D 位移；無效關節不計值。'
             if rig.get('warnings'):
                 description += ' ' + '；'.join(map(str, rig['warnings']))
         # Share exactly the same reconstruction between the plot, labels and renderer.
@@ -375,7 +382,8 @@ class PoseVideoTabControl(QWidget):
         for old in old_viewers:
             old.timer.stop()
             old.canvas.close()
-        viewer.auto_save = False
+        viewer.wrist = self.pose_estimater.pitch_hand_id
+        viewer.view_name = next((name for name, button in self.ui.view_buttons.items() if button.isChecked()), 'oblique')
         self.viewer3d = viewer
         self.pose_analyzer.viewer3D = viewer
         self.pose_analyzer_2.viewer3D = viewer
@@ -391,7 +399,8 @@ class PoseVideoTabControl(QWidget):
         self.ui.BR_label_2.setText(('左' if self.pitch_hand == 'left' else '右') + '手腕速度:\n'
                                    + ('初始腳跟至手腕3D距離:' if metric else '出手點距離:'))
         self.ui.MER_label_2.setText(('手臂平面／軀幹角:' if metric else '肩外旋角度:') + '\n')
-        if method != 'legacy' and not self._valid_stereo_frame(self.reference_spin.value()):
+        if metric and not any(self._valid_stereo_frame(self.reference_spin.value() + step)
+                              for step in range(int(round(.1 * viewer.fps)) + 1)):
             self._calibration_description += ' 初始幀超出雙目同步範圍，後腳位移將無法計算；請調整初始幀。'
         self._calibration_ready = True
         self._analysis_dirty = False
@@ -401,14 +410,18 @@ class PoseVideoTabControl(QWidget):
         if self._analysis_running or not self._calibration_ready or not self.video_loader.total_frames:
             return
         frame = self.ui.frameSlider.value()
-        events = {name: getattr(self, name) for name in ('foot_contact_frame', 'max_shoulder_angle_frame', 'wrist_speed_frame')}
+        events = {name: getattr(self, name) for name, _, _ in KEYFRAMES}
         events[attr] = frame
         values = [value for value in events.values() if value is not None]
         if any(a >= b for a, b in zip(values, values[1:])):
-            self.calibration_status.setText('關鍵幀順序須為 FC < MER < BR，請先調整相鄰的標記。')
+            self._show_status('關鍵幀順序須為 FC < MER < BR，請先調整相鄰的標記。')
             return
         setattr(self, attr, frame)
-        self._manual_events.add(attr)
+        self._manual_events[attr] = frame
+        # It replaces the 2D tab's label as that is now, not as it was when this pitch was opened.
+        label = self._labelled_frames().get(attr)
+        self._label_frames = {name: at for name, at in {**self._label_frames, attr: label}.items() if at is not None}
+        self._lift_before_contact()
         if attr == 'max_shoulder_angle_frame':
             self.mer_locked = True
         elif attr == 'wrist_speed_frame':
@@ -424,8 +437,19 @@ class PoseVideoTabControl(QWidget):
         return (0 <= frame < len(loader.video_frames)
                 and 0 <= frame - self.frame_offset < len(loader.video_frames_2))
 
+    def _side_estimator(self):
+        return self.pose_estimater if self.video_loader.video_name.upper().startswith('CS') else self.pose_estimater_2
+
+    def _lift_before_contact(self):
+        """A foot contact set by hand can be earlier than the knee lift that was found."""
+        side, contact = self._side_estimator(), self.foot_contact_frame
+        if contact is not None and (self.preparation_frame is None or self.preparation_frame >= contact):
+            self.preparation_frame = knee_lift_peak(
+                side.person_df, self.video_loader.video_fps, 'right' if self.heel_combo.currentData() == 25 else 'left',
+                before_frame=contact, person_id=side.person_id)
+
     def _calibrated_phase_detection(self, frame):
-        side = self.pose_estimater if self.video_loader.video_name.upper().startswith('CS') else self.pose_estimater_2
+        side = self._side_estimator()
         if not hasattr(self, '_pitch_event_cache'):
             self._pitch_event_cache = PitchEventDetector()
         result = detect_pitch_events(side.person_df, self.video_loader.video_fps,
@@ -436,84 +460,135 @@ class PoseVideoTabControl(QWidget):
         self.preparation_frame, self.foot_contact_frame = result.preparation, result.fc
         self.max_shoulder_angle_frame, self.wrist_speed_frame = result.mer, result.br
         self.mer_locked, self.release_locked = result.mer_confirmed, result.br_confirmed
+        self._put_back_corrections()
         self._analysis_dirty = True
-        if previous != (result.fc, result.mer, result.br):
+        if previous != (self.foot_contact_frame, self.max_shoulder_angle_frame, self.wrist_speed_frame):
             self._render_keyframe_results()
 
+    def _saved_results(self):
+        """This pitch's saved 3D results, one per calibration method, newest first."""
+        return [data for _, _, data in results_3d(self.video_loader.folder_path, self.video_loader.video_name)]
+
+    def _load_corrections(self):
+        """Keyframes somebody set by hand stay, whatever else has to be analysed again.
+
+        A label made or moved in the 2D tab after a correction here replaces that correction.
+        """
+        labels = self._label_frames = self._labelled_frames()
+        newest = next(iter(self._saved_results()), None)
+        corrected, known = self._corrected_frames(newest) if newest else ({}, {})
+        order = [attr for attr, _, _ in KEYFRAMES]
+        self._manual_events = {
+            attr: frame for attr, frame in corrected.items()
+            if (attr not in labels or labels[attr] == known.get(attr))
+            and all((frame < label) if order.index(attr) < order.index(name) else (frame > label)
+                    for name, label in labels.items() if name != attr)}
+
+    def _labelled_frames(self):
+        """Keyframes labelled by hand in the 2D tab; they count the side video's own frames."""
+        loader = self.video_loader
+        index = 0 if str(loader.video_name).upper().startswith('CS') else 1
+        try:
+            labels = load_labels(loader.folder_path, (loader.video_name, loader.video_name_2)[index]) or {}
+        except (ValueError, OSError):
+            return {}
+        shift = self.frame_offset if index else 0
+        return {attr: labels[key] + shift for attr, _, key in KEYFRAMES
+                if labels.get(key) is not None and 0 <= labels[key] + shift < loader.total_frames}
+
+    def _corrected_frames(self, data):
+        """(keyframes corrected in this tab before, 2D labels known at that time), on today's timeline."""
+        meta, total = data['Analysis'], self.video_loader.total_frames
+        try:
+            sizes = [{name: source['size'] for name, source in sources.items()}
+                     for sources in (meta['sources'], self._sources)]
+            if sizes[0] != sizes[1] or meta['total_frames'] != total:
+                return {}, {}       # other videos under the same name
+            shift = self.frame_offset - int(meta['frame_offset'])
+            frames = {attr: data[field]['frame_number'] + shift for attr, field, _ in KEYFRAMES if attr in meta['manual_events']}
+            labels = {attr: frame + shift for attr, frame in meta.get('label_frames', {}).items()}
+        except (KeyError, TypeError, AttributeError, ValueError):
+            return {}, {}
+        return {attr: frame for attr, frame in frames.items() if 0 <= frame < total}, labels
+
+    def _put_back_corrections(self):
+        """Keyframes set by hand win; a found one on the wrong side of them is dropped."""
+        fixed = {**self._label_frames, **self._manual_events}
+        order = [attr for attr, _, _ in KEYFRAMES]
+        for attr in order:
+            found = getattr(self, attr)
+            if attr in fixed:
+                setattr(self, attr, fixed[attr])
+            elif found is not None and any((found >= frame) if order.index(attr) < order.index(name) else (found <= frame)
+                                           for name, frame in fixed.items()):
+                setattr(self, attr, None)
+        self.mer_locked = self.mer_locked or 'max_shoulder_angle_frame' in fixed
+        self.release_locked = self.release_locked or 'wrist_speed_frame' in fixed
+        if 'foot_contact_frame' in fixed:
+            self._lift_before_contact()
+
     def _restore_keyframe_results(self):
-        """Restore only results made with these cameras, calibration, hand and timeline."""
+        """Show the saved result if today's analysis of these videos would give the same.
+
+        Otherwise (other calibration, hand, offset, skeletons or labels, older rules) return
+        False: the videos are analysed again, from the saved skeletons where there are any
+        and with the keyframes somebody set by hand.
+        """
         folder = Path(self.video_loader.folder_path)
-        path = folder / f'{self._output_name}_keyframes.json'
         if not getattr(self, '_pose_cache_ready', False):
             return False
+        metric = getattr(self.viewer3d, 'metric', False)
         try:
-            data = read_optional_json(path, {})
+            data = read_optional_json(folder / f'{self._output_name}_keyframes.json', {})
             meta = data.get('Analysis', {})
             expected = {'frame_offset': self.frame_offset, 'video_name': self.video_loader.video_name,
                         'video_name_2': self.video_loader.video_name_2, 'method': self._active_method,
-                        'sources': self._sources, 'pose_inputs': self._pose_inputs}
-            if getattr(self.viewer3d, 'metric', False):
-                expected.update({k: self.viewer3d.provenance()[k] for k in
-                                 ('calibration_sha256', 'reference_frame', 'heel_halpe_index', 'fps')})
+                        'sources': self._sources, 'pose_inputs': self._pose_inputs,
+                        'pitch_hand': self.pitch_hand, 'event_detection': EVENT_METHOD, 'value_rules': VALUE_RULES}
+            if metric:
+                provenance = self.viewer3d.provenance()
+                expected.update({k: provenance[k] for k in ('calibration_sha256', 'reference_frame', 'heel_halpe_index', 'fps')})
             else:
                 expected['legacy_calibration'] = self._legacy_calibration
-            if not data or any(meta.get(k) != v for k, v in expected.items()):
-                return
-            # Keyframes found by older rules are looked for again, unless somebody corrected them.
-            if meta.get('event_detection') != EVENT_METHOD and not meta.get('manual_events'):
-                return False
-            # Results saved before the hand was recorded are taken as this hand's, as they always were.
-            if meta.get('pitch_hand', self.pitch_hand) != self.pitch_hand:
-                return False
-            if meta.get('total_frames') != self.video_loader.total_frames:
-                return False
-            if meta.get('scan_complete') is False:
-                return False
             analysis = read_optional_json(folder / f'{self._output_name}_analysis.json', {})
-            if any(analysis.get('Analysis', {}).get(k) != v for k, v in expected.items()):
-                return
-            events = [(data.get(field) or {}).get('frame_number')
-                      for field in ('foot_contact', 'max_shoulder_er', 'release')]
-            known = [frame for frame in events if frame is not None]
+            if any(saved.get(k) != v for saved in (meta, analysis.get('Analysis', {})) for k, v in expected.items()):
+                return False
+            if meta.get('total_frames') != self.video_loader.total_frames or not meta.get('scan_complete'):
+                return False
+            events = {attr: (data.get(field) or {}).get('frame_number') for attr, field, _ in KEYFRAMES}
+            known = [frame for frame in events.values() if frame is not None]
             if (any(type(frame) is not int or not 0 <= frame < self.video_loader.total_frames for frame in known)
                     or any(a >= b for a, b in zip(known, known[1:]))):
                 return False
+            if (meta.get('label_frames', {}) != self._label_frames or set(meta.get('manual_events', [])) != set(self._manual_events)
+                    or any(events[attr] != frame for attr, frame in self._manual_events.items())):
+                return False
             coordinates = read_optional_json(folder / f'{self._output_name}_3D.json', [])
-            if getattr(self.viewer3d, 'metric', False):
+            if metric:
                 if not isinstance(coordinates, dict) or coordinates.get('calibration_sha256') != meta['calibration_sha256']:
-                    return
+                    return False
                 rows = coordinates.get('frames', [])
                 self.viewer3d.quality = {int(r['frame_number']): r['quality'] for r in rows}
             else:
                 rows = coordinates
             self.viewer3d.all_3d_frames = {int(r['frame_number']): np.asarray(r['keypoints'], float) for r in rows}
-            if not getattr(self.viewer3d, 'metric', False):
-                self.viewer3d.update_ranges()
-            # Values saved by older rules are calculated again from the saved 3D joints, so the
-            # keyframes, also those corrected by hand, stay as they are.
-            outdated = values_outdated(meta, self.pitch_hand)
-            if outdated:
-                self.pose_analyzer.recalculate()
-            else:
-                self.pose_analyzer.restore(analysis.get('frames', []))
+            self.pose_analyzer.restore(analysis.get('frames', []))
             self.preparation_frame = (data.get('knee_up') or {}).get('frame_number')
-            for field, attr in [('foot_contact', 'foot_contact_frame'), ('max_shoulder_er', 'max_shoulder_angle_frame'), ('release', 'wrist_speed_frame')]:
-                setattr(self, attr, data.get(field, {}).get('frame_number'))
+            for attr, frame in events.items():
+                setattr(self, attr, frame)
+            self._fit_3d_view()
             self.mer_locked, self.release_locked = meta.get('mer_confirmed', False), meta.get('br_confirmed', False)
-            self._manual_events = set(meta.get('manual_events', []))
             self._phase_last_frame = max(meta.get('analyzed_frames', []), default=-1)
             self._analysis_frames = set(meta.get('scanned_frames', meta.get('analyzed_frames', [])))
             self._analysis_complete = True
-            self._analysis_dirty = outdated
+            self._analysis_dirty = False
             self._render_keyframe_results()
             self._update_phase_visualization()
-            if not outdated:
-                self.calibration_status.setText('已載入分析結果，可直接回放；需要更新時按「重新分析」。')
-            elif self._complete_video_analysis():
-                self.calibration_status.setText('已載入分析結果；3D 數值已用新的算法重新計算並儲存，關鍵幀不變。')
+            self.calibration_status.setText('已載入分析結果，可直接回放；需要更新時按「重新分析」。')
             return True
         except (ValueError, KeyError, TypeError, OSError, AttributeError) as exc:
-            self.calibration_status.setText(f'舊分析無法恢復，請重新分析：{exc}')
+            print(f'[3D] 舊分析無法恢復，重新分析：{exc}')
+            return False
 
     def _render_keyframe_results(self):
         for frame, kind, view, button, label in (
@@ -521,13 +596,13 @@ class PoseVideoTabControl(QWidget):
             (self.max_shoulder_angle_frame, 'max_shoulder_er', self.ui.merView, self.ui.maxER_ptn, self.ui.maxER_label),
             (self.wrist_speed_frame, 'release', self.ui.brView, self.ui.release_ptn, self.ui.release_label)):
             button.setEnabled(False)
-            label.setText('未找到')
+            label.setText(event_text(None))
             if frame is not None and 0 <= frame < (self.video_loader.total_frames or 0):
                 self._display_keyframe_with_text(frame, view, kind)
                 self._update_keyframe_label(frame, kind)
                 button.setEnabled(True)
                 confirmed = kind == 'foot_contact' or (self.mer_locked if kind == 'max_shoulder_er' else self.release_locked)
-                label.setText(f'第 {frame} 幀' + ('' if confirmed else '（候選）'))
+                label.setText(event_text(frame, '' if confirmed else '候選'))
 
     def _complete_video_analysis(self, manual=False):
         if not self._calibration_ready or not self._analysis_dirty:
@@ -538,9 +613,11 @@ class PoseVideoTabControl(QWidget):
                     'sources': self._sources,
                     'video_name': loader.video_name, 'video_name_2': loader.video_name_2,
                     'frame_offset': self.frame_offset, 'second_source_frame': 'frame_number - frame_offset',
+                    'offset_source': self._offset.source, 'offset_exact': self._offset.exact,
                     'fps': getattr(self.viewer3d, 'fps', loader.video_fps),
                     'analyzed_frames': sorted(self.pose_analyzer.processed_frames),
                     'total_frames': loader.total_frames, 'manual_events': sorted(self._manual_events),
+                    'label_frames': self._label_frames,
                     'scan_complete': self._analysis_complete, 'scanned_frames': sorted(self._analysis_frames),
                     'mer_confirmed': self.mer_locked, 'br_confirmed': self.release_locked,
                     'pitch_hand': self.pitch_hand, 'value_rules': VALUE_RULES}
@@ -571,7 +648,7 @@ class PoseVideoTabControl(QWidget):
             if result is None:
                 raise OSError('無法寫入關鍵幀 JSON')
         except (OSError, ValueError, TypeError) as exc:
-            self.calibration_status.setText(f'JSON 儲存失敗，請排除原因後按「重新分析」重試：{exc}')
+            self._show_status(f'JSON 儲存失敗，請排除原因後按「重新分析」重試：{exc}')
             return False
         self._analysis_dirty = False
         quality = ''
@@ -579,7 +656,8 @@ class PoseVideoTabControl(QWidget):
             accepted = sum(int(np.count_nonzero(q['valid'])) for q in self.viewer3d.quality.values())
             total = len(self.viewer3d.quality) * 26
             quality = f'通過重建品質的關節 {accepted}/{total}；'
-        self.calibration_status.setText(f'分析完成，JSON 已自動儲存；{quality}可回放或手動修正關鍵幀。')
+        hand = '左投' if self.pitch_hand == 'left' else '右投'
+        self._show_status(f'分析完成（{hand}），JSON 已自動儲存；{quality}可回放或手動修正關鍵幀。')
         self.calibration_status.setToolTip(str(Path(loader.folder_path) / f'{self._output_name}_keyframes.json'))
         return True
         
@@ -732,7 +810,6 @@ class PoseVideoTabControl(QWidget):
         self._pitch_event_cache = PitchEventDetector()
         self._analysis_preview_at = 0.0
         self._phase_last_frame = -1
-        self._manual_events = set()
         self._analysis_dirty = False
         self.ui.footContact_ptn.setDisabled(True)
         self.ui.maxER_ptn.setDisabled(True)
@@ -760,7 +837,6 @@ class PoseVideoTabControl(QWidget):
             self.ui.BR_label_3.setText(" ")
         self.mer_locked = False
         self.release_locked = False
-        # self._phase_visualization_done = False
         # self._last_phase_segments = None
         if hasattr(self, '_graph_updated_once'):
             delattr(self, '_graph_updated_once')
@@ -784,6 +860,11 @@ class PoseVideoTabControl(QWidget):
         self.ui.release_ptn.setDisabled(True)
 
         bind_keyframe_navigation(self)
+        self._keys = PageKeys(self, {
+            Qt.Key_Space: self.ui.playBtn.click,
+            Qt.Key_A: lambda: self.ui.frameSlider.setValue(self.ui.frameSlider.value() - 1),
+            Qt.Key_D: lambda: self.ui.frameSlider.setValue(self.ui.frameSlider.value() + 1),
+        })
         self.checkBox(False)
 
         self.ui.loadOriginalVideoBtn.clicked.connect(lambda: self.loadVideo())
@@ -801,7 +882,7 @@ class PoseVideoTabControl(QWidget):
         # self.ui.KptTable.cellActivated.connect(self.kpt_table.onCellClicked)
         self.ui.FrameView.mousePressEvent = self.mousePressEvent
         # self.ui.IdCorrectBtn.clicked.connect(self.correctId)
-        self.ui.startCodeBtn.clicked.connect(self.toggleDetect)
+        self.ui.startCodeBtn.clicked.connect(self.analyse_again)
         self.ui.selectCheckBox.stateChanged.connect(self.toggleSelect)
         self.ui.showSkeletonCheckBox.stateChanged.connect(self.toggleShowSkeleton)
         self.ui.selectKptCheckBox.stateChanged.connect(self.toggleKptSelect)
@@ -848,14 +929,6 @@ class PoseVideoTabControl(QWidget):
         if self.video_loader.video_name is not None:
             self.updateFrame(frame_num=self.ui.frameSlider.value())
 
-    def keyPressEvent(self, event):
-        if event.key() == ord('D') or event.key() == ord('d'):
-            self.ui.frameSlider.setValue(self.ui.frameSlider.value() + 1)
-        elif event.key() == ord('A') or event.key() == ord('a'):
-            self.ui.frameSlider.setValue(self.ui.frameSlider.value() - 1)
-        else:
-            super().keyPressEvent(event)
-
     def setupComponents(self): 
         self.person_selector = PersonSelector()
         self.person_selector_2 = PersonSelector()
@@ -868,7 +941,8 @@ class PoseVideoTabControl(QWidget):
         self.image_drawer = ImageDrawer(self.pose_estimater, self.pose_analyzer)
         self.image_drawer_2 = ImageDrawer(self.pose_estimater_2, self.pose_analyzer_2)
         self.video_loader = VideoLoader(self.image_drawer, self.image_drawer_2)
-        self.spin_direction_widget = SpinDirectionWidget()
+        self.rapsodo_picture = RapsodoPicture(self.ui.RoiLabel)
+        self.spin_direction_widget = SpinDirectionWidget(show_title=False)
         spin_layout = QVBoxLayout(self.ui.spinDirectionWidget_2)
         spin_layout.setContentsMargins(0, 0, 0, 0)
         spin_layout.addWidget(self.spin_direction_widget)
@@ -940,27 +1014,19 @@ class PoseVideoTabControl(QWidget):
                 or first.stem[2:] != second.stem[2:]):
             QMessageBox.warning(self, '影片配對不符', '請選擇同一資料夾、同一次投球的 CF 正面與 CS 側面原始影片。')
             return
+        self._forget_comparison()
         self.reset()
         self.is_processed = False  # Auto-detected from the saved analysis after loading.
         self._calibration_ready = False
         self.ui.loadOriginalVideoBtn.setEnabled(False)
         self.ui.startCodeBtn.setEnabled(False)
+        self.calibration_status.setText('影片讀取中…')
         self.video_loader.loadVideo(str(by_camera['CF']), str(by_camera['CS']))
         self.keyframe_logger = SimpleKeyframeLogger(self.video_loader.folder_path)
 
-        # 2D 分頁把球離手資料存成 CF_..._BRandRapsodo.json：先找 CF、再找 CS，都沒有就略過
-        video_names = sorted([self.video_loader.video_name, self.video_loader.video_name_2],
-                             key=lambda name: not os.path.basename(str(name)).startswith("CF_"))
-        rapsodo_json_path = None
-        for name in video_names:
-            candidate = os.path.join(self.video_loader.folder_path, f"{os.path.splitext(os.path.basename(str(name)))[0]}_BRandRapsodo.json")
-            if os.path.exists(candidate):
-                rapsodo_json_path = candidate
-                break
-        if rapsodo_json_path:
-            self.display_roi_from_json(rapsodo_json_path, self.ui.RoiLabel, self.ui.RoiLabel_2, self.ui.RapsodoDataLabel_2, self.spin_direction_widget)
-        else:
-            print("[3D] 此錄影沒有 BRandRapsodo.json，略過球離手畫面顯示")
+        # What the 2D page saved from the Rapsodo with this pitch; the box is empty without it.
+        show_saved_rapsodo(rapsodo_data(event_files(first.parent, by_camera['CF'].stem, by_camera['CS'].stem)),
+                           self.rapsodo_picture, self.ui.RapsodoDataLabel_2, self.spin_direction_widget)
 
         self._calibration_ready = False
         self.checkVideoLoad()
@@ -974,7 +1040,7 @@ class PoseVideoTabControl(QWidget):
         else:
             context = read_recording_context(folder_path) if folder_path else None
             if context:
-                raise ValueError('此錄影沒有 F 矩陣快照；請選用錄影時保存的 PnP／8Points 校正，或明確選擇相符的外參檔。')
+                raise ValueError('這一球錄影時沒有外參校正。請到校正中心完成外參後按「套用設定」，或在「可用校正」選一份。')
             profile = get_profile(self.pitch_hand)
             calibrated = load_profile_legacy(self.pitch_hand) if profile else None
             if calibrated is not None:
@@ -989,6 +1055,29 @@ class PoseVideoTabControl(QWidget):
         for analyzer in (self.pose_analyzer, self.pose_analyzer_2):
             analyzer.viewer3D.K_L, analyzer.viewer3D.K_R, analyzer.viewer3D.F = self.K_S, self.K_F, self.F
 
+    def _saved_poses(self, folder, name, names):
+        """(rows, timeline metadata) of one camera's saved skeletons.
+
+        The 2D page leaves out frames between keyframes. This page fills them in and saves
+        every frame, whatever the calibration method; that file is used until the videos
+        or the 2D skeletons it started from change.
+        """
+        own = [folder / f'{name}_{method}_poses.json' for method in ('pnp', '8point', 'legacy')]
+        for path in sorted((path for path in own if path.is_file()), key=lambda path: path.stat().st_mtime, reverse=True):
+            try:
+                saved = read_optional_json(path, {})
+                metadata = saved.get('Analysis', {})
+                if (saved.get('records') and metadata.get('sources') == self._sources
+                        and metadata.get('pose_inputs') == self._pose_inputs):
+                    return saved['records'], metadata
+            except (ValueError, OSError, AttributeError):
+                continue
+        try:
+            rows = read_optional_json(folder / f'{name}.json', [])
+        except (ValueError, OSError):
+            rows = []
+        return rows if isinstance(rows, list) else [], pose_timeline(folder, [name, *names])
+
     def loadProcessedData(self):
         loader = self.video_loader
         folder = Path(loader.folder_path)
@@ -997,19 +1086,8 @@ class PoseVideoTabControl(QWidget):
         self._pose_cache_ready = True
         for index, (name, estimator) in enumerate(zip(names, (self.pose_estimater, self.pose_estimater_2))):
             estimator.reset()
-            metadata = pose_timeline(folder, [name, *names])
-            try:
-                rows = read_optional_json(folder / f'{name}.json', [])
-            except (ValueError, OSError):
-                rows = []
-            # Canonical 2D observations take precedence over older method caches.
-            if not isinstance(rows, list) or not rows:
-                try:
-                    saved = read_optional_json(folder / f'{name}_{self.calibration_combo.currentData()}_poses.json', {})
-                except (ValueError, OSError):
-                    saved = {}
-                if (isinstance(saved, dict) and saved.get('Analysis', {}).get('sources') == self._sources):
-                    rows, metadata = saved.get('records', []), saved.get('Analysis', {})
+            estimator.frame_rate = loader.video_fps     # the smoothing of new skeletons counts in seconds
+            rows, metadata = self._saved_poses(folder, name, names)
             df = remap_pose_rows(rows, metadata, name, self.frame_offset if index else 0,
                                  len(loader.video_frames_2 if index else loader.video_frames), loader.total_frames)
             if df.empty:
@@ -1028,30 +1106,27 @@ class PoseVideoTabControl(QWidget):
             QTimer.singleShot(100, self.checkVideoLoad)  # 每100ms 檢查一次
             return
         # 影片讀取完成後更新 UI 元素
-        if not self.video_loader.total_frames:
-            self.ui.loadOriginalVideoBtn.setEnabled(True)
-            return
         self.ui.loadOriginalVideoBtn.setEnabled(True)
-        self.updateVideoInfo()
+        if self.video_loader.total_frames:
+            self.updateVideoInfo()
+        else:
+            self.calibration_status.setText('影片無法讀取。')
 
     def updateVideoInfo(self):
         """更新與影片相關的資訊顯示在 UI 上。"""
-        context = read_recording_context(self.video_loader.folder_path)
-        if context:
-            handler = getattr(self, 'pitch_hand_handler', None)
-            if handler is not None and not handler(context['pitch_hand']):
-                self.calibration_status.setText('請先停止錄影再載入不同手別的影片。')
-                return
-            self.set_pitch_hand(context['pitch_hand'])
-            method = self.calibration_combo.currentData()
-            if method == 'legacy' and method not in context.get('calibrations', {}):
-                method = next((m for m in ('pnp', '8point') if m in context.get('calibrations', {})), method)
-                self.calibration_combo.setCurrentIndex(self.calibration_combo.findData(method))
-            saved = recording_calibration(self.video_loader.folder_path, method)
-            if saved and method != 'legacy':
-                self.calibration_path.setText(str(saved))
+        loader = self.video_loader
+        self._context = read_recording_context(loader.folder_path)
+        self._sources = {name: {'path': str(Path(path).resolve()), 'size': Path(path).stat().st_size,
+                                'mtime_ns': Path(path).stat().st_mtime_ns}
+                         for name, path in ((loader.video_name, loader.video_path), (loader.video_name_2, loader.video_path_2))}
+        self._recording_hand = self._find_recording_hand()
+        if self._recording_hand is not None and not self._switch_hand(self._recording_hand):
+            self.calibration_status.setText('請先停止錄影再載入不同手別的影片。')
+            return
         self.reset()
         self._calibration_ready = False
+        self._measured_offset = None
+        self._find_offset()
         self.frame_offset = self.offset_spin.value()
         self.video_loader.frame_offset = self.frame_offset
         self.initFrameSlider()
@@ -1063,21 +1138,36 @@ class PoseVideoTabControl(QWidget):
         video_size = self.video_loader.video_size
         self.ui.ResolutionLabel.setText(f"(0,0) - {video_size[0]} x {video_size[1]}")
         self.ui.startCodeBtn.setEnabled(True)
-        # 設置幀偏移（補償相機延遲）并同步到 3D 查看器
         self.ui.videoNameLabel.setToolTip(self.video_loader.video_path)
         self.ui.videoNameLabel_3.setToolTip(self.video_loader.video_path_2)
         self.ui.showSkeletonCheckBox.blockSignals(True)
         self.ui.showSkeletonCheckBox.setChecked(True)
         self.ui.showSkeletonCheckBox.blockSignals(False)
-        if self._apply_selected_calibration():
-            self._resume_loaded_video()
+        self.choose_calibration()
+
+    def _find_recording_hand(self):
+        """The hand that threw this pitch as its files say it; None when they do not."""
+        folder, names = self.video_loader.folder_path, camera_names(self.video_loader.video_name)
+        return recorded_hand(folder, event_files(folder, *names), self._context, results_3d(folder, names[0]))
+
+    def _start_replay(self):
+        """Replay the saved result of the calibration now filled in, or analyse the pitch with it."""
+        if not self._apply_selected_calibration():
+            self._show_without_calibration()
+        elif self._afresh:
+            self._analyse_afresh()
         else:
-            # Saved 2D skeletons remain viewable if metric calibration is unavailable.
-            try:
-                self.loadProcessedData()
-            except (ValueError, OSError, KeyError, TypeError):
-                pass
-            self.toggleShowSkeleton(2)
+            self._resume_loaded_video()
+
+    def _show_without_calibration(self, reason=''):
+        """No 3D values without a fitting calibration; both videos and saved skeletons stay viewable."""
+        if reason:
+            self.calibration_status.setText(reason)
+        try:
+            self.loadProcessedData()
+        except (ValueError, OSError, KeyError, TypeError):
+            pass
+        self.toggleShowSkeleton(2)
 
     def showImage(self, image: np.ndarray, scene: QGraphicsScene, GraphicsView: QGraphicsView,
                   draw_marker: bool = True, defer_refit: bool = True, process_events: bool = False):
@@ -1103,42 +1193,6 @@ class PoseVideoTabControl(QWidget):
         if defer_refit:
             QTimer.singleShot(0, lambda view=GraphicsView: self._fit_view_no_crop(view))
 
-    def display_roi_from_json(self, json_path, label_widget: QLabel, label_widget_2: QLabel, text_label: QLabel = None, direction_widget: SpinDirectionWidget = None):
-        # 1. 讀取 JSON 檔案
-        with open(json_path, 'r', encoding='utf-8') as f:
-            data = json.load(f)
-        
-        # 2. 取得 Base64 字串 (假設我們要看 roi_frame_1)
-        base64_str = data.get("roi_frame_1")
-        base64_str_2 = data.get("roi_frame_2")
-        if not base64_str or not base64_str_2:
-            print("找不到影像數據")
-            return
-
-        # 3. 將 Base64 解碼回二進位 Bytes
-        img_bytes = base64.b64decode(base64_str)
-        img_bytes_2 = base64.b64decode(base64_str_2)
-
-        # 4. 使用 QImage 直接讀取 Bytes
-        # QImage.fromData 會自動偵測格式 (你在 export 時用的是 .png)
-        q_img = QImage.fromData(img_bytes)
-        q_img_2 = QImage.fromData(img_bytes_2)
-        
-        # 5. 轉換為 Pixmap 並顯示在 Label 上
-        pixmap = QPixmap.fromImage(q_img)
-        label_widget.setPixmap(pixmap)
-        label_widget.setScaledContents(True) # 讓圖片自動適應 Label 大小
-
-        pixmap_2 = QPixmap.fromImage(q_img_2)
-        label_widget_2.setPixmap(pixmap_2)
-        label_widget_2.setScaledContents(True) # 讓圖片自動適應 Label 大小
-
-        metrics = data.get("metrics", {})
-        if text_label:
-            text_label.setText(f"球速:{metrics.get('velocity_mph', 'N/A'):.1f} kph\n轉速:{metrics.get('total_spin_rpm', 'N/A')} rpm")
-            if direction_widget:
-                direction_widget.setDirection(metrics.get('spin_direction', 'N/A'))
-
     def _display_keyframe_with_text(self, frame_num, view_widget, keyframe_type, frame_data=None):
         if frame_num is None or not 0 <= frame_num < (self.video_loader.total_frames or 0):
             return
@@ -1146,6 +1200,7 @@ class PoseVideoTabControl(QWidget):
         if image is None:
             return
         drawed_img = image.copy()
+        self.image_drawer.release_seen = self.release_locked
         try:
             drawed_img = self.image_drawer.drawAngleInfo(image.copy(), frame_num,
                 keyframe_type=keyframe_type, start_frame=self.preparation_frame or 0)
@@ -1180,8 +1235,9 @@ class PoseVideoTabControl(QWidget):
             self.ui.MER_label_3.setText(formatted(angle) + '\n')
             self.ui.MER_label_unit.setText('°\n')
         elif keyframe_type == 'release':
-            speed = value('wrist_speed')
-            distance = self.image_drawer._calculate_extension_distance(frame_num)
+            # A hand out of sight has no position to measure (candidate frame).
+            speed = value('wrist_speed') if self.release_locked else None
+            distance = self.image_drawer._calculate_extension_distance(frame_num) if self.release_locked else None
             self.image_drawer.keyframe_wrist_speed = speed
             self.image_drawer.keyframe_extension_distance = distance
             self.ui.BR_label_3.setText(formatted(speed) + '\n' + formatted(distance, 100))
@@ -1189,42 +1245,16 @@ class PoseVideoTabControl(QWidget):
 
     def _update_phase_visualization(self):
         """更新階段視覺化（輔助線和顏色區段）"""
-        if None in [self.preparation_frame, self.foot_contact_frame, 
-                   self.max_shoulder_angle_frame, self.wrist_speed_frame]:
-            return
-        # if self._phase_visualization_done:
-        #     return
-        
-        # 繪製輔助線
-        # self.graph_plotter.draw_vertical_lines(
-        #     x1=self.foot_contact_frame,
-        #     x2=self.max_shoulder_angle_frame,
-        #     x3=self.wrist_speed_frame,
-        #     width=1
-        # )
-        
-        # 設置顏色區段
-        segments = [
-            (self.preparation_frame, self.foot_contact_frame, QColor("#1C7CDB")),
-            (self.foot_contact_frame, self.max_shoulder_angle_frame, QColor("#C90E0E")),
-            (self.max_shoulder_angle_frame, self.wrist_speed_frame, QColor("#F2A900")),
-            (self.wrist_speed_frame, self.wrist_speed_frame + 7, QColor("#00AC2D"))
-        ]
-
-        # segments_key = tuple((int(s), int(e), c.name()) for s, e, c in segments)
-        # if self._last_phase_segments != segments_key:
-        #     self._last_phase_segments = segments_key
-        
-        # 更新 Slider 顏色覆蓋層
+        fps = getattr(self.viewer3d, 'fps', None) or self.video_loader.video_fps
+        segments = phase_segments(self.preparation_frame, self.foot_contact_frame, self.max_shoulder_angle_frame,
+                                  self.wrist_speed_frame, fps)
         if self.overlay is None:
-            self.overlay = SliderColorOverlay(self.ui.frameSlider, segments, segment_half_thickness=9,
-                                              fps=getattr(self.viewer3d, 'fps', self.video_loader.video_fps))
+            self.overlay = SliderColorOverlay(self.ui.frameSlider, segments, fps=fps)
         else:
             self.overlay.updateSegments(segments)
-        
+
         # 更新圖表的動作階段
-        self.graph_plotter.set_motion_phases(segments)
-        # self._phase_visualization_done = True
+        self.graph_plotter.set_motion_phases([segment[:3] for segment in segments])
 
     def showGraph(self, container_widget: QWidget):
         layout = container_widget.layout()
@@ -1303,22 +1333,22 @@ class PoseVideoTabControl(QWidget):
         self.ui.frameNumLabel.setText(f'{frame}/{self.video_loader.total_frames - 1}')
         self.updateFrame(frame)
 
+    def _seen_release(self):
+        """The release frame when the hand was in sight there, else None."""
+        return self.wrist_speed_frame if self.release_locked else None
+
     def _updateFrame(self, frame, frame_2, frame_num: int):
         """內部更新幀顯示，直接使用已獲取的圖像數據"""
         if self.viewer3d is not None:
-            self.viewer3d.set_release_point(self.wrist_speed_frame, self.pose_estimater.pitch_hand_id,
+            self.viewer3d.set_release_point(self._seen_release(), self.pose_estimater.pitch_hand_id,
                                             self.show_br_points)
-            self.viewer3d.set_frame(frame_num)  # Clear the skeleton when this frame has no valid reconstruction.
-            if not getattr(self.viewer3d, 'metric', False) and frame_num not in self.viewer3d.all_3d_frames:
-                for visual in (self.viewer3d.head_lines, self.viewer3d.left_lines,
-                               self.viewer3d.right_lines, self.viewer3d.trunk_lines):
-                    visual.set_data(pos=np.empty((0, 3)), connect='segments')
+            self.viewer3d.set_frame(frame_num)
         drawed_img = self.image_drawer.drawInfo(frame, frame_num, self.pose_estimater.kpt_buffer)
         drawed_img_2 = self.image_drawer_2.drawInfo(frame_2, frame_num, self.pose_estimater_2.kpt_buffer)
         
         if self.show_br_points:
-            drawed_img = draw_release_points(drawed_img, [release_point(self.pose_estimater, self.wrist_speed_frame)])
-            drawed_img_2 = draw_release_points(drawed_img_2, [release_point(self.pose_estimater_2, self.wrist_speed_frame)])
+            drawed_img = draw_release_points(drawed_img, [release_point(self.pose_estimater, self._seen_release())])
+            drawed_img_2 = draw_release_points(drawed_img_2, [release_point(self.pose_estimater_2, self._seen_release())])
         
         self.showImage(drawed_img, self.view_scene, self.ui.FrameView)
         self.showImage(drawed_img_2, self.curve_scene, self.ui.FrameView_2)
@@ -1343,6 +1373,31 @@ class PoseVideoTabControl(QWidget):
         
         for element in elements:
             element.setVisible(visible)
+
+    def analyse_again(self):
+        """「重新分析」: the rules decide anew; only keyframes labelled in the 2D tab stay."""
+        loader = self.video_loader
+        if self._analysis_running or not loader.total_frames or loader.is_loading:
+            return
+        if self._comparing:
+            self.calibration_status.setText('正在比對相機位置，完成後再按「重新分析」。')
+            return
+        if not self._calibration_ready:
+            if self.calibration_list.currentData() == AUTOMATIC and self._automatic is None:
+                self.choose_calibration(again=True, afresh=True)    # not found yet: what is filled in is another one
+                return
+            if not self._apply_selected_calibration():
+                return
+        self._analyse_afresh()
+
+    def _analyse_afresh(self):
+        # The 2D tab may have saved other skeletons or labels since this pitch was opened here.
+        loader = self.video_loader
+        if pose_input_signature(Path(loader.folder_path), (loader.video_name, loader.video_name_2)) != self._pose_inputs:
+            self.loadProcessedData()
+        self._label_frames = self._labelled_frames()
+        self._manual_events = {}
+        self.toggleDetect()
 
     def toggleDetect(self):
         """Recompute the full timeline using cached 2D poses where available."""
@@ -1386,10 +1441,24 @@ class PoseVideoTabControl(QWidget):
         self.toggleShowSkeleton(2)
         if self._restore_keyframe_results():
             self.is_processed = True
+            self._check_calibration()
             self.updateFrame(0)
             self.playBtnClicked()
         else:
             self.toggleDetect()
+
+    def _fit_3d_view(self):
+        """The 3D view shows the pitch, not the walk before and after it."""
+        first, last = self.preparation_frame, self.wrist_speed_frame
+        if last is not None:
+            seconds = lambda number: int(number * self.viewer3d.fps)
+            first, last = last - seconds(1.5) if first is None else first, last + seconds(.3)
+        self.viewer3d.fit_view(first, last)
+
+    def _check_calibration(self):
+        """A real-size calibration is only as good as its cameras are still in place."""
+        if getattr(self.viewer3d, 'metric', False):
+            self.start_environment_check()
 
     def _analyze_video_frame(self, frame_num):
         loader = self.video_loader
@@ -1433,7 +1502,17 @@ class PoseVideoTabControl(QWidget):
                 self._set_analysis_running(False)
                 self._analysis_complete = True
                 self.is_processed = True
-                self._complete_video_analysis()
+                self.pose_analyzer.recalculate()    # speeds also use the frames after each frame
+                self._fit_3d_view()
+                offset = self._offset_from_scan()
+                if offset is not None and offset.frames == self.frame_offset:
+                    self._show_offset(offset)
+                if self._complete_video_analysis() and offset is not None and offset.frames != self.frame_offset:
+                    # Now it is known how far the videos are apart: once more, from the saved skeletons.
+                    self._show_offset(offset)
+                    self._apply_selected_calibration(resume=True)
+                    return
+                self._check_calibration()
                 self.ui.frameSlider.setValue(0)
                 self.playBtnClicked()
         except Exception as exc:
@@ -1504,28 +1583,6 @@ class PoseVideoTabControl(QWidget):
         self.graph_plotter.setPlotVisibility(name, enabled)
         self.graph_plotter.updateGraph(self.ui.frameSlider.value())
 
-    def setFrameOffset(self, offset: int):
-        """
-        設置幀偏移以同步兩個視頻
-        
-        Args:
-            offset: 幀偏移值
-                   負值表示 video_path_2 延遲（需要向前讀取視頻_2 的幀）
-                   正值表示 video_path 延遲（需要向前讀取視頻_1 的幀）
-                   
-        例如：如果 video_path 比 video_path_2 快 2 幀，設置 offset=-2
-        """
-        if hasattr(self, 'offset_spin') and self.offset_spin.value() != offset:
-            self.offset_spin.setValue(offset)
-            return
-        self.frame_offset = offset
-        self.video_loader.frame_offset = offset
-
-        # 更新當前幀顯示
-        current_frame = self.ui.frameSlider.value()
-        self.updateFrame(current_frame)
-        print(f"✓ 幀偏移已設置為: {offset} (負值: video_path_2 延遲，正值: video_path 延遲)")
-
     def toggleZoomIn(self, checked:bool):
         """
         當 zoomInButton 被選中時放大，取消選中時顯示原本的範圍。
@@ -1549,7 +1606,7 @@ class PoseVideoTabControl(QWidget):
     def toggleShowBRPoints(self, state: int):
         self.show_br_points = (state == 2)
         if self.viewer3d is not None:
-            self.viewer3d.set_release_point(self.wrist_speed_frame, self.pose_estimater.pitch_hand_id,
+            self.viewer3d.set_release_point(self._seen_release(), self.pose_estimater.pitch_hand_id,
                                             self.show_br_points)
         if self.video_loader.total_frames:
             self.updateFrame(self.ui.frameSlider.value())

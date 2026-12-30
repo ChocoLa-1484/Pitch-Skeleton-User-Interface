@@ -10,7 +10,7 @@
     ├─ center_venue.json            校正中心上次選的場地
     └─ <場地代碼>/
     ├─ pitch_camera_profiles.json   左右投的 CF／CS 實體序號與外參檔（pitch_profiles）
-    ├─ chessboard|wood_frame|two_rods/<日期>_CF<序號>_CS<序號>/   外參（校正中心指定日期與序號）
+    ├─ chessboard|wood_frame|two_rods/<日期>_CF<序號>_CS<序號>/   外參（校正中心指定日期與序號；同一天再做是 …_2、_3）
     ├─ camera_roles.json            哪台是正面、哪台是側面（校正精靈產生）
     ├─ sessions/<日期_時分秒>_<方法>_SN<正面>_SN<側面>/   每次校正的照片與紀錄（new_session_dir）
     ├─ photos/<日期_時分>/cf_<序號>、cs_<序號>/    「相機設定」分頁拍的照片
@@ -181,11 +181,47 @@ def session_serials():
     return tuple(os.environ.get(name, "").strip() or None for name in (ENV_FRONT, ENV_SIDE))
 
 
-def dated_output_dir(kind):
-    """外參等產出的資料夾：<場地>/<kind>/<日期>[_CF<序號>][_CS<序號>]。"""
-    front, side = session_serials()
-    label = session_date() + (f"_CF{front}" if front else "") + (f"_CS{side}" if side else "")
-    return os.path.join(CALIB_DIR, kind, label)
+def dated_output_dir(kind, front=None, side=None, date=None, source=None):
+    """外參等產出的資料夾：<場地>/<kind>/<日期>[_CF<序號>][_CS<序號>]，同一天再做一次時加 _2、_3…。
+
+    沒給序號、日期時用校正中心指定的（日期沒指定就是今天）；主程式依資料夾名稱裡的序號找校正檔。
+    ``source`` 見 unused_output_dir。"""
+    chosen = session_serials()
+    front, side = front or chosen[0], side or chosen[1]
+    label = (_valid_date(date) or session_date()) + (f"_CF{front}" if front else "") + (f"_CS{side}" if side else "")
+    return unused_output_dir(os.path.join(CALIB_DIR, kind, label), source)
+
+
+def unused_output_dir(folder, source=None):
+    """``folder``；裡面已經有別次的校正時是 <folder>_2、_3…。
+
+    相機一天可能移動好幾次。蓋掉前一次的外參與參考畫面，先前錄的球就會對到錯的校正。
+    ``source`` 是這次的工作階段或照片資料夾：同一批照片重算，仍用原來的資料夾。"""
+    number = 1
+    while True:
+        found = f"{folder}_{number}" if number > 1 else str(folder)
+        if all(source and made_from and _same_place(made_from, source) for made_from in _calibration_sources(found)):
+            return found
+        number += 1
+
+
+def _same_place(first, second):
+    return os.path.normcase(os.path.abspath(str(first))) == os.path.normcase(os.path.abspath(str(second)))
+
+
+def _calibration_sources(folder):
+    """資料夾裡每份外參是用哪個工作階段或照片資料夾算的；沒有記錄或讀不到的是空字串。"""
+    sources = []
+    for name in ("stereo.json", os.path.join("pnp", "stereo.json"), os.path.join("8point", "stereo.json")):
+        path = os.path.join(folder, name)
+        if os.path.exists(path):
+            try:
+                rig = read_json(path)
+            except (ValueError, OSError):
+                rig = None
+            rig = rig if isinstance(rig, dict) else {}
+            sources.append(rig.get("source_session") or rig.get("source_images") or "")
+    return sources
 
 
 def read_json(path):
@@ -352,6 +388,17 @@ def load_intrinsics():
     for _, folder in reversed(_intrinsic_dirs()):   # 舊資料先放，場地的覆蓋上去
         merged.update({sn: entry for _, sn, _, _, entry in _all_intrinsic_records(folder)})
     return merged
+
+
+def roles_from_intrinsics(entries, hand=None):
+    """(正面, 側面) 序號：依內參條目自己記的位置（CF／CS）；沒記、不齊或不只一組時回傳 None。
+    只當預設選項用：場地與左右投相機的設定、camera_roles.json 都比它優先。"""
+    found = {view: {str(entry.get("serial_number") or key) for key, entry in entries.items()
+                    if str(entry.get("view") or "").upper() == view
+                    and (hand is None or entry.get("pitch_hand") in (None, hand))} for view in VIEWS}
+    if all(len(serials) == 1 for serials in found.values()) and found["CF"] != found["CS"]:
+        return found["CF"].pop(), found["CS"].pop()
+    return None
 
 
 def find_intrinsic(sn, hand=None, view=None):

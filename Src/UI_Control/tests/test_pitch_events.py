@@ -78,14 +78,25 @@ def pose_table(p, hand='right'):
 ARM, GLOVE_ARM, LEAD_FOOT = [8, 10], [7, 9], [15, 20, 22, 24]
 
 
+class KneeLiftTests(unittest.TestCase):
+    def test_without_a_foot_contact_the_knee_lift_is_before_the_lay_back(self):
+        p = delivery()
+        p[60:, [15, 20, 22, 24], 0] += 3. * np.arange(90)[:, None]   # the lead foot slides on
+        p[102:104, 13, 1] = 300.                    # and its knee looks higher than at the lift just before release
+        for hand in ('right', 'left'):
+            events = detect_pitch_events(pose_table(p, hand), 180, hand)
+            self.assertEqual((events.preparation, events.fc, events.mer, events.br), (10, None, 100, 105))
+
+
 class ThrowingArmTests(unittest.TestCase):
     """The side camera sees a left-hander's back, where the head hides the arm around lay-back."""
 
-    def check(self, p, fc=60, mer=100, br=105, sure=True):
+    def check(self, p, fc=60, mer=100, br=105, sure=True, seen=True, rows=slice(None)):
         for hand in ('right', 'left'):
             with self.subTest(hand=hand):
-                event = detect_pitch_events(pose_table(p, hand), 180., hand)
-                self.assertEqual((event.mer, event.br, event.mer_confirmed), (mer, br, sure))
+                table = pose_table(p, hand).iloc[rows]  # one row per frame
+                event = detect_pitch_events(table, 180., hand)
+                self.assertEqual((event.mer, event.br, event.mer_confirmed, event.br_confirmed), (mer, br, sure, seen))
                 self.assertAlmostEqual(event.fc, fc, delta=2)
 
     def test_arm_in_sight(self):
@@ -102,12 +113,35 @@ class ThrowingArmTests(unittest.TestCase):
     def test_arm_comes_out_from_behind_the_head_after_release(self):
         p = delivery()
         p[94:108, ARM, 2] = .3
-        self.check(p, mer=93, sure=False)
+        self.check(p, mer=93, sure=False, seen=False)
 
     def test_lay_back_was_never_seen(self):
         p = delivery()
         p[76:108, ARM, 2] = .3
-        self.check(p, mer=98, sure=False)  # the usual 40 ms before release
+        self.check(p, mer=98, sure=False, seen=False)  # the usual 40 ms before release
+
+    def test_frames_without_a_person_count_as_hidden(self):
+        # They have no row at all, so counting rows would see a complete swing.
+        self.check(delivery(), mer=97, sure=False, seen=False, rows=[*range(98), *range(108, 150)])
+        # The coarse scan leaves out two of three frames everywhere; that hides nothing.
+        for hand in ('right', 'left'):
+            event = detect_pitch_events(pose_table(delivery(), hand).iloc[::3], 180., hand)
+            self.assertEqual((event.mer, event.br, event.mer_confirmed, event.br_confirmed), (99, 105, True, True))
+
+    def test_arm_blurred_until_it_is_below_the_shoulder(self):
+        # At 70 fps the hand is often found again only after it has swung past the shoulder.
+        p = delivery()
+        p[101:115, ARM, 2] = .3
+        self.check(p, br=107, sure=False, seen=False)
+
+    def test_foot_that_was_not_found_does_not_turn_the_throw_round(self):
+        # Throwing from a stand: the hips stay, so the feet tell the direction to the plate.
+        p = delivery()
+        p[:, [11, 12], 0] = 2.6 * 200
+        self.check(p)
+        p[95:115, 16, 0] += 3 * 200
+        p[95:115, 16, 2] = .1
+        self.check(p)
 
     def test_arm_exchanged_for_something_out_of_reach(self):
         p = delivery()
@@ -120,7 +154,7 @@ class ThrowingArmTests(unittest.TestCase):
         p[:, 16, 0] += steps
         self.check(p)
         p[94:108, ARM, 2] = .3  # and the arm is hidden, as with the first left-handers recorded
-        self.check(p, mer=93, sure=False)
+        self.check(p, mer=93, sure=False, seen=False)
 
     def test_hand_that_was_not_laid_back_is_no_pitch(self):
         p = delivery()
@@ -248,6 +282,31 @@ class PitchEventTests(unittest.TestCase):
         signals = self.run_timed([(0, {})] + held + [(6.0, {'arm_up': True, 'stride': True}),
                                                      (6.1, {'arm_down': True})])
         self.assertEqual(signals.count('START'), 1)
+        self.assertEqual(signals[-1], 'PITCHED')
+
+    def test_a_lifted_knee_that_is_hidden_does_not_time_out(self):
+        for hidden in ('knee', 'hip'):
+            detector = PitchingAnalyzer('right', log=False)
+            detector.init_frames = 0
+            joint = {'knee': 13, 'hip': 12}[hidden]
+            def show(t, trusted=True, **pose):
+                points = self.live_pose(100., **pose)
+                if not trusted:
+                    points[joint, 2] = .4
+                return detector.process(points, now=t)
+            show(0.)
+            self.assertEqual(show(.1, knee_up=True), 'START')
+            show(.2)                                         # one frame shows the other leg
+            for i in range(3, 50):                           # balance point: the knee is up, not seen
+                show(i / 10, trusted=False, knee_up=True)
+            self.assertEqual(detector.state, 'KNEEUP', hidden)
+            show(5., arm_up=True, stride=True)
+            self.assertEqual(show(5.1, arm_down=True), 'PITCHED', hidden)
+
+    def test_the_arm_gets_the_whole_time_to_come_down(self):
+        # The knee came down 1.9 s before the stride (a pause in the delivery): still this pitch.
+        signals = self.run_timed([(0, {}), (.1, {'knee_up': True}), (.2, {}), (2.1, {'arm_up': True, 'stride': True}),
+                                  (2.5, {'arm_up': True}), (2.6, {'arm_down': True})])
         self.assertEqual(signals[-1], 'PITCHED')
 
     def test_knee_lift_peak_before_a_given_foot_contact(self):

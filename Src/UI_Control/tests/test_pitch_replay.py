@@ -37,6 +37,10 @@ class PitchReplayTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.folder = Path(self.temp.name)
+        # These clips are too short to show how far they are apart; most tests want 0.
+        usual = patch('Src.analysis.camera_sync.PAIR_OFFSET', 0)
+        usual.start()
+        self.addCleanup(usual.stop)
         with patch.object(self.module.PosePitchTabControl, 'load_video_list'):
             self.tab = self.module.PosePitchTabControl(SimpleNamespace(setImageSize=Mock()))
         self.addCleanup(self.close_tab)
@@ -67,7 +71,6 @@ class PitchReplayTests(unittest.TestCase):
         if hasattr(self.tab, '_play_timer'):
             self.tab._play_timer.stop()
         self.tab.single_video_scan_running = False
-        self.app.removeEventFilter(self.tab)
         self.tab.close()
         self.tab.deleteLater()
         self.app.processEvents()
@@ -169,7 +172,6 @@ class PitchReplayTests(unittest.TestCase):
         self.assertTrue(self.tab._play_timer.isActive())
         with patch.object(self.tab.video_loader, 'loadVideo') as load, \
                 patch.object(self.tab, 'checkVideoLoad'), \
-                patch.object(self.tab, 'display_roi_from_json'), \
                 patch.object(self.module.QMessageBox, 'warning') as warning:
             self.tab._open_replay_videos([str(self.folder / 'CS_test.mp4')])
             load.assert_called_once()
@@ -323,7 +325,7 @@ class PitchReplayTests(unittest.TestCase):
         phase.assert_called_once_with(11)
 
     def test_replay_restores_mer_br_without_roi_or_skeleton(self):
-        payload = {'Analysis': {'event_detection': self.module.EVENT_METHOD},
+        payload = {'Analysis': {'event_detection': self.module.EVENT_METHOD, 'frame_offset': 0},
                    'Keyframes': {'preparation_frame': 2, 'FC': {'frame': 4},
                     'MER': {'frame': 7, 'shoulder_angle': 160.}, 'BR': {'frame': 10, 'wrist_speed': 15.}}}
         (self.folder / 'CF_test_BRandRapsodo.json').write_text(json.dumps(payload))
@@ -439,7 +441,7 @@ class PitchReplayTests(unittest.TestCase):
         self.tab.ui.pitchInput_L.setChecked(True)
         self.tab.pose_estimater_2.setProcessedData(self.pd.DataFrame(rows))
         # 0.25 cm per side pixel: as if the venue's side camera distance / fx said so.
-        self.tab.pose_analyzer_2.cm_per_px = self.tab.image_drawer_2.cm_per_px = .25
+        self.tab.pose_analyzer_2.cm_per_px = self.tab.side_cm_per_px = .25
         loader = self.tab.video_loader
         loader.total_frames = len(rows)
         loader.video_frames = loader.video_frames_2 = [loader.video_frames[0]] * len(rows)
@@ -456,26 +458,294 @@ class PitchReplayTests(unittest.TestCase):
         # Distances run from the pivot ankle at the knee-lift peak (frame 2), in cm.
         points = {row['frame_number']: self.np.array(row['keypoints']) for row in rows}
         pivot = points[2][drawer.pitch_joints.rear_ankle, 0]
-        self.assertAlmostEqual(drawer._calculate_stride_distance(10, 2),
+        values = self.tab.pitch_values
+        self.assertAlmostEqual(values['stride_length_cm'],
                                abs(points[10][drawer.pitch_joints.ankle, 0] - pivot) * .25)
-        self.assertAlmostEqual(drawer._calculate_extension_distance(17, 2),
+        self.assertAlmostEqual(values['release_extension_cm'],
                                abs(points[17][drawer.pitch_joints.wrist, 0] - pivot) * .25)
         self.assertTrue(self.np.isfinite(self.tab.max_shoulder_angle_value))
 
-    def test_distances_need_a_scale_and_not_frame_one(self):
+    def show_pitch(self, scale=None, height=None, missing=()):
+        """The drawn pitch of test_pitch_events, analysed on this page: events 2 / 10 / 15 / 17."""
         from Src.UI_Control.tests.test_pitch_events import pitch_rows
-        # A coarse-to-fine scan of a 180 fps clip never infers frame 1.
-        rows = [row for row in pitch_rows() if row['frame_number'] != 1]
+        rows = [row for row in pitch_rows() if row['frame_number'] not in missing]
+        for row in rows:
+            row['keypoints'][17] = [300., 60., .95, 0.]  # head top: 420 px tall
+            row['keypoints'][0] = [0., 0., 0., 0.]  # a file has no NaN
+        loader = self.tab.video_loader
+        loader.total_frames = 22
+        loader.video_frames = loader.video_frames_2 = [loader.video_frames[0]] * 22
+        self.tab.initFrameSlider()
+        self.tab.side_cm_per_px = scale
+        self.tab._pitcher_height = lambda: height
         self.tab.pose_estimater_2.setProcessedData(self.pd.DataFrame(rows))
-        drawer, analyzer = self.tab.image_drawer_2, self.tab.pose_analyzer_2
-        drawer.cm_per_px = analyzer.cm_per_px = .3
-        self.assertIsNotNone(drawer._calculate_stride_distance(10, 2))
-        self.assertIsNotNone(drawer._calculate_stride_distance(10))  # first inferred frame
-        # Without a venue scale nothing is converted with a made-up constant.
-        drawer.cm_per_px = analyzer.cm_per_px = None
-        self.assertIsNone(drawer._calculate_stride_distance(10, 2))
-        self.assertIsNone(drawer._calculate_extension_distance(17, 2))
-        self.assertTrue(self.np.isnan(analyzer._calculate_2d_joint_velocity(10, 17)))
+        for frame in (row['frame_number'] for row in rows):
+            self.tab.pose_analyzer_2.addAnalyzeInfo(frame)
+        self.tab.resetPhaseDetection()
+        self.tab.phaseDetection(21)
+
+    def metric_texts(self):
+        table = self.tab.metrics_panel.table
+        return {table.item(row, 0).text(): table.item(row, 1).text() for row in range(table.rowCount())
+                if table.item(row, 1) is not None}
+
+    def test_distances_need_a_scale_and_not_frame_one(self):
+        # A coarse-to-fine scan of a 180 fps clip never infers frame 1.
+        self.show_pitch(scale=.3, missing=(1,))
+        self.assertAlmostEqual(self.tab.pitch_values['stride_length_cm'], 230 * .3)
+        self.assertEqual(self.tab.ui.FC_label_unit.text().split('\n')[0], '%・69 cm')
+        # Without a venue scale nothing is converted with a made-up constant: shares of the height.
+        self.show_pitch()
+        self.assertIsNone(self.tab.pitch_values['stride_length_cm'])
+        self.assertEqual((self.tab.ui.FC_label.text().split('\n')[0],
+                          self.tab.ui.FC_label_unit.text().split('\n')[0]), ('55', '%'))
+        self.assertIn('沒有這位投手的身高', self.tab.ui.FC_label.toolTip())
+        self.tab.pose_analyzer_2.cm_per_px = None
+        self.assertTrue(self.np.isnan(self.tab.pose_analyzer_2._calculate_2d_joint_velocity(10, 17)))
+
+    def test_sport_science_tab_cards_and_json_show_the_same_values(self):
+        tabs = self.tab.ui.tabWidget
+        titles = [tabs.tabText(i) for i in range(tabs.count())]
+        self.assertEqual(titles[titles.index('關鍵幀標註') + 1], '運科數據')
+        self.assertEqual(set(self.metric_texts().values()), {'—'})  # nothing analysed yet
+        self.show_pitch(height=168.)  # .4 cm per pixel
+        shown = self.metric_texts()
+        self.assertEqual(shown['跨步長度（佔身高）'], '55 %・92 cm')
+        self.assertEqual(shown['著地 → 出手'], '117 ms')
+        self.assertEqual(shown['最大外旋的時間點'], '71 %')
+        self.assertIn('168 公分', self.tab.metrics_panel.note.text())
+        ui = self.tab.ui
+        self.assertEqual((ui.FC_label.text().split('\n')[0], ui.FC_label_unit.text().split('\n')[0]), ('55', '%・92 cm'))
+        self.assertEqual(ui.MER_label.text().split('\n')[1], '71')
+        self.assertEqual(ui.BR_label_unit.text().split('\n')[0], 'm/s')
+        payload = json.loads(Path(self.tab.exportReleasePointJson()).read_text(encoding='utf-8'))
+        science = payload['SportScience']
+        self.assertAlmostEqual(science['centimetres']['stride_length'], 92.)
+        self.assertAlmostEqual(science['values']['delivery_time'], 7000 / 60)
+        self.assertEqual(science['body_height_cm'], 168.)
+        self.assertEqual(payload['Analysis']['distance_method'], 'pitcher_height')
+        self.assertAlmostEqual(payload['Keyframes']['FC']['stride_distance'], 92.)
+        self.assertEqual(payload['wrist_point_side'], [420., 110.])
+        self.tab.reset()  # another video: nothing of this one stays
+        self.assertEqual(set(self.metric_texts().values()), {'—'})
+        self.assertEqual(ui.FC_label.text().strip() + ui.BR_label_unit.text().strip(), '')
+
+    def test_a_hidden_hand_has_no_wrist_values_until_the_release_is_labelled(self):
+        self.tab.single_video_mode = True
+        self.show_pitch(height=168.)
+        self.assertNotEqual(self.metric_texts()['手腕速度：出手'], '—')
+        self.tab._auto_locked['br'] = False  # calculated back from where the arm came into sight
+        self.tab._use_keyframes()
+        self.tab._render_keyframe_results()
+        self.assertEqual(self.metric_texts()['手腕速度：出手'], '—')
+        self.assertEqual(self.tab.ui.BR_label.text(), 'N/A\nN/A')
+        self.assertIn('設為 BR', self.tab.metrics_panel.note.text())
+        self.assertIn('候選', self.tab.ui.release_label.text())
+        payload = json.loads(Path(self.tab.exportReleasePointJson()).read_text(encoding='utf-8'))
+        self.assertIsNone(payload['wrist_point'])
+        self.assertIsNone(payload['wrist_point_side'])
+        self.assertFalse(payload['Keyframes']['BR']['confirmed'])
+        self.tab.ui.frameSlider.setValue(17)  # the user sees the hand in the picture
+        self.tab.set_keyframe_label('br')
+        self.assertNotEqual(self.metric_texts()['手腕速度：出手'], '—')
+        self.tab.clear_keyframe_labels()
+        self.assertIn('候選', self.tab.ui.release_label.text())
+        self.assertEqual(self.metric_texts()['手腕速度：出手'], '—')
+
+    def test_a_label_on_a_saved_pitch_updates_its_json_and_clearing_brings_the_rules_back(self):
+        self.show_pitch()
+        self.assertTrue(self.tab._complete_video_analysis())
+        path = self.folder / 'CF_test_BRandRapsodo.json'
+        saved = lambda: json.loads(path.read_text(encoding='utf-8'))
+        self.tab.ui.frameSlider.setValue(12)
+        self.tab.set_keyframe_label('fc')
+        self.assertEqual((saved()['Keyframes']['FC']['frame'], saved()['Analysis']['manual_events']), (12, ['fc']))
+        self.assertTrue(self.tab._analysis_finalized)
+        # Opened again: the label holds, and what the rules found is known for clearing it.
+        self.tab.resetPhaseDetection()
+        self.tab._load_keyframe_labels()
+        self.assertTrue(self.tab._load_saved_analysis())
+        self.assertEqual((self.tab.foot_contact_frame, self.tab.wrist_speed_frame), (12, 17))
+        self.tab.clear_keyframe_labels()
+        self.assertEqual(self.tab.foot_contact_frame, 10)
+        self.assertEqual((saved()['Keyframes']['FC']['frame'], saved()['Analysis']['manual_events']), (10, []))
+
+    def saved_events(self, name='CF_test'):
+        data = json.loads((self.folder / f'{name}_BRandRapsodo.json').read_text(encoding='utf-8'))
+        return (*(data['Keyframes'][key]['frame'] for key in ('FC', 'MER', 'BR')), data['Analysis']['pitch_hand'])
+
+    def throw_with(self, hand):
+        """The user chooses this hand on the page."""
+        (self.tab.ui.pitchInput_L if hand == 'left' else self.tab.ui.pitchInput).setChecked(True)
+        self.tab.changePitcher()
+
+    def test_a_pitch_opens_with_the_hand_it_was_analysed_with(self):
+        self.show_pitch()
+        self.assertTrue(self.tab._complete_video_analysis())
+        before = {path: path.read_bytes() for path in self.folder.glob('*.json')}
+        self.throw_with('left')                     # the pitcher watched before
+        with patch.object(self.tab, 'playBtnClicked'):
+            self.tab.updateVideoInfo()
+        self.assertTrue(self.tab.ui.pitchInput.isChecked())
+        self.assertEqual((self.tab.foot_contact_frame, self.tab.wrist_speed_frame), (10, 17))
+        self.assertEqual({path: path.read_bytes() for path in before}, before)
+
+    def test_an_analysis_that_finds_nothing_does_not_replace_a_result(self):
+        self.show_pitch()
+        self.assertTrue(self.tab._complete_video_analysis())
+        self.assertEqual(self.saved_events(), (10, 15, 17, 'right'))
+        nothing = SimpleNamespace(preparation=None, fc=None, mer=None, br=None, mer_confirmed=True, br_confirmed=True)
+        with patch.object(self.module, 'detect_pitch_events', return_value=nothing):
+            self.tab.resetPhaseDetection()          # e.g. older rules had found them
+            self.tab.phaseDetection(21)
+            self.tab._analysis_dirty = True
+            self.assertTrue(self.tab._complete_video_analysis())
+            self.assertEqual(self.saved_events(), (10, 15, 17, 'right'))
+            self.assertIn('保留先前的結果', self.tab.ui.RecordStatelabel.text())
+            self.assertEqual((self.tab.foot_contact_frame, self.tab.wrist_speed_frame), (10, 17))   # and shown
+            with patch.object(self.tab, 'playBtnClicked'):
+                self.tab.restart_video_analysis()   # asked for: then this is the result
+            self.tab.phaseDetection(21)
+            self.assertTrue(self.tab._complete_video_analysis())
+        self.assertEqual(self.saved_events(), (None, None, None, 'right'))
+
+    def test_the_other_hands_analysis_replaces_a_result_only_when_asked_for(self):
+        self.show_pitch()
+        self.assertTrue(self.tab._complete_video_analysis())
+        self.throw_with('left')
+        self.set_events()
+        self.assertTrue(self.tab._complete_video_analysis())
+        self.assertEqual(self.saved_events(), (10, 15, 17, 'right'))
+        self.assertEqual(self.tab.ui.RecordStatelabel.text(), '保留右投的結果，改左投請按「重新分析」')
+        self.tab._analysis_dirty, self.tab._result_asked = True, True
+        self.assertTrue(self.tab._complete_video_analysis())
+        self.assertEqual(self.saved_events(), (4, 7, 10, 'left'))
+        self.assertIn('已儲存', self.tab.ui.RecordStatelabel.text())
+
+    def test_a_hand_corrected_on_the_3d_page_is_used_here_too(self):
+        self.show_pitch()
+        self.assertTrue(self.tab._complete_video_analysis())
+        path = self.folder / 'CF_test_pnp_keyframes.json'
+        path.write_text(json.dumps({'Analysis': {'pitch_hand': 'left'}}), encoding='utf-8')
+        saved = (self.folder / 'CF_test_BRandRapsodo.json').stat().st_mtime
+        for later, left in ((-60, False), (60, True)):
+            os.utime(path, (saved + later, saved + later))
+            with patch.object(self.tab, 'playBtnClicked'):
+                self.tab.updateVideoInfo()
+            self.assertEqual((self.tab.ui.pitchInput_L.isChecked(), self.tab.foot_contact_frame), (left, None if left else 10))
+        self.assertEqual(self.saved_events(), (10, 15, 17, 'right'))
+
+    def test_a_label_does_not_erase_the_keyframes_the_page_does_not_show(self):
+        def label(key, frame):
+            self.tab.ui.frameSlider.setValue(frame)
+            self.tab.set_keyframe_label(key)
+
+        self.show_pitch()
+        self.assertTrue(self.tab._complete_video_analysis())
+        self.throw_with('left')             # by mistake: the keyframes are cleared
+        self.throw_with('right')
+        self.assertIsNone(self.tab.foot_contact_frame)
+        label('fc', 11)
+        self.assertEqual(self.saved_events(), (11, 15, 17, 'right'))
+        self.tab.clear_keyframe_labels()
+        self.assertEqual(self.saved_events(), (10, 15, 17, 'right'))
+        # 「重新分析」 has only come as far as the frame that is labelled: its end saves the result.
+        with patch.object(self.tab, 'playBtnClicked'):
+            self.tab.restart_video_analysis()
+        self.tab.phaseDetection(12)
+        label('fc', 12)
+        self.assertEqual(self.saved_events(), (10, 15, 17, 'right'))
+        self.tab.phaseDetection(21)
+        self.assertTrue(self.tab._complete_video_analysis())
+        self.assertEqual(self.saved_events(), (12, 15, 17, 'right'))
+
+    def test_a_label_joins_the_keyframes_older_rules_had_found(self):
+        self.show_pitch()
+        self.assertTrue(self.tab._complete_video_analysis())
+        path = self.folder / 'CF_test_BRandRapsodo.json'
+        data = json.loads(path.read_text(encoding='utf-8'))
+        data['Analysis']['event_detection'] = 'older rules'
+        path.write_text(json.dumps(data), encoding='utf-8')
+        before = path.read_bytes()
+        nothing = SimpleNamespace(preparation=None, fc=None, mer=None, br=None, mer_confirmed=True, br_confirmed=True)
+
+        def opened_and_played():
+            self.tab.reset()
+            self.show_pitch()
+            self.tab._load_keyframe_labels()
+            self.assertFalse(self.tab._load_saved_analysis())
+            self.tab.phaseDetection(21)
+            self.assertTrue(self.tab._complete_video_analysis())
+            return [getattr(self.tab, attr) for _, attr, _ in self.tab.KEYFRAME_FIELDS]
+
+        with patch.object(self.module, 'detect_pitch_events', return_value=nothing):
+            self.assertEqual(opened_and_played(), [10, 15, 17])
+            self.assertEqual(path.read_bytes(), before)
+            self.tab.ui.frameSlider.setValue(18)
+            self.tab.set_keyframe_label('br')
+            self.assertEqual(self.saved_events(), (10, 15, 18, 'right'))
+            self.assertIn('已儲存', self.tab.ui.RecordStatelabel.text())
+            saved = json.loads(path.read_text(encoding='utf-8'))
+            self.assertEqual((saved['Analysis']['event_detection'], saved['Analysis']['manual_events']), ('older rules', ['br']))
+            self.assertEqual(opened_and_played(), [10, 15, 18])
+
+    def test_poses_added_behind_the_last_frame_are_still_searched(self):
+        """The slider was dragged to the end first, then the clip was played."""
+        self.show_pitch()
+        rows = self.tab.pose_estimater_2.person_df
+        self.tab.pose_estimater_2.setProcessedData(rows[rows.frame_number > 19].reset_index(drop=True))
+        self.tab.resetPhaseDetection()
+        self.tab.phaseDetection(21)
+        self.assertIsNone(self.tab.wrist_speed_frame)
+        self.tab.pose_estimater_2.setProcessedData(rows)
+        self.tab.phaseDetection(5)
+        self.assertIsNone(self.tab.wrist_speed_frame)
+        self.tab.phaseDetection(21)
+        self.assertEqual((self.tab.foot_contact_frame, self.tab.wrist_speed_frame), (10, 17))
+        with patch.object(self.module, 'detect_pitch_events', side_effect=AssertionError('nothing new')):
+            self.tab.phaseDetection(21)
+
+    def test_a_label_reaches_the_json_although_a_skeleton_was_added_since(self):
+        self.show_pitch()
+        self.assertTrue(self.tab._complete_video_analysis())
+        # Looking for the frame, the slider met one the coarse scan had left out.
+        self.tab._analysis_dirty, self.tab._analysis_finalized = True, False
+        self.tab.ui.frameSlider.setValue(12)
+        self.tab.set_keyframe_label('fc')
+        self.assertEqual(self.saved_events(), (12, 15, 17, 'right'))
+        self.assertTrue(self.tab._analysis_finalized)
+        with patch.object(self.tab, 'exportReleasePointJson', side_effect=OSError('disk full')):
+            self.tab.ui.frameSlider.setValue(11)
+            self.tab.set_keyframe_label('fc')
+        self.assertIn('分析 JSON 沒有更新：disk full', self.tab.label_status.text())
+        self.assertFalse(self.tab._analysis_finalized)
+
+    def test_a_restored_coarse_scan_shows_each_skeleton_until_the_next(self):
+        self.show_pitch()
+        self.assertTrue(self.tab._complete_video_analysis())
+        for fps, gap in ((180., 2), (60., 0)):
+            self.tab.video_loader.video_fps = fps
+            self.assertTrue(self.tab._load_saved_analysis())
+            self.assertEqual([drawer.pose_gap_fill for drawer in (self.tab.image_drawer, self.tab.image_drawer_2)], [gap] * 2)
+
+    def test_the_side_video_alone_restores_what_a_pair_saved_and_the_other_way_round(self):
+        payload = {'video_name': 'CF_test', 'video_name_2': 'CS_test',
+                   'Analysis': {'frame_offset': 2, 'event_detection': self.module.EVENT_METHOD},
+                   'Keyframes': {'preparation_frame': 3, 'FC': {'frame': 5}, 'MER': {'frame': 8}, 'BR': {'frame': 10}}}
+        (self.folder / 'CF_test_BRandRapsodo.json').write_text(json.dumps(payload), encoding='utf-8')
+        loader = self.tab.video_loader
+        self.tab.single_video_mode, loader.video_name = True, 'CS_test'
+        self.assertTrue(self.tab._load_saved_analysis())
+        self.assertEqual((self.tab.preparation_frame, self.tab.foot_contact_frame, self.tab.wrist_speed_frame), (1, 3, 8))
+        (self.folder / 'CF_test_BRandRapsodo.json').unlink()
+        payload.update(video_name='CS_test')
+        payload['Analysis']['frame_offset'] = 0
+        (self.folder / 'CS_test_BRandRapsodo.json').write_text(json.dumps(payload), encoding='utf-8')
+        self.tab.single_video_mode, loader.video_name = False, 'CF_test'
+        self.tab.setFrameOffset(2)
+        self.assertTrue(self.tab._load_saved_analysis())
+        self.assertEqual((self.tab.foot_contact_frame, self.tab.wrist_speed_frame), (7, None))  # 12 is past the clip
+        self.assertEqual(self.tab.frame_offset, 2)
 
     def test_only_keyframe_headings_pause_and_seek(self):
         from PyQt5.QtCore import Qt
@@ -582,7 +852,7 @@ class PitchReplayTests(unittest.TestCase):
         self.assertEqual(data['labels'], {'fc': 3, 'mer': None, 'br': 7})
         self.assertEqual(data['auto']['fc'], 2)
         self.assertEqual((self.tab.foot_contact_frame, self.tab.wrist_speed_frame), (5, 9))
-        self.assertEqual(self.tab.ui.footContact_label.text(), '第5幀（標註）')
+        self.assertEqual(self.tab.ui.footContact_label.text(), '第5幀 標註')
         # Automatic detection cannot overwrite a label.
         result = SimpleNamespace(preparation=1, fc=4, mer=7, br=10, mer_confirmed=True, br_confirmed=True)
         with patch.object(self.module, 'detect_pitch_events', return_value=result):
@@ -653,15 +923,14 @@ class PitchReplayTests(unittest.TestCase):
     def test_side_scale_comes_from_the_recording_then_the_venue(self):
         with patch.object(self.module, 'side_cm_per_px', return_value=.2):
             self.assertEqual(self.tab._apply_side_scale({'pitch_hand': 'right', 'side_cm_per_px': .31}), .31)
-            self.assertEqual(self.tab.image_drawer_2.cm_per_px, .31)
+            self.assertEqual(self.tab.side_cm_per_px, .31)
             self.assertEqual(self.tab.pose_analyzer_2.cm_per_px, .31)
-            self.assertIsNone(self.tab.image_drawer.cm_per_px)  # front camera has no scale
+            self.assertIsNone(self.tab.pose_analyzer.cm_per_px)  # front camera has no scale
             # Saved for the other hand, or never saved: this venue's setting.
             self.assertEqual(self.tab._apply_side_scale({'pitch_hand': 'left', 'side_cm_per_px': .31}), .2)
             self.assertEqual(self.tab._apply_side_scale({'pitch_hand': 'right'}), .2)
         with patch.object(self.module, 'side_cm_per_px', return_value=None):
             self.assertIsNone(self.tab._apply_side_scale({}))
-        self.assertIn('不換算公分', self.tab.ui.FC_label.toolTip())
 
     def test_old_rule_results_are_redetected(self):
         payload = {'video_name': 'CF_test', 'video_name_2': 'CS_test',
@@ -733,6 +1002,51 @@ class PitchReplayTests(unittest.TestCase):
         self.tab.exportReleasePointJson()
         self.assertEqual(json.loads(path.read_text(encoding='utf-8'))['metrics'], {'velocity_mph': 110.0})
 
+    def test_rapsodo_numbers_are_kept_although_the_hand_changed_since_the_pitch(self):
+        """The next pitcher, chosen while this pitch is replayed, throws with the other hand."""
+        path = self.folder / 'CF_test_BRandRapsodo.json'
+        saved = lambda: json.loads(path.read_text(encoding='utf-8'))
+        self.show_pitch()
+        self.tab.is_auto_recorded_video = True
+        self.tab._pitch_trigger_at = time.time() - 1
+        self.assertTrue(self.tab._save_analysis())
+        before = saved()
+        self.throw_with('left')
+        self.rapsodo_crops()
+        self.tab.ball_center_live = [(12, 20)]
+        self.tab.onTabletCaptureMetrics({'entry_id': 1, 'velocity_mph': 110.})
+        self.assertEqual(saved()['metrics'], {'entry_id': 1, 'velocity_mph': 110.})
+        self.assertTrue(self.tab._complete_video_analysis())    # its replay ends
+        after = saved()
+        self.assertTrue(after['roi_frame_1'] and after['roi_frame_3'])
+        self.assertEqual(after['ball_center'], [12., 20.])
+        rest = lambda data: {key: value for key, value in data.items() if key not in self.module.RAPSODO_FIELDS}
+        self.assertEqual(rest(after), rest(before))
+
+    def test_a_recorded_pitch_shows_nothing_of_the_replay_before(self):
+        """Opening a replay, then recording: numbers, ball positions and release points are the new pitch's."""
+        tab = self.tab
+        tab._saved_rapsodo = {'metrics': {'velocity_mph': 99.9}}
+        tab.ball_center, tab._earlier_pitches, tab.br_points = [(1, 5, 5)], [('folder', {})], [(1., 2.)]
+        tab.ui.tabWidget.setCurrentIndex(1)
+        tab._show_rapsodo()
+        self.assertIn('99.9', tab.ui.RapsodoDataLabel.text())
+        with patch('Src.UI_Control.widgets.pitch_widget.TaskThread'):
+            tab._begin_recorded_analysis([], 180)
+        tab._show_rapsodo()
+        self.assertEqual(tab.ui.RapsodoDataLabel.text(), '')     # no tablet: nothing to show
+        self.assertEqual((tab.ball_center, tab._earlier_pitches, tab._earlier_release_points()), ([], [], []))
+        # The tablet's numbers belong to it once read after the pitch, and stay with it.
+        self.rapsodo_crops()
+        tab._pitch_trigger_at = time.time() - 1
+        tab.onTabletCaptureMetrics({'velocity_mph': 112.3, 'spin_direction': '1:15'})
+        tab.video_loader.video_name, tab.video_loader.video_name_2 = 'CF_test', 'CS_test'
+        tab.video_loader.folder_path = tab.output_dir = str(self.folder)
+        tab.exportReleasePointJson()
+        tab.onTabletCaptureMetrics({'velocity_mph': 88.8})       # the next pitch
+        tab._show_rapsodo()
+        self.assertIn('112.3', tab.ui.RapsodoDataLabel.text())
+
     def test_rapsodo_source_menu(self):
         devices = [(0, 'Iriun Webcam'), (1, 'Live Gamer Ultra-Video')]
         with patch.object(self.module, 'list_video_devices', return_value=devices), \
@@ -796,12 +1110,89 @@ class PitchReplayTests(unittest.TestCase):
     def test_replay_rapsodo_without_numbers(self):
         import base64
         png = base64.b64encode(self.module.cv2.imencode('.png', self.np.full((40, 30, 3), 90, self.np.uint8))[1]).decode()
-        path = self.folder / 'CF_test_BRandRapsodo.json'
-        path.write_text(json.dumps({'roi_frame_1': png, 'roi_frame_2': png, 'roi_frame_3': png, 'metrics': None}))
-        self.tab.display_roi_from_json(str(path), self.tab.ui.RoiLabel, self.tab.ui.RapsodoDataLabel,
-                                       self.tab.spin_direction_widget)
+        self.tab._saved_rapsodo = {'roi_frame_1': png, 'roi_frame_2': png, 'roi_frame_3': png, 'metrics': None}
+        self.tab._show_saved_rapsodo()
         self.assertFalse(self.tab.ui.RoiLabel.pixmap().isNull())
         self.assertIn('球速：N/A', self.tab.ui.RapsodoDataLabel.text())
+
+    def open_replay(self, *names):
+        with patch.object(self.tab.video_loader, 'loadVideo'), patch.object(self.tab, 'checkVideoLoad'):
+            self.tab._open_replay_videos([str(self.folder / f'{name}.mp4') for name in names])
+
+    def test_one_click_replay_shows_the_rapsodo_data_of_that_pitch_only(self):
+        # Saved by the live recording in the front video's file; a click in the list opens the side video.
+        (self.folder / 'CF_test_BRandRapsodo.json').write_text(json.dumps(
+            {'metrics': {'velocity_mph': 131.5, 'spin_direction': '1:15'}}), encoding='utf-8')
+        self.open_replay('CS_test')
+        self.assertIn('131.5', self.tab.ui.RapsodoDataLabel.text())
+        self.show_sidebar('運科數據')
+        box = self.tab.ui.groupBox_2
+        self.assertTrue(box.isVisibleTo(self.tab))
+        self.open_replay('CS_other')  # nothing saved with this one: the last pitch's numbers must not stay
+        self.assertEqual(self.tab.ui.RapsodoDataLabel.text(), '')
+        self.assertFalse(box.isVisibleTo(self.tab))  # the table of values gets the room
+        self.show_sidebar('回放')
+        self.assertTrue(box.isVisibleTo(self.tab))
+
+    def test_release_points_of_earlier_pitches_are_side_view_points(self):
+        parent = self.folder / 'pitcher'
+        for number, (front, side) in enumerate((((600, 90), (210, 95)), ((610, 80), None)), 1):
+            folder = parent / f'20261210_090{number}_P{number:02d}'
+            folder.mkdir(parents=True)
+            (folder / 'CF_a_BRandRapsodo.json').write_text(json.dumps({
+                'video_name': 'CF_a', 'video_name_2': 'CS_a', 'wrist_point': front, 'wrist_point_side': side,
+                'ball_center': [30 * number, 40], 'Keyframes': {'BR': {'frame': 10}}}), encoding='utf-8')
+        current = parent / '20261210_0905_P05'
+        current.mkdir()
+        self.tab.load_cumulative_json_data(str(current))
+        self.assertEqual((self.tab.ui.spinBox.minimum(), self.tab.ui.spinBox.maximum()), (1, 5))
+        self.assertEqual(self.tab.ball_center, [(1, 30, 40), (2, 60, 40)])
+        # The second pitch has no side skeleton: the front camera's pixels are not drawn on the side view.
+        self.assertEqual(self.tab._earlier_release_points(), [(210, 95), None])
+
+    def test_a_recorded_pitch_is_a_pair_whatever_was_replayed_before(self):
+        self.tab.single_video_mode = True   # a side video replayed alone
+        with patch.object(self.module, 'TaskThread'):
+            self.tab._begin_recorded_analysis([], 180)
+        self.assertFalse(self.tab.single_video_mode)
+
+    def test_a_pair_opens_with_the_time_offset_of_its_own_recording(self):
+        from Src.analysis.camera_sync import SideOffset
+        from Src.analysis.keyframe_labels import save_labels
+        self.show_pitch()
+        self.assertTrue(self.tab._complete_video_analysis())    # with offset 0
+        save_labels(self.folder, 'CS_test', {'mer': 14})
+
+        def opened():
+            with patch.object(self.tab, 'playBtnClicked'):
+                self.tab.updateVideoInfo()
+            return (self.tab.frame_offset, self.tab.video_loader.frame_offset, self.tab.foot_contact_frame,
+                    self.tab.max_shoulder_angle_frame, sorted(self.tab.pose_estimater_2.processed_frames)[0])
+        with patch('Src.analysis.camera_sync.PAIR_OFFSET', 2):      # nothing is known about it
+            self.assertEqual(opened(), (2, 2, 12, 16, 2))
+        with patch('Src.analysis.camera_sync.measure_offset', return_value=2.6):
+            self.assertEqual(opened(), (3, 3, 13, 17, 3))           # the events stay on the side video's frames
+        # Recorded since the cameras start together: the lag is saved with it.
+        (self.folder / 'recording_context.json').write_text(json.dumps({
+            'schema': 'pitch_recording_v1', 'pitch_hand': 'right', 'side_lag_s': .018}), encoding='utf-8')
+        self.assertEqual(opened(), (1, 1, 11, 15, 1))               # 0.018 s at 60 fps
+        self.tab.single_video_mode = True
+        with patch.object(self.module, 'side_offset_of_pitch', return_value=SideOffset(5, 'measured')):
+            self.assertEqual(opened()[:3], (0, 0, 10))
+
+    def test_a_camera_that_does_not_open_leaves_the_replay_on_screen(self):
+        self.set_poses()
+        self.set_events()
+        camera = self.tab.camera
+        with patch.object(camera, 'toggleCamera', side_effect=[RuntimeError('沒有相機'), None]) as toggle, \
+                patch.object(self.module.QMessageBox, 'warning') as warning:
+            self.tab.ui.cameraCheckBox.setCheckState(2)
+        self.assertEqual([call.args for call in toggle.call_args_list], [(True,), (False,)])
+        self.assertIn('沒有相機', warning.call_args.args)
+        self.assertFalse(self.tab.ui.cameraCheckBox.isChecked())
+        self.assertTrue(self.tab.is_video)
+        self.assertEqual((self.tab.video_loader.total_frames, self.tab.wrist_speed_frame), (12, 10))
+        self.assertEqual(len(self.tab.pose_estimater_2.person_df), 12)
 
 
 if __name__ == '__main__':

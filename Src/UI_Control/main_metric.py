@@ -155,7 +155,7 @@ def run_ui(options):
                 if set(names) != {"cf_", "cs_"}:
                     raise ValueError("影片須為一組 CF_／CS_，單影片不能做雙目公制量測。")
                 slider = getattr(tab.ui, "frameSlider", None)
-                if slider is None:
+                if slider is None or tab is self.video_compare_tab:  # there it moves both pitches
                     slider = getattr(tab.ui, "frameSlider_2", None)
                 if slider is None:
                     raise ValueError("此分析頁沒有可用的影片幀，請在量測頁選擇影片資料夾。")

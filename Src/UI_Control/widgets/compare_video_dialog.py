@@ -31,7 +31,7 @@ def validate_comparison_paths(paths):
 
 
 class CompareVideoDialog(QDialog):
-    def __init__(self, is_processed=False, paths=None, parent=None):
+    def __init__(self, paths=None, parent=None):
         super().__init__(parent)
         self.setFont(QFont("Microsoft JhengHei", 10))
         self.setWindowTitle("載入兩組影片比較")
@@ -46,9 +46,8 @@ class CompareVideoDialog(QDialog):
         location.setWordWrap(True)
         location.setTextInteractionFlags(Qt.TextSelectableByMouse)
         layout.addWidget(location)
-        mode = "3D" if is_processed else "2D"
-        note = QLabel(f"載入既有 {mode} 分析結果：請將對應的骨架、關鍵幀 JSON 保留在影片同一資料夾。\n"
-                      "尚未分析的影片，請先到「2D」或「3D」分頁完成分析並儲存。")
+        note = QLabel("會讀取影片同一資料夾裡 2D、3D 分頁存的分析結果。\n"
+                      "還沒分析過的影片，請先在「2D 投球分析」開啟一次。")
         note.setWordWrap(True)
         layout.addWidget(note)
         self.fields = []

@@ -11,6 +11,7 @@ import numpy as np
 
 from Src.calibration.calib_store import (DATED_INTRINSICS_NAME, INTRINSIC_SUBDIR, rekey_legacy_intrinsics,
                                          intrinsic_key, session_date)
+from Src.calibration.camera_position import REFERENCE_NAMES, picture_bytes
 
 
 def dated_intrinsics_name(calib_dir, date=None):
@@ -28,6 +29,8 @@ def dated_intrinsics_name(calib_dir, date=None):
 
 MIN_PAIRS = 4
 POINTS_PER_IMAGE = 6
+WAND_1_4_MM = 340.      # real distance between balls 1 and 4 of the wand (as in 03_3d.py)
+CAMERA_ANGLE_DEG = (40., 140.)      # a front and a side camera look across each other
 
 
 def validate_roles(front, side):
@@ -144,6 +147,29 @@ def estimate_wand_fundamental(front_points, side_points, threshold=3.0):
     }
 
 
+def wand_geometry(report, points, front, side):
+    """Where F puts both cameras: their angle and, scaled by the wand, their distance.
+
+    F alone shows neither, so a wrong ball order can look like a good fit; these two
+    numbers can be checked in the field. ``front`` / ``side`` are the intrinsics.
+    """
+    names, rays, matrices = sorted(points["cf"]), [], []
+    for data, camera in ((points["cf"], front), (points["cs"], side)):
+        K = np.asarray(camera["intrinsic_matrix"], float)
+        dist = np.asarray(camera["distortion_coefficients"], float).reshape(-1)
+        raw = np.vstack([np.asarray(data[name], float) for name in names])
+        rays.append(cv2.undistortPoints(raw.reshape(-1, 1, 2), K, dist).reshape(-1, 2))
+        matrices.append(K)
+    essential = matrices[0].T @ np.asarray(report["F"], float) @ matrices[1]
+    _, R, t, _ = cv2.recoverPose(essential, rays[1], rays[0], np.eye(3))    # X_front = R X_side + t, |t| = 1
+    found = cv2.triangulatePoints(np.eye(3, 4), np.c_[R, t], rays[1].T, rays[0].T)
+    wands = (found[:3] / found[3]).T.reshape(-1, POINTS_PER_IMAGE, 3)
+    span = float(np.median(np.linalg.norm(wands[:, 0] - wands[:, 3], axis=1)))
+    angle = float(np.degrees(np.arccos(np.clip(R[2, 2], -1., 1.))))
+    return {"camera_angle_deg": angle, "camera_distance_m": WAND_1_4_MM / span / 1000. if span > 0 else None,
+            "plausible": CAMERA_ANGLE_DEG[0] <= angle <= CAMERA_ANGLE_DEG[1]}
+
+
 def atomic_write(path, content):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -174,8 +200,12 @@ def merge_role_intrinsics(existing, roles, entries):
     return merged
 
 
-def publish_calibration(calib_dir, session, roles, entries, report, points):
-    """Publish only a completed run. Back up replaced files and roll back errors."""
+def publish_calibration(calib_dir, session, roles, entries, report, points, pictures=None):
+    """Publish only a completed run. Back up replaced files and roll back errors.
+
+    ``pictures`` {"cf", "cs"}: a photo of each view, kept beside F to notice later that a
+    camera was moved.
+    """
     front, side = roles
     validate_roles(front, side)
     for sn in roles:
@@ -195,8 +225,11 @@ def publish_calibration(calib_dir, session, roles, entries, report, points):
         intrinsics_name: json_bytes(existing),
         "extrinsic/selected_points_cf.json": json_bytes(points["cf"]),
         "extrinsic/selected_points_cs.json": json_bytes(points["cs"]),
-        "extrinsic/fundamental.json": json_bytes(report),
     }
+    for role, name in REFERENCE_NAMES.items():
+        if pictures:
+            outputs["extrinsic/" + name] = picture_bytes(pictures[role])
+    outputs["extrinsic/fundamental.json"] = json_bytes(report)
     _write_with_backup(calib_dir, session, roles, outputs)
     return report
 

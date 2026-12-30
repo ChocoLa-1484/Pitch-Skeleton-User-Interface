@@ -8,14 +8,16 @@ import copy
 import json
 from dataclasses import asdict
 
-from PyQt5.QtWidgets import (QApplication, QComboBox, QDoubleSpinBox, QFileDialog,
+from PyQt5.QtWidgets import (QComboBox, QDoubleSpinBox, QFileDialog,
                             QFormLayout, QGroupBox, QHBoxLayout, QLabel, QSpinBox,
                             QTableWidgetItem, QMessageBox, QPushButton, QHeaderView,
-                            QDialog, QDialogButtonBox, QScrollArea, QWidget, QVBoxLayout)
+                            QDialog, QDialogButtonBox)
+from Src.UI_Control.widgets.appearance import ask_save_path
 from Src.calibration.calibrate_wood_frame import WoodFrameWindow, ROLES, read_image
 from Src.calibration.calibrate import Job
 from Src.calibration import calib_store
 from Src.calibration.calibration_workflow import save_json
+from Src.calibration.camera_position import save_with_pictures
 from Src.calibration.two_rod_calibration import (IDS, rod_target, suggest_points,
     coverage_report, fit_two_rod_rig, save_two_rod_rig, DetectionConfig)
 
@@ -26,6 +28,7 @@ class TwoRodWindow(WoodFrameWindow):
     session_suffix = '_two_rods'
     minimum_pairs = 15
     maximum_pairs = 200
+    import_text = '匯入 cf／cs 照片資料夾…'
 
     def target_definition(self):
         return getattr(self, 'active_rod_target', rod_target(
@@ -64,7 +67,7 @@ class TwoRodWindow(WoodFrameWindow):
             self.detector_fields[name] = spin
             row.addWidget(QLabel(title)); row.addWidget(spin)
         form.addRow(row)
-        self.setup_page.layout().insertWidget(2, settings)
+        self.setup_form.insertWidget(2, settings)
         # Existing capture/session mechanics remain shared with the wood tool.
         for label in self.pair_page.findChildren(QLabel):
             if 'F1 → F4' in label.text(): label.setText('正面 CF · A1–A4 / B1–B4')
@@ -85,16 +88,12 @@ class TwoRodWindow(WoodFrameWindow):
         self.result_table.horizontalHeader().setSectionResizeMode(4,QHeaderView.Stretch)
         for button in self.result_page.findChildren(QPushButton):
             if button.text()=='檢視最佳組照片': button.setText('檢視照片與標記')
-            if button.text()=='儲存最佳一組外參…': button.setText('匯出 8-point 外參…')
+            if button.text()=='儲存外參…': button.setText('匯出 8-point 外參…')
         for label in self.setup_page.findChildren(QLabel):
             if label.text()=='單張重投影 RMS 上限': label.setText('RANSAC 極線誤差門檻')
             if '每一組是同一木框姿態' in label.text():
                 label.setText('先完成兩台內參。拍攝時相機、焦距及解析度固定；同組兩棒須停穩，雙機即時拍攝需接 GPIO 同步線。')
         self.result_summary.setText('')
-        content=QWidget()
-        content.setLayout(self.setup_page.layout())
-        scroll=QScrollArea(); scroll.setWidgetResizable(True); scroll.setWidget(content)
-        QVBoxLayout(self.setup_page).addWidget(scroll)
         self.set_setup()
 
     def set_setup(self):
@@ -399,12 +398,15 @@ class TwoRodWindow(WoodFrameWindow):
 
     def export_result(self):
         if self.result is None: return
-        path,_=QFileDialog.getSaveFileName(self,'匯出雙棒 8-point 外參',
-            str(Path(calib_store.dated_output_dir('two_rods'))/'stereo.json'),'JSON (*.json)')
+        path=ask_save_path(self,'匯出雙棒 8-point 外參',
+            Path(calib_store.dated_output_dir('two_rods',*self.roles,source=self.session))/'stereo.json')
         if path:
             try:
-                save_two_rod_rig(path,self.result)
-                self.status.setText('已匯出：'+path)
+                pair=next((p for p in self.pairs if not p.get('excluded',False)),None)
+                save_with_pictures(path,lambda:save_two_rod_rig(path,self.result),
+                                   {r:pair[r]['path'] for r in ROLES} if pair else {})
+                self.status.setText('已匯出：'+path+('' if self.is_listed(path,'two_rods') else
+                    '（檔名或位置和預設不同，請在 3D 分頁的「校正設定」自己選這個檔案）'))
             except (ValueError,OSError) as exc: self.fail(str(exc))
 
 
@@ -415,7 +417,8 @@ def main(argv=None):
         from Src.cameras.two_cameras.dual_flir_system import DualFlirSystem
     except ImportError:
         pass
-    app=QApplication.instance() or QApplication(sys.argv)
+    from Src.UI_Control.widgets.appearance import tool_application
+    app=tool_application(sys.argv)
     window=TwoRodWindow(); window.show()
     return app.exec_()
 

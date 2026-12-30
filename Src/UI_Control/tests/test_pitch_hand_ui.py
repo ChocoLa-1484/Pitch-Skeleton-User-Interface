@@ -11,6 +11,8 @@ import numpy as np
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 os.environ["QT_QPA_FONTDIR"] = "C:/Windows/Fonts"
 
+from PyQt5.QtWidgets import QFrame
+
 
 class PitchHandUiTests(unittest.TestCase):
     @classmethod
@@ -71,6 +73,20 @@ class PitchHandUiTests(unittest.TestCase):
                 for area in sidebar.widget(page).findChildren(QScrollArea) + [sidebar.widget(page)]:
                     if isinstance(area, QScrollArea) and area.isVisible():
                         self.assertFalse(area.horizontalScrollBar().isVisible(), sidebar.tabText(page))
+
+    def test_every_tab_fits_a_laptop_without_scrolling(self):
+        """1280×680 usable pixels leave about 1216×625 for the window."""
+        window = self.window
+        window.show()
+        for width, height, banner in ((1920, 1000, True), (1216, 625, False)):
+            window.resize(width, height)
+            for index, page in enumerate(window.responsive_pages):
+                window.ui.Two_d_Tab.setCurrentIndex(index)
+                for _ in range(6):
+                    self.app.processEvents()
+                self.assertEqual((page.verticalScrollBar().maximum(), page.horizontalScrollBar().maximum()), (0, 0),
+                                 (page.kind, width, height))
+            self.assertEqual(window.findChild(QFrame, 'appHeader').isVisible(), banner)
 
     def test_camera_settings_tab_follows_the_open_cameras(self):
         tabs = self.window.ui.Two_d_Tab

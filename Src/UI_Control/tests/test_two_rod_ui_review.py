@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
 import cv2
 import numpy as np
+from PyQt5.QtWidgets import QApplication
 
 from Src.calibration import calibrate_two_rods as gui
 
@@ -21,7 +22,7 @@ from Src.calibration import calibrate_two_rods as gui
 class TwoRodUiReviewTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.app = gui.QApplication.instance() or gui.QApplication([])
+        cls.app = QApplication.instance() or QApplication([])
 
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
@@ -158,6 +159,21 @@ class TwoRodUiReviewTests(unittest.TestCase):
         self.window.confirm_pair()
         self.assertFalse(pair['confirmed'])
         self.window.fail.assert_called_once()
+
+    def test_export_offers_a_folder_that_exists(self):
+        self.window.result = {'method': '8point'}
+        offered = []
+
+        def dialog(parent, title, path, kinds):
+            offered.append((Path(path), Path(path).parent.is_dir()))
+            return '', ''
+
+        with patch.object(gui.QFileDialog, 'getSaveFileName', dialog):
+            self.window.export_result()
+        path, exists = offered[0]
+        self.assertEqual((path.parent.parent, path.name, exists), (self.root / 'two_rods', 'stereo.json', True))
+        self.assertFalse(path.parent.exists())
+        self.window.fail.assert_not_called()
 
     def test_old_partial_detection_metadata_can_be_displayed(self):
         self.window.pairs[0]['cf']['detection'] = {'note': 'manual annotation'}

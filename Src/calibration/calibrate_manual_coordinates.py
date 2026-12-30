@@ -13,16 +13,17 @@ if __package__ in (None, ""):
 from PyQt5.QtCore import QEvent, QPoint, Qt, pyqtSignal
 from PyQt5.QtGui import QColor, QImage, QImageReader, QPainter, QPen, QPixmap
 from PyQt5.QtWidgets import (
-    QApplication, QComboBox, QFileDialog, QFormLayout,
+    QComboBox, QFileDialog, QFormLayout,
     QGraphicsItem, QGraphicsScene, QGraphicsView, QGroupBox, QHBoxLayout,
     QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton, QTabWidget,
     QSizePolicy, QVBoxLayout, QWidget,
 )
 
+from Src.UI_Control.widgets.appearance import ask_save_path, fit_to_screen
+from Src.calibration import calib_store
 from Src.calibration.manual_coordinates import (
     LIMITATION, VIEW_NAMES, load_document, make_document, save_document,
 )
-from Src.paths import DB_DIR
 
 
 IMAGE_FILTER = "影像 (*.png *.jpg *.jpeg *.bmp *.tif *.tiff);;所有檔案 (*)"
@@ -52,7 +53,7 @@ class AnnotationCanvas(QGraphicsView):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setScene(QGraphicsScene(self))
-        self.setMinimumSize(240, 220)
+        self.setMinimumSize(240, 150)  # two of these and their controls fit a laptop screen
         self.setBackgroundBrush(QColor("#20252b"))
         self.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
         self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
@@ -370,7 +371,7 @@ class ManualCoordinatesWindow(QMainWindow):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("木框場景｜手動原點、XYZ 軸與尺度")
-        self.resize(1240, 850)
+        fit_to_screen(self, 1240, 850)
         self._dirty = False
         self._loading = False
         self._created_at = datetime.now(timezone.utc).isoformat()
@@ -512,9 +513,8 @@ class ManualCoordinatesWindow(QMainWindow):
         except ValueError as exc:
             QMessageBox.warning(self, "請完成標記", str(exc))
             return
-        path, _ = QFileDialog.getSaveFileName(
-            self, "匯出原點、座標軸與尺度",
-            str(DB_DIR / "Calibration" / "wood_frame" / "manual_coordinates.json"), "JSON (*.json)")
+        path = ask_save_path(self, "匯出原點、座標軸與尺度",
+                             Path(calib_store.CALIB_DIR) / "wood_frame" / "manual_coordinates.json")
         if not path:
             return
         if not path.lower().endswith(".json"):
@@ -553,7 +553,8 @@ def main(argv=None):
         description="正面／側面影像的手動原點、XYZ 投影方向與真實尺度標記 UI。")
     parser.add_argument("--load", metavar="JSON", help="啟動時讀取已匯出的手動標記 JSON")
     args = parser.parse_args(argv)
-    app = QApplication.instance() or QApplication(sys.argv)
+    from Src.UI_Control.widgets.appearance import tool_application
+    app = tool_application(sys.argv)
     window = ManualCoordinatesWindow()
     if args.load:
         try:

@@ -1,4 +1,5 @@
 """Coarse-to-fine pose scheduling for high-frame-rate clips."""
+import json
 import os
 from pathlib import Path
 import sys
@@ -111,7 +112,6 @@ class CoarseFineScan(unittest.TestCase):
     def close_tab(self):
         self.tab.single_video_scan_running = False
         self.tab.timer.stop()
-        self.app.removeEventFilter(self.tab)
         self.tab.close()
         self.tab.deleteLater()
         self.app.processEvents()
@@ -170,7 +170,7 @@ class CoarseFineScan(unittest.TestCase):
         self.assertFalse(self.tab.ui.skeletonVideoCheckBox.isChecked())
         self.assertIsNotNone(self.tab.wrist_speed_frame)
         mirror.assert_not_called()
-        complete.assert_not_called()  # saved when playback ends, as before
+        complete.assert_not_called()  # the pitch ends with its replay
         play.assert_called_once()
         self.assertFalse(self.tab.single_video_scan_running)
         # Playback must not turn per-frame inference back on.
@@ -207,6 +207,41 @@ class CoarseFineScan(unittest.TestCase):
         self.assertLess(len(self.tab.pose_estimater_2.processed_frames), len(self.poses))
         self.assertIsNotNone(self.tab.wrist_speed_frame)
         play.assert_called()
+        self.check_saved_before_the_replay_ends(Path(folder) / 'CF_test_BRandRapsodo.json')
+
+    def check_saved_before_the_replay_ends(self, path):
+        """The user can label it, open another pitch or record the next one before this one's replay ends."""
+        tab, saved = self.tab, lambda: json.loads(path.read_text(encoding='utf-8'))
+        release, tab.is_video = tab.wrist_speed_frame, True             # the camera was closed
+        self.assertEqual((saved()['Keyframes']['BR']['frame'], saved()['metrics']), (release, None))
+        self.assertTrue(path.with_name('CS_test.json').is_file())
+        tab.ui.frameSlider.blockSignals(True)
+        tab.ui.frameSlider.setValue(release + 2)
+        tab.ui.frameSlider.blockSignals(False)
+        tab.set_keyframe_label('br')
+        self.assertEqual(saved()['Keyframes']['BR']['frame'], release + 2)
+        self.assertFalse(tab._analysis_finalized)       # its replay still has to end
+        # The Rapsodo shows this pitch a little later; the next numbers are the next pitch's.
+        tab._pitch_trigger_at = time.time() - 1
+        for numbers, kept in (({'entry_id': 7, 'velocity_mph': 120.}, 120.), ({'entry_id': 7, 'velocity_mph': 121.}, 121.),
+                              ({'entry_id': 8, 'velocity_mph': 90.}, 121.)):
+            tab.onTabletCaptureMetrics(numbers)
+            self.assertEqual(saved()['metrics'], {'entry_id': 7, 'velocity_mph': kept})
+        self.assertEqual(saved()['Keyframes']['BR']['frame'], release + 2)
+
+    def test_a_recorded_pitch_is_scanned_before_it_is_played_at_any_frame_rate(self):
+        """Analysed while it plays, it would be lost when the user goes on before the end."""
+        self.tab.single_video_scan_running, self.tab.is_auto_recorded_video = False, True
+        loader = self.tab.video_loader
+        with tempfile.TemporaryDirectory() as folder:
+            loader.folder_path, loader.video_name, loader.video_name_2 = folder, 'CF_test', 'CS_test'
+            loader.video_size = (4, 4)
+            for loader.video_fps in (60., 180.):
+                with patch.object(self.tab, 'scan_recorded_pitch') as scan, patch.object(self.tab, 'playBtnClicked') as play:
+                    self.tab.updateVideoInfo()
+                    self.app.processEvents()
+                scan.assert_called_once()
+                play.assert_not_called()
 
     def test_stop_starts_writing_and_analysis_together(self):
         frames = [(np.zeros((4, 4), np.uint8),) * 2] * 5

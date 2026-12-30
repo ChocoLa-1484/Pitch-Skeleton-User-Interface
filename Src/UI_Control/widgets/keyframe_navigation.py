@@ -1,5 +1,36 @@
-"""Click an event heading to pause and inspect its frame."""
-from PyQt5.QtCore import Qt
+"""Click an event heading to pause and inspect its frame; the replay pages' keys."""
+from PyQt5.QtCore import QEvent, QObject, Qt
+from PyQt5.QtWidgets import QAbstractSpinBox, QApplication, QComboBox, QLineEdit, QPlainTextEdit, QTextEdit
+
+
+class PageKeys(QObject):
+    """A page's keys ({key: function}) while it is shown, whatever has the focus - except when typing."""
+
+    def __init__(self, page, handlers):
+        super().__init__(page)
+        self.page, self.handlers = page, handlers
+        page.installEventFilter(self)
+
+    def eventFilter(self, watched, event):
+        kind = event.type()
+        if kind == QEvent.KeyPress:
+            return self._run(event.key())
+        if watched is self.page and kind == QEvent.Show:
+            QApplication.instance().installEventFilter(self)    # sees every key press of the program
+        elif watched is self.page and kind == QEvent.Hide:
+            QApplication.instance().removeEventFilter(self)
+        return False
+
+    def _run(self, key):
+        # Dialogs and text fields keep their keys.
+        focus = QApplication.focusWidget()
+        if (QApplication.activeWindow() != self.page.window()
+                or isinstance(focus, (QLineEdit, QTextEdit, QPlainTextEdit, QAbstractSpinBox, QComboBox))):
+            return False
+        handler = self.handlers.get(key)
+        if handler is not None:
+            handler()
+        return handler is not None
 
 
 def jump_to_keyframe(controller, attribute):

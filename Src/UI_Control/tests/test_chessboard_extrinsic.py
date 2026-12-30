@@ -63,6 +63,26 @@ class ChessboardExtrinsicTests(unittest.TestCase):
         self.assertEqual(before, {p.name: p.read_bytes() for p in self.calibration_dir.iterdir()})
         self.assertFalse(list(output.rglob('video_audit.json')))
 
+    def test_both_views_are_kept_to_notice_a_moved_camera(self):
+        from Src.calibration.camera_position import reference_pictures
+        shades = {'cf': 60, 'cs': 180}
+        for camera, shade in shades.items():
+            for view in self.detections['cameras'][camera]['views']:
+                photo = self.root / 'photos' / camera / view['name']
+                photo.parent.mkdir(parents=True, exist_ok=True)
+                cv2.imencode('.png', np.full((40, 60, 3), shade, np.uint8))[1].tofile(str(photo))
+                view['path'] = str(photo)
+        write_json(self.calibration_dir / 'detections.json', self.detections)
+        output = self.root / 'extrinsic'
+        cli.main(['--calibration', str(self.calibration_dir), '--output', str(output), '--method', 'pnp'])
+        path = output / 'pnp' / 'stereo.json'
+        pictures = reference_pictures(load_rig(path), path)
+        self.assertEqual({c: p.parent for c, p in pictures.items()}, {c: path.parent for c in shades})
+        for camera, shade in shades.items():
+            self.assertAlmostEqual(cv2.imread(str(pictures[camera])).mean(), shade, delta=2)
+        # This rig looks 11 degrees across each other: the summary says so instead of only listing pixels.
+        self.assertIn('REVIEW: scene check', (path.parent / 'calibration_summary.txt').read_text(encoding='utf-8'))
+
     def test_separate_extrinsic_photos_need_no_intrinsic_detection_cache(self):
         (self.calibration_dir / 'detections.json').unlink()
         images = self.root / 'separate_photos'

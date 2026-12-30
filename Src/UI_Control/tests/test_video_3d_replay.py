@@ -16,7 +16,8 @@ os.environ.setdefault('CONDA_PREFIX', sys.prefix)
 os.environ['QT_QPA_FONTDIR'] = 'C:/Windows/Fonts'
 
 
-class Video3DTests(unittest.TestCase):
+class Video3DFixture(unittest.TestCase):
+    """The 3D page with two short clips, a real-size rig and matching skeletons."""
     @classmethod
     def setUpClass(cls):
         old = os.getcwd()
@@ -51,6 +52,7 @@ class Video3DTests(unittest.TestCase):
         self.addCleanup(self.close_all)
 
     def close_all(self):
+        self.finish_jobs()
         if self.tab is not None:
             self.tab.is_play = False
             self.tab._set_analysis_running(False)
@@ -61,6 +63,12 @@ class Video3DTests(unittest.TestCase):
         for viewer in {v for v in self.viewers if v is not None}:
             viewer.timer.stop()
             viewer.canvas.close()
+        self.app.processEvents()
+
+    def finish_jobs(self):
+        """Background work is done and its result has reached the window."""
+        from Src.UI_Control.widgets.calibration_choice import BackgroundJob
+        BackgroundJob.wait_all()
         self.app.processEvents()
 
     def viewer(self, camera='cf'):
@@ -79,6 +87,10 @@ class Video3DTests(unittest.TestCase):
         return xyz / 1000., pairs
 
     def setup_tab(self, mock_events=True):
+        # These clips are too short to show how far they are apart; most tests want 0.
+        usual = patch('Src.analysis.camera_sync.PAIR_OFFSET', 0)
+        usual.start()
+        self.addCleanup(usual.stop)
         self.tab = self.module.PoseVideoTabControl(SimpleNamespace(setImageSize=Mock()))
         tab, loader = self.tab, self.tab.video_loader
         loader.video_name, loader.video_name_2 = 'CF_test', 'CS_test'
@@ -121,16 +133,35 @@ class Video3DTests(unittest.TestCase):
             self.addCleanup(events.stop)
         return tab
 
-    def run_tab_frames(self, tab):
+    def run_tab_frames(self, tab, passes=1):
         if not tab._analysis_running:
             tab.toggleDetect()
-        tab._analysis_timer.stop()
-        for f in range(tab.video_loader.total_frames):
+        for f in range(passes * tab.video_loader.total_frames):
+            tab._analysis_timer.stop()
             tab._analyze_next_frame()
         self.assertTrue(tab._analysis_complete, tab.calibration_status.text())
         tab._play_timer.stop()
         tab.is_play = False
 
+    def saved(self, method, kind):
+        return json.loads((self.folder / f'CF_test_{method}_{kind}.json').read_text(encoding='utf-8'))
+
+    def reload(self, tab, offset=None):
+        """Open the pitch again, or set another offset and apply it; whether it is analysed again."""
+        if offset is None:
+            tab.updateVideoInfo()
+        else:
+            tab.offset_spin.setValue(offset)
+            tab.apply_calibration()
+        analysing = tab._analysis_running
+        tab._analysis_timer.stop()
+        if hasattr(tab, '_play_timer'):
+            tab._play_timer.stop()
+        tab.is_play = False
+        return analysing
+
+
+class Video3DTests(Video3DFixture):
     def test_recording_context_restores_left_hand_and_saved_metric_calibration(self):
         tab = self.setup_tab()
         saved = self.folder / 'calibration_pnp.json'
@@ -157,7 +188,7 @@ class Video3DTests(unittest.TestCase):
             _, moved = self.points(650.)
             viewer.add_2d_keypoints(*(moved if order == 'cf' else moved[::-1]), 1)
             self.assertAlmostEqual(viewer.displacement(1), .65, places=6)
-            self.assertAlmostEqual(viewer.compute_joint_velocity_causal(25, .014, 1), 39., places=5)
+            self.assertAlmostEqual(viewer.joint_speed(25, 1), 39., places=5)
 
     def test_release_checkbox_updates_both_images_and_3d_marker_for_each_hand(self):
         tab = self.setup_tab()
@@ -178,6 +209,65 @@ class Video3DTests(unittest.TestCase):
                 for image, call in zip(enabled, show.call_args_list[-2:]):
                     self.assertFalse(self.np.array_equal(image, call.args[0]))
 
+    def test_nothing_is_measured_at_a_hand_hidden_at_release(self):
+        """A candidate release (hand out of sight) has no wrist position: no speed, distance or marker."""
+        from Src.analysis.pitch_events import PitchEvents
+        tab = self.setup_tab()
+        with patch.object(tab.image_drawer, 'draw_styled_metric', side_effect=lambda image, *args, **kw: image) as drawn:
+            def labels():
+                names = [call.args[2] for call in drawn.call_args_list]
+                drawn.reset_mock()
+                return names
+            self.run_tab_frames(tab)
+            self.assertIn('手腕速度', labels())
+            self.assertNotEqual(tab.ui.BR_label_3.text(), '--\n--')
+            with patch.object(self.module, 'detect_pitch_events', return_value=PitchEvents(2, 4, 7, 11, True, False)):
+                self.run_tab_frames(tab)
+            names = labels()
+        self.assertNotIn('手腕速度', names)
+        self.assertNotIn('初始腳跟至手腕3D距離', names)
+        self.assertIn('前膝彎曲', names)            # the stride leg is in sight all the same
+        self.assertEqual(tab.ui.BR_label_3.text(), '--\n--')
+        self.assertIn('候選', tab.ui.release_label.text())
+        tab.ui.showBR_checkBox.setChecked(True)
+        self.assertFalse(tab.viewer3d.release_marker.visible)
+        release = self.saved('pnp', 'keyframes')['release']
+        self.assertEqual(release['frame_number'], 11)
+        self.assertEqual([release['wrist_speed_mps'], release['extension_distance_cm']], [None, None])
+
+    def test_a_pitch_without_rapsodo_numbers_can_be_opened(self):
+        """`metrics` is null when the tablet's numbers were not read; the picture may be missing too."""
+        import base64
+        tab = self.setup_tab()
+        picture = base64.b64encode(self.cv2.imencode('.png', self.np.full((30, 20, 3), 90, self.np.uint8))[1]).decode()
+        full = {'roi_frame_1': picture, 'roi_frame_2': picture,
+                'metrics': {'velocity_mph': 133.1, 'total_spin_rpm': 2026, 'spin_direction': '01:04'}}
+
+        def opened(name, data):
+            for path in self.folder.glob('*_BRandRapsodo.json'):
+                path.unlink()
+            if data is not None:
+                (self.folder / f'{name}_BRandRapsodo.json').write_text(json.dumps(data), encoding='utf-8')
+            with patch.object(tab.video_loader, 'loadVideo'), patch.object(tab, 'checkVideoLoad') as check:
+                tab.loadVideo(video_path=str(self.folder / 'CF_test.avi'))
+            check.assert_called_once_with()
+            return tab.ui.RapsodoDataLabel_2.text(), tab.rapsodo_picture.pixmap, tab.spin_direction_widget._direction
+
+        for name in ('CF_test', 'CS_test'):
+            text, pixmap, direction = opened(name, full)
+            self.assertIn('133.1', text)
+            self.assertIn('2026', text)
+            self.assertEqual((pixmap.width(), pixmap.height()), (46, 30))     # both crops, not stretched
+            self.assertEqual(direction, '01:04')
+        text, pixmap, direction = opened('CF_test', dict(full, metrics=None))
+        self.assertIn('N/A', text)
+        self.assertIsNotNone(pixmap)
+        self.assertIn('N/A', opened('CF_test', dict(full, metrics={'velocity_mph': None}))[0])
+        for data in (None, {}, {'metrics': None, 'roi_frame_1': None}, {'roi_frame_1': 'not a picture'}):
+            with self.subTest(data=data):           # nothing of the pitch opened before stays
+                opened('CF_test', full)
+                self.assertEqual(opened('CF_test', data), ('', None, 'N/A'))
+
     def test_rejected_joint_and_degenerate_ray_do_not_crash_other_joints(self):
         viewer = self.viewer()
         xyz, pairs = self.points()
@@ -197,7 +287,7 @@ class Video3DTests(unittest.TestCase):
         for f in (0, 2):
             _, pairs = self.points(f * 10.)
             viewer.add_2d_keypoints(*pairs, f)
-        self.assertTrue(self.np.isnan(viewer.compute_joint_velocity_causal(10, .014, 2)))
+        self.assertTrue(self.np.isnan(viewer.joint_speed(10, 2)))
 
     def test_full_analysis_exports_last_frame_br_without_skeleton_checkbox(self):
         tab = self.setup_tab()
@@ -261,30 +351,22 @@ class Video3DTests(unittest.TestCase):
         self.run_tab_frames(tab)
         return self.saved(method, 'keyframes')
 
-    def saved(self, method, kind):
-        return json.loads((self.folder / f'CF_test_{method}_{kind}.json').read_text(encoding='utf-8'))
-
-    def age_result(self, method):
-        """Make the saved result look like one from before 2026-12-24: no hand, no value rules, and
-        with a chessboard calibration the opposite sign."""
+    def change_result(self, method, change):
+        """Rewrite the saved keyframes and per-frame values as an older program left them."""
         for kind in ('keyframes', 'analysis'):
             data = self.saved(method, kind)
-            for field in ('value_rules', 'pitch_hand'):
-                del data['Analysis'][field]
-            if method != 'legacy':
-                for row, name in ([(data['foot_contact'], 'shoulder_hip_angle_deg')] if kind == 'keyframes'
-                                  else [(row, 'shoulder_hiple_angle') for row in data['frames']]):
-                    row[name] = -row[name]
+            change(data)
             (self.folder / f'CF_test_{method}_{kind}.json').write_text(json.dumps(data), encoding='utf-8')
 
-    def reload(self, tab):
-        tab.updateVideoInfo()
-        analysing = tab._analysis_running
-        tab._analysis_timer.stop()
-        if hasattr(tab, '_play_timer'):
-            tab._play_timer.stop()
-        tab.is_play = False
-        return analysing
+    @staticmethod
+    def without_hand_and_with_wrong_sign(data):
+        """A result from before 2026-12-24."""
+        for field in ('value_rules', 'pitch_hand', 'label_frames'):
+            del data['Analysis'][field]
+        for row in [data.get('foot_contact', {}), *data.get('frames', [])]:
+            for name in ('shoulder_hip_angle_deg', 'shoulder_hiple_angle'):
+                if name in row:
+                    row[name] = -row[name]
 
     def test_a_left_hander_is_saved_with_the_values_of_the_same_right_handed_delivery(self):
         tab = self.setup_tab()
@@ -307,63 +389,196 @@ class Video3DTests(unittest.TestCase):
 
     def test_an_older_result_gets_the_right_sign_and_keeps_its_manual_keyframes(self):
         tab = self.setup_tab()
+        for method, digits in (('pnp', 4), ('legacy', 0)):
+            with self.subTest(method=method):
+                self.analyse_delivery(tab, 'right', method)
+                tab.ui.frameSlider.setValue(5)
+                tab._set_manual_event('foot_contact_frame')
+                self.change_result(method, self.without_hand_and_with_wrong_sign)
+                self.assertLess(self.saved(method, 'keyframes')['foot_contact']['shoulder_hip_angle_deg'], 0)
+                self.assertTrue(self.reload(tab))
+                self.run_tab_frames(tab)
+                for estimator in (tab.pose_estimater, tab.pose_estimater_2):
+                    estimator.detectKpt.assert_not_called()  # the saved skeletons were used
+                self.assertEqual((tab.foot_contact_frame, tab._manual_events), (5, {'foot_contact_frame': 5}))
+                self.assertTrue(tab.ui.FC_label.text().startswith('35.'), tab.ui.FC_label.text())
+                data = self.saved(method, 'keyframes')
+                self.assertEqual(data['foot_contact']['frame_number'], 5)
+                self.assertAlmostEqual(data['foot_contact']['shoulder_hip_angle_deg'], 35.5, delta=1e-4 if digits else 1.)
+                self.assertEqual(data['Analysis']['manual_events'], ['foot_contact_frame'])
+                # From now on it is an up-to-date result: loading it again writes nothing.
+                before = {p.name: p.read_bytes() for p in self.folder.glob('*.json')}
+                self.assertFalse(self.reload(tab))
+                self.assertEqual(before, {p.name: p.read_bytes() for p in self.folder.glob('*.json')})
+
+    def test_older_rules_look_again_for_all_keyframes_but_the_corrected_ones(self):
+        from Src.analysis.pitch_events import PitchEvents
+        tab = self.setup_tab()
+        self.analyse_delivery(tab, 'left', 'pnp')
+        self.assertFalse(self.reload(tab))
+        tab.ui.frameSlider.setValue(5)
+        tab._set_manual_event('foot_contact_frame')
+        self.change_result('pnp', lambda data: data['Analysis'].update(event_detection='side_view_release_anchored_v4'))
+        with patch.object(self.module, 'detect_pitch_events', return_value=PitchEvents(1, 3, 6, 9, True, True)):
+            self.assertTrue(self.reload(tab))
+            self.run_tab_frames(tab)
+        data = self.saved('pnp', 'keyframes')
+        self.assertEqual([data[event]['frame_number'] for event in ('foot_contact', 'max_shoulder_er', 'release')], [5, 6, 9])
+        self.assertEqual(data['Analysis']['manual_events'], ['foot_contact_frame'])
+        self.assertEqual(data['Analysis']['event_detection'], self.module.EVENT_METHOD)
+
+    def test_corrections_survive_new_skeletons_another_offset_method_or_folder(self):
+        tab = self.setup_tab()
         self.analyse_delivery(tab, 'right', 'pnp')
         tab.ui.frameSlider.setValue(5)
         tab._set_manual_event('foot_contact_frame')
-        self.age_result('pnp')
-        self.assertLess(self.saved('pnp', 'keyframes')['foot_contact']['shoulder_hip_angle_deg'], 0)
-        self.assertFalse(self.reload(tab), 'the video must not be analysed again')
-        self.assertEqual((tab.foot_contact_frame, tab._manual_events), (5, {'foot_contact_frame'}))
-        self.assertTrue(tab.ui.FC_label.text().startswith('35.5'), tab.ui.FC_label.text())
-        data = self.saved('pnp', 'keyframes')
-        self.assertEqual(data['foot_contact']['frame_number'], 5)
-        self.assertAlmostEqual(data['foot_contact']['shoulder_hip_angle_deg'], 35.5, places=4)
-        self.assertEqual(data['Analysis']['manual_events'], ['foot_contact_frame'])
-        for row in self.saved('pnp', 'analysis')['frames']:
-            self.assertAlmostEqual(row['shoulder_hiple_angle'], 35.5, places=4)
-        # From now on it is an up-to-date result: loading it again writes nothing.
-        before = {p.name: p.read_bytes() for p in self.folder.glob('*.json')}
-        self.assertFalse(self.reload(tab))
-        self.assertEqual(before, {p.name: p.read_bytes() for p in self.folder.glob('*.json')})
+        rows = tab.pose_estimater_2.person_df.to_dict('records')
 
-    def test_an_older_f_matrix_result_is_only_recalculated_for_a_left_hander(self):
+        def new_skeletons():
+            (self.folder / 'CS_test.json').write_text(json.dumps(rows), encoding='utf-8')
+
+        def copied_elsewhere():
+            def change(data):
+                for source in data['Analysis']['sources'].values():
+                    source.update(path='D:/elsewhere/' + Path(source['path']).name, mtime_ns=1)
+            self.change_result('pnp', change)
+
+        for name, change, offset, frame in (('skeletons', new_skeletons, None, 5), ('folder', copied_elsewhere, None, 5),
+                                            ('offset', lambda: None, 1, 6)):
+            with self.subTest(changed=name):
+                change()
+                self.assertTrue(self.reload(tab, offset))
+                self.run_tab_frames(tab)
+                self.assertEqual(self.saved('pnp', 'keyframes')['foot_contact']['frame_number'], frame)
+        tab.calibration_combo.setCurrentIndex(tab.calibration_combo.findData('legacy'))
+        self.assertTrue(tab._apply_selected_calibration(), tab.calibration_status.text())
+        self.assertEqual(tab._manual_events, {'foot_contact_frame': 6})
+        # The same name, but another video: nothing was corrected there.
+        Path(tab.video_loader.video_path).write_bytes(b'x')
+        tab.updateVideoInfo()
+        self.assertEqual(tab._manual_events, {})
+
+    def test_labels_of_the_2d_tab_are_used_and_followed(self):
+        from Src.analysis.keyframe_labels import save_labels
         tab = self.setup_tab()
-        self.analyse_delivery(tab, 'right', 'legacy')
-        self.age_result('legacy')
-        before = {p.name: p.read_bytes() for p in self.folder.glob('*.json')}
-        self.assertFalse(self.reload(tab))
-        self.assertEqual(before, {p.name: p.read_bytes() for p in self.folder.glob('*.json')})
-        self.analyse_delivery(tab, 'left', 'legacy')
-        self.age_result('legacy')
-        self.assertFalse(self.reload(tab))
-        self.assertEqual(self.saved('legacy', 'keyframes')['Analysis']['pitch_hand'], 'left')
+        self.run_tab_frames(tab)
+        self.assertTrue(self.reload(tab, offset=1))     # a label counts the side video's own frames
+        self.run_tab_frames(tab)
+        self.assertEqual((tab.foot_contact_frame, tab.max_shoulder_angle_frame, tab.wrist_speed_frame), (4, 7, 11))
+        for labels, frames in (({'fc': 5, 'mer': 8}, (6, 9, 11)), ({'mer': 3}, (None, 4, 11)), ({}, (4, 7, 11))):
+            with self.subTest(labels=labels):
+                save_labels(self.folder, 'CS_test', labels)
+                self.assertTrue(self.reload(tab), 'other labels need other values')
+                self.run_tab_frames(tab)
+                self.assertEqual((tab.foot_contact_frame, tab.max_shoulder_angle_frame, tab.wrist_speed_frame), frames)
+                self.assertEqual(self.saved('pnp', 'keyframes')['Analysis']['manual_events'], [])
+                self.assertFalse(self.reload(tab))
 
-    def test_keyframes_of_older_rules_are_looked_for_again_unless_corrected_by_hand(self):
+    def test_the_newer_of_a_label_and_a_correction_counts(self):
+        from Src.analysis.keyframe_labels import save_labels
         tab = self.setup_tab()
+        self.run_tab_frames(tab)
 
-        def made_by_older_rules():
-            for kind in ('keyframes', 'analysis'):
-                data = self.saved('pnp', kind)
-                data['Analysis']['event_detection'] = 'side_view_release_anchored_v4'
-                (self.folder / f'CF_test_pnp_{kind}.json').write_text(json.dumps(data), encoding='utf-8')
+        def correct(attr, frame):
+            tab.ui.frameSlider.setValue(frame)
+            tab._set_manual_event(attr)
 
-        self.analyse_delivery(tab, 'left', 'pnp')
-        self.assertFalse(self.reload(tab))
-        made_by_older_rules()
-        self.assertTrue(self.reload(tab))
-        self.analyse_delivery(tab, 'left', 'pnp')
+        def opened_again():
+            if self.reload(tab):
+                self.run_tab_frames(tab)
+            self.assertFalse(self.reload(tab), 'the same pitch would be analysed every time')
+            return [tab.foot_contact_frame, tab.max_shoulder_angle_frame, tab.wrist_speed_frame], sorted(tab._manual_events)
+
+        correct('foot_contact_frame', 5)
+        save_labels(self.folder, 'CS_test', {'fc': 3})          # labelled in the 2D tab afterwards
+        self.assertEqual(opened_again(), ([3, 7, 11], []))
+        correct('foot_contact_frame', 5)                        # corrected here knowing the label
+        self.assertEqual(opened_again(), ([5, 7, 11], ['foot_contact_frame']))
+        save_labels(self.folder, 'CS_test', {'fc': 3, 'mer': 8})
+        self.assertEqual(opened_again(), ([5, 8, 11], ['foot_contact_frame']))
+        correct('foot_contact_frame', 6)
+        save_labels(self.folder, 'CS_test', {'fc': 3, 'mer': 5})    # the correction is now behind the new label
+        self.assertEqual(opened_again(), ([3, 5, 11], []))
+        # A label made while the pitch is open here is older than a correction after it.
+        save_labels(self.folder, 'CS_test', {'fc': 2, 'mer': 5})
+        correct('foot_contact_frame', 4)
+        self.assertEqual(opened_again(), ([4, 5, 11], ['foot_contact_frame']))
+        save_labels(self.folder, 'CS_test', {'mer': 5})             # so is one taken away
+        correct('foot_contact_frame', 1)
+        self.assertEqual(opened_again(), ([1, 5, 11], ['foot_contact_frame']))
+
+    def test_analysing_again_takes_todays_labels_and_skeletons_and_no_corrections(self):
+        from Src.analysis.keyframe_labels import save_labels
+        tab = self.setup_tab()
+        self.run_tab_frames(tab)
         tab.ui.frameSlider.setValue(5)
         tab._set_manual_event('foot_contact_frame')
-        made_by_older_rules()
-        self.assertFalse(self.reload(tab), 'a correction by hand would be lost')
-        self.assertEqual((tab.foot_contact_frame, tab._manual_events), (5, {'foot_contact_frame'}))
+        # The settings changed since: applying them must not bring the correction back.
+        tab.offset_spin.setValue(1)
+        self.assertFalse(tab._calibration_ready)
+        tab.analyse_again()
+        tab._analysis_timer.stop()
+        self.assertEqual((tab._manual_events, tab.frame_offset), ({}, 1))
+        self.run_tab_frames(tab)
+        self.assertEqual(tab.foot_contact_frame, 4)
+        # The 2D tab labels the open pitch and saves other skeletons.
+        save_labels(self.folder, 'CS_test', {'fc': 2, 'mer': 5})
+        rows = [dict(row, frame_number=row['frame_number'] - 1) for row in tab.pose_estimater_2.person_df.to_dict('records')
+                if row['frame_number'] > 0]
+        rows[0]['keypoints'] = [[x + 10, y, score] for x, y, score in rows[0]['keypoints']]
+        for name, skeletons in (('CF_test', tab.pose_estimater.person_df.to_dict('records')), ('CS_test', rows)):
+            (self.folder / f'{name}.json').write_text(json.dumps(skeletons), encoding='utf-8')
+        tab.analyse_again()
+        self.run_tab_frames(tab)
+        self.assertEqual((tab.foot_contact_frame, tab.max_shoulder_angle_frame, tab.wrist_speed_frame), (3, 6, 11))
+        self.np.testing.assert_allclose(tab.pose_estimater_2.getPersonDf(frame_num=1, is_kpt=True), rows[0]['keypoints'])
+        self.assertFalse(self.reload(tab))
 
-    def test_a_result_of_the_other_hand_is_analysed_again(self):
+    def test_new_skeletons_are_smoothed_at_the_videos_frame_rate(self):
+        tab = self.setup_tab()
+        self.assertEqual([tab.pose_estimater.frame_rate, tab.pose_estimater_2.frame_rate], [60., 60.])
+
+    def test_a_pitch_keeps_its_own_hand_whatever_the_other_tabs_show(self):
         tab = self.setup_tab()
         self.analyse_delivery(tab, 'right', 'legacy')
+        tab.ui.frameSlider.setValue(5)
+        tab._set_manual_event('foot_contact_frame')
+        before = {p.name: p.read_bytes() for p in self.folder.glob('*.json')}
+        tab.pitch_hand_handler = Mock(return_value=True)
+        tab.set_pitch_hand('left')                  # the main window, for a pitch in another tab
         self.assertFalse(self.reload(tab))
+        tab.pitch_hand_handler.assert_called_with('right')
+        self.assertEqual(tab.pitch_hand, 'right')
         tab.set_pitch_hand('left')
-        self.assertTrue(self.reload(tab))
+        self.assertTrue(tab._apply_selected_calibration())      # 「套用設定」
+        self.assertEqual(tab.pitch_hand, 'right')
+        self.assertEqual(before, {p.name: p.read_bytes() for p in self.folder.glob('*.json')})
+        # The heel box of this tab is this pitch's own setting.
+        tab.heel_combo.setCurrentIndex(tab.heel_combo.findData(24))
+        self.assertTrue(tab._apply_selected_calibration())
+        tab._resume_loaded_video()
+        self.assertTrue(tab._analysis_running)
+        self.run_tab_frames(tab)
+        data = self.saved('legacy', 'keyframes')
+        self.assertEqual((data['Analysis']['pitch_hand'], data['foot_contact']['frame_number']), ('left', 5))
+        tab.pitch_hand_handler.return_value = False             # while a recording runs
+        tab.set_pitch_hand('right')
+        self.assertFalse(tab._apply_selected_calibration())
+        self.assertIn('停止錄影', tab.calibration_status.text())
+
+    def test_the_hand_corrected_last_on_either_page_counts(self):
+        tab = self.setup_tab()
+        self.analyse_delivery(tab, 'right', 'legacy')
+        path = self.folder / 'CF_test_BRandRapsodo.json'
+        path.write_text(json.dumps({'video_name': 'CF_test', 'video_name_2': 'CS_test', 'Keyframes': {'BR': {'frame': 9}},
+                                    'Analysis': {'pitch_hand': 'left', 'event_detection': self.module.EVENT_METHOD}}),
+                        encoding='utf-8')
+        result = (self.folder / 'CF_test_legacy_keyframes.json').stat()
+        for seconds, hand in ((-60, 'right'), (60, 'left')):
+            with self.subTest(later=seconds):
+                os.utime(path, (result.st_atime + seconds, result.st_mtime + seconds))
+                self.assertEqual(self.reload(tab), hand == 'left')      # analysed again with the other hand
+                self.assertEqual(tab.pitch_hand, hand)
 
     def test_method_switch_invalidates_cache_and_8point_changes_scale(self):
         tab = self.setup_tab()
@@ -389,6 +604,67 @@ class Video3DTests(unittest.TestCase):
         self.assertFalse(tab._apply_selected_calibration())
         self.assertFalse(tab._calibration_ready)
         self.assertFalse(tab.viewer3d.all_3d_frames)
+
+    def test_the_offset_is_found_by_itself_and_can_be_set_by_hand(self):
+        from Src.analysis.camera_sync import SideOffset
+        tab = self.setup_tab()
+        shown = lambda: (tab.offset_spin.value(), tab.offset_auto.isChecked(), tab.offset_spin.isEnabled())
+        self.assertEqual(shown(), (0, True, False))
+        # The first scan finds the skeletons, and with them that the side video is a frame ahead.
+        with patch('Src.analysis.camera_sync.measure_offset', return_value=1.2) as measure:
+            self.run_tab_frames(tab, passes=2)
+        self.assertEqual(measure.call_count, 1)
+        self.assertEqual((tab.frame_offset, tab.video_loader.frame_offset, *shown()), (1, 1, 1, True, False))
+        self.assertIn('快 20 ms（1.2 幀）', tab.offset_note.text())
+        meta = self.saved('pnp', 'keyframes')['Analysis']
+        self.assertEqual((meta['frame_offset'], meta['offset_source'], meta['offset_exact']), (1, 'measured', 1.2))
+        self.assertIsNone(tab.pose_estimater_2.getPersonDf(frame_num=0))
+        self.np.testing.assert_allclose(tab.pose_estimater_2.getPersonDf(frame_num=1, is_kpt=True),
+                                        self.points(0.)[1][1]['keypoints'])
+        for estimator in (tab.pose_estimater, tab.pose_estimater_2):
+            estimator.detectKpt.assert_not_called()     # from the skeletons of the first pass
+        self.assertFalse(self.reload(tab), 'the same pitch would be analysed every time')
+        self.assertEqual(shown(), (1, True, False))
+
+        # A number entered here is kept with the pitch, until 「自動」 is chosen again.
+        tab.offset_auto.click()
+        self.assertEqual(shown(), (1, False, True))
+        tab.offset_spin.setValue(4)
+        tab.offset_auto.click()
+        self.assertEqual(shown(), (1, True, False))     # what was measured is still known
+        tab.offset_auto.click()
+        self.assertTrue(self.reload(tab, offset=-1))
+        self.run_tab_frames(tab)
+        self.assertEqual(self.saved('pnp', 'keyframes')['Analysis']['offset_source'], 'hand')
+        self.assertFalse(self.reload(tab))
+        self.assertEqual(shown(), (-1, False, True))
+        with patch.object(self.module, 'side_offset_of_pitch', return_value=SideOffset(1, 'measured', 1.2)) as found:
+            tab.offset_auto.click()
+        self.assertFalse(found.call_args[0][-1])        # what was entered here does not count
+        self.assertEqual(shown(), (1, True, False))
+        self.assertFalse(tab._calibration_ready)        # to be applied
+
+    def test_a_scan_that_confirms_the_offset_is_not_repeated(self):
+        from Src.analysis.camera_sync import SideOffset
+        # Cameras that were in step know it better than skeletons that are half a frame off.
+        for known, measured, source in ((None, -.3, 'measured'), (SideOffset(0, 'recorded'), .8, 'recorded')):
+            with self.subTest(source):
+                tab = self.setup_tab()
+                if known:
+                    tab._show_offset(known)
+                with patch('Src.analysis.camera_sync.measure_offset', return_value=measured):
+                    self.run_tab_frames(tab)
+                self.assertIn('同步', tab.offset_note.text())
+                meta = self.saved('pnp', 'keyframes')['Analysis']
+                self.assertEqual((meta['frame_offset'], meta['offset_source']), (0, source))
+        self.assertFalse(self.reload(tab))
+
+    def test_nothing_is_repeated_when_the_skeletons_could_not_be_saved(self):
+        tab = self.setup_tab()      # without them the second pass would run the pose model again
+        with patch('Src.analysis.camera_sync.measure_offset', return_value=3.), \
+                patch.object(tab.viewer3d, 'save_to_json', side_effect=OSError('disk full')):
+            self.run_tab_frames(tab)
+        self.assertEqual((tab.frame_offset, tab._analysis_dirty), (0, True))
 
     def test_offset_rejects_boundary_clipping(self):
         tab = self.setup_tab()
@@ -441,6 +717,19 @@ class Video3DTests(unittest.TestCase):
         tab._play_timer.stop()
         self.assertFalse(tab._analysis_running)
         self.assertTrue(tab.viewer3d._camera_range_initialized)
+
+    def test_the_view_ends_close_to_the_skeleton_in_every_unit(self):
+        """With the F matrix one unit is 21.56 m: a fixed margin made the skeleton tiny."""
+        from Src.UI_Control.viewers.triangulate_3d_viewer import Triangulate3DViewer
+        skeleton = self.np.random.RandomState(3).uniform(-1., 1., (26, 3))  # metres
+        for viewer in (self.Viewer(self.rig_path, 'cs', 60.), Triangulate3DViewer(self.K, self.K, self.np.eye(3))):
+            self.viewers.append(viewer)
+            points = skeleton / viewer.metres_per_unit
+            viewer.all_3d_frames = {5: points}
+            viewer.fit_view()
+            for axis, shown in enumerate((viewer.view.camera._xlim, viewer.view.camera._ylim, viewer.view.camera._zlim)):
+                room = (shown[1] - shown[0] - self.np.ptp(points[:, axis])) * viewer.metres_per_unit
+                self.assertLess(abs(room), .25, type(viewer).__name__)
 
     def test_processed_pose_timeline_remapping(self):
         tab = self.setup_tab()
@@ -519,7 +808,7 @@ class Video3DTests(unittest.TestCase):
         tab._set_manual_event('foot_contact_frame')
         self.assertEqual(tab.foot_contact_frame, 5)
         self.assertIn('foot_contact_frame', tab._manual_events)
-        tab.toggleDetect()
+        tab.ui.startCodeBtn.click()
         self.assertFalse(tab._manual_events)
         self.assertIsNone(tab.foot_contact_frame)
         self.run_tab_frames(tab)
@@ -615,6 +904,29 @@ class Video3DTests(unittest.TestCase):
         actual = tab.pose_estimater_2.getPersonDf(frame_num=0, is_kpt=True)
         self.np.testing.assert_array_equal(actual, rows[0]['keypoints'])
 
+    def test_space_and_letters_play_and_step_whatever_has_the_focus(self):
+        from PyQt5.QtCore import QEvent, Qt
+        from PyQt5.QtGui import QKeyEvent
+        tab = self.setup_tab()
+        self.run_tab_frames(tab)
+        # The page is not shown here: its OpenGL view cannot be drawn without a screen.
+        press = lambda key: tab._keys.eventFilter(tab.ui.playBtn, QKeyEvent(QEvent.KeyPress, key, Qt.NoModifier))
+        with patch('Src.UI_Control.widgets.keyframe_navigation.QApplication') as app:
+            app.activeWindow.return_value, app.focusWidget.return_value = tab.window(), tab.ui.footContact_ptn
+            for playing in (True, False):
+                self.assertTrue(press(Qt.Key_Space))
+                self.assertEqual(tab.is_play, playing)
+            tab.ui.frameSlider.setValue(4)
+            self.assertTrue(press(Qt.Key_D))
+            self.assertEqual(tab.ui.frameSlider.value(), 5)
+            self.assertTrue(press(Qt.Key_A))
+            self.assertEqual(tab.ui.frameSlider.value(), 4)
+            self.assertFalse(press(Qt.Key_Q))
+            app.focusWidget.return_value = tab.offset_spin          # typing a number
+            self.assertFalse(press(Qt.Key_Space))
+            app.focusWidget.return_value, app.activeWindow.return_value = tab.ui.footContact_ptn, None    # a dialog
+            self.assertFalse(press(Qt.Key_D))
+
     def test_cancel_load_keeps_current_replay(self):
         tab = self.setup_tab()
         with patch.object(self.module.QFileDialog, 'getOpenFileName', return_value=('', '')), \
@@ -688,7 +1000,6 @@ class Video3DTests(unittest.TestCase):
                 self.skipTest('Local P02/P03/P04 poses are not available')
         finally:
             pitch.timer.stop()
-            self.app.removeEventFilter(pitch)
             pitch.close()
             pitch.deleteLater()
 

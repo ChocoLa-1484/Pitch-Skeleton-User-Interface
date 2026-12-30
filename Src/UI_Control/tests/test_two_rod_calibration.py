@@ -10,6 +10,7 @@ os.environ['QT_QPA_PLATFORM']='offscreen'
 sys.path.insert(0,str(Path(__file__).resolve().parents[3]))
 import cv2
 import numpy as np
+from PyQt5.QtWidgets import QApplication
 from Src.calibration.two_rod_calibration import (IDS,rod_target,fit_two_rod_rig,
     coverage_report,suggest_points,save_two_rod_rig)
 from Src.calibration.chessboard_cross.chessboard_extrinsic import load_rig
@@ -99,7 +100,7 @@ class UiTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         from Src.calibration import calibrate_two_rods as gui
-        cls.gui=gui; cls.app=gui.QApplication.instance() or gui.QApplication([])
+        cls.gui=gui; cls.app=QApplication.instance() or QApplication([])
 
     def test_fifteen_pair_import_runs_extractor_and_requires_confirmation(self):
         g=self.gui; cameras,_,_,_=fixture()

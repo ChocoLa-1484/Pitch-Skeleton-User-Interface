@@ -49,7 +49,6 @@ class VideoTreeTests(unittest.TestCase):
 
     def close_tab(self):
         self.tab.timer.stop()
-        self.app.removeEventFilter(self.tab)
         self.tab.close()
         self.tab.deleteLater()
         self.app.processEvents()
@@ -81,7 +80,6 @@ class VideoTreeTests(unittest.TestCase):
         errors = []
         with patch.object(self.tab.video_loader, "loadVideo") as load, \
                 patch.object(self.tab, "checkVideoLoad"), \
-                patch.object(self.tab, "display_roi_from_json"), \
                 patch.object(sys, "excepthook", lambda *exc: errors.append(exc[1])):
             self.click(first)
         self.assertEqual(errors, [])  # exceptions in Qt slots do not fail a test by themselves
@@ -130,6 +128,31 @@ class VideoTreeTests(unittest.TestCase):
         for left, right in zip(rects, rects[1:]):
             self.assertLess(left.right(), right.left())
 
+    def test_phase_names_stay_apart_and_inside_on_a_narrow_timeline(self):
+        from PyQt5.QtCore import Qt
+        from PyQt5.QtWidgets import QSlider, QWidget
+        from Src.UI_Control.widgets.phase_timeline import SliderColorOverlay, phase_segments
+        page = QWidget()
+        self.addCleanup(page.close)
+        page.resize(700, 60)
+        slider = QSlider(Qt.Horizontal, page)
+        slider.setRange(0, 539)
+        page.show()
+        for width in (640, 260):  # with the durations and without room for them
+            for events in ((200, 215, 237, 243), (2, 6, 9, 11), (505, 520, 532, 538)):
+                with self.subTest(width=width, events=events):
+                    slider.setGeometry(0, 0, width, 52)
+                    overlay = SliderColorOverlay(slider, phase_segments(*events, 180.), 180.)
+                    overlay.repaint()
+                    self.app.processEvents()
+                    rects = overlay.label_rects
+                    self.assertEqual(len(rects), 4)
+                    self.assertGreaterEqual(rects[0].left(), 0)
+                    self.assertLessEqual(rects[-1].right(), overlay.width())
+                    for left, right in zip(rects, rects[1:]):
+                        self.assertGreaterEqual(right.left() - left.right(), overlay.LABEL_GAP)
+                    overlay.deleteLater()
+
     def test_time_shows_whole_clip_and_labels_show_the_current_frame(self):
         self.load_fake_clip()
         self.tab.ui.skeletonVideoCheckBox.setChecked(False)
@@ -150,7 +173,7 @@ class VideoTreeTests(unittest.TestCase):
         self.tab.window().resize(1366, 768)
         self.tab.show()
         for label in (ui.footContact_label, ui.maxER_label, ui.release_label):
-            label.setText("第540幀（候選）")
+            label.setText("第540幀 候選")
         self.app.processEvents()
         for label in (ui.footContact_label, ui.maxER_label, ui.release_label):
             self.assertGreaterEqual(label.width(), label.sizeHint().width())

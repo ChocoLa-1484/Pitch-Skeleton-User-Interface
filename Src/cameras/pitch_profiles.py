@@ -6,16 +6,24 @@ pixels or assumes a left rig is the mirror image of the right rig.
 import copy
 import json
 import math
+import re
 from pathlib import Path
 
 import numpy as np
 
 from Src.calibration import calib_store
+from Src.calibration.camera_position import copy_reference_pictures
 from Src.analysis.analysis_io import atomic_json
+from Src.common.players import VENUE_CODES
 
 
 PROFILE_NAME = "pitch_camera_profiles.json"
 CONTEXT_NAME = "recording_context.json"
+# Folder of a venue, its name, and the methods saved there. Of two calibrations of one day
+# the chessboard comes first: it covers the whole picture, a wood frame only its middle.
+METRIC_SOURCES = (("chessboard", "棋盤格", ("pnp", "8point")), ("wood_frame", "木框", ("pnp",)),
+                  ("two_rods", "雙棒", ("8point",)))
+METHOD_NAMES = {"pnp": "PnP", "8point": "8Points", "legacy": "F 矩陣"}
 
 
 def profile_file():
@@ -136,19 +144,57 @@ def profile_serials(hand):
     return None
 
 
+def available_calibrations(front=None, side=None, folders=None):
+    """Real-size calibrations in these venue folders (default: the active venue), best first.
+
+    Each is {path, method, source, date, number, own}. Folder names give date and cameras
+    (<date>_CF<front>_CS<side>, a second one of that day with _2: ``number``). ``own``: made with
+    these two cameras; None when the folder does not say, and such calibrations come last. Those of
+    other cameras are left out.
+    """
+    found = []
+    for folder in folders or [calib_store.CALIB_DIR]:
+        for rank, (kind, title, methods) in enumerate(METRIC_SOURCES):
+            for order, method in enumerate(methods):
+                below = f"{method}/stereo.json" if kind == "chessboard" else "stereo.json"
+                paths = set(Path(folder, kind).glob("*/" + below)) | set(Path(folder, kind).glob(below))
+                for path in paths:
+                    name = path.parents[1 if kind == "chessboard" else 0].name
+                    dated = re.match(r"(\d{8})(?:_CF([^_]+))?(?:_CS([^_]+))?(?:_(\d+))?$", name)
+                    date, *serials, number = dated.groups() if dated else (None, None, None, None)
+                    known = None not in serials
+                    if known and front and side and serials != [str(front), str(side)]:
+                        continue
+                    number = int(number or 1)
+                    found.append(((known, date or "", -rank, -order, number, path.stat().st_mtime), {
+                        "path": path, "method": method, "source": title, "date": date, "number": number,
+                        "own": (True if front and side else None) if known else None}))
+    unique = {item["path"].resolve(): (key, item) for key, item in found}
+    return [item for _, item in sorted(unique.values(), key=lambda pair: pair[0], reverse=True)]
+
+
+def calibration_folders(folder, context=None):
+    """Venue folders that may hold a recording's calibration: its venue's, and a dataset's own."""
+    folder = Path(folder).resolve()
+    venue = VENUE_CODES.get(((context or {}).get("pitcher") or {}).get("recording_venue"))
+    venue = venue or next((part for part in reversed(folder.parts) if part in VENUE_CODES.values()), None)
+    if venue is None:
+        return [Path(calib_store.CALIB_DIR)]
+    beside = [parent / "Calibration" / venue for parent in folder.parents]
+    folders = [Path(calib_store.CALIB_ROOT, venue)] + [path for path in beside if path.is_dir()]
+    return list(dict.fromkeys(path.resolve() for path in folders))
+
+
 def calibration_path(hand, method):
     profile = get_profile(hand)
     configured = (profile or {}).get("calibrations", {}).get(method)
     if configured:
         return Path(configured)
     if profile and method != "legacy":
-        # The calibration center saves <venue>/chessboard/<date>_CF<front>_CS<side>/<method>/;
-        # the serials say which hand's camera pair it belongs to. Newest date wins.
-        pair = f"_CF{profile['front']}_CS{profile['side']}"
-        dated = sorted(path for path in Path(calib_store.CALIB_DIR).glob(f"chessboard/*/{method}/stereo.json")
-                       if path.parent.parent.name.endswith(pair))
-        if dated:
-            return dated[-1]
+        # The serials in the folder name say which hand's camera pair it belongs to. Newest date wins.
+        for item in available_calibrations(profile["front"], profile["side"]):
+            if item["own"] and item["method"] == method:
+                return item["path"]
     base = Path(calib_store.CALIB_DIR)
     # Existing right-hand defaults remain compatible. Left-hand defaults are
     # deliberately distinct and may not exist until that rig is calibrated.
@@ -205,16 +251,20 @@ def recording_calibration(folder, method):
     return path
 
 
-def save_recording_context(folder, hand, front, side, pitcher=None):
+def save_recording_context(folder, hand, front, side, pitcher=None, side_lag=None):
     """Always save hand/serials, even when calibration is not available yet.
 
-    ``pitcher`` (code, name, number, ... from the player roster) is optional.
+    ``pitcher`` (code, name, number, ... from the player roster) is optional. ``side_lag`` is how many
+    seconds after the front image the side image of the same frame is taken; recordings without it are
+    from before 2026-12-26, when the two videos could be many frames apart (see camera_sync).
     """
     hand = normalize_hand(hand)
     context = {"schema": "pitch_recording_v1", "pitch_hand": hand,
                "front": front, "side": side, "calibrations": {}, "warnings": []}
     if pitcher:
         context["pitcher"] = dict(pitcher)
+    if side_lag is not None:
+        context["side_lag_s"] = round(side_lag, 6)
     # The scale that was valid when this pitch was recorded, for replay later.
     context["side_cm_per_px"] = side_cm_per_px(hand)
     configured = get_profile(hand)
@@ -240,9 +290,11 @@ def save_recording_context(folder, hand, front, side, pitcher=None):
                     known = data["intrinsics"][role].get("serial_number")
                     if known and str(known) != str(serial):
                         raise ValueError("校正檔相機序號與錄影相機不符。")
-                data = json.loads(path.read_text(encoding="utf-8"))
+                data = {**json.loads(path.read_text(encoding="utf-8")), "snapshot_of": str(Path(path).resolve())}
                 name = "calibration_" + method + ".json"
             atomic_json(Path(folder) / name, data)
+            if method != "legacy":      # both camera views of the calibration, to notice a moved camera later
+                copy_reference_pictures(data, path, Path(folder) / name)
             context["calibrations"][method] = name
         except (ValueError, KeyError, TypeError, OSError) as exc:
             context["warnings"].append(method + ": " + str(exc))

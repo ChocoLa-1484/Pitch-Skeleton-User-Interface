@@ -246,6 +246,7 @@ class CalibWindow(QMainWindow):
     # The standalone window adds a 「相機設定」 tab like main.py's; calibrate.py embeds this
     # window as one step of its wizard and has its own camera page, so it turns this off.
     TUNING_TAB = True
+    distortion_locked = False    # what the last _calibrate() really used
 
     def __init__(self):
         super().__init__()
@@ -466,7 +467,7 @@ class CalibWindow(QMainWindow):
         # 5. 鏡頭：焦距本身不參與計算，只用來檢查 fx；長焦鎖住畸變才會改變結果
         self.lens_card, lay = self._card(5, "鏡頭（選填）",
                                          "焦距只用來檢查算出的 fx 是否合理；長焦（≥ 25 mm）估不出畸變，"
-                                         "會自動勾選鎖住畸變，這一項會影響結果。")
+                                         "會自動鎖住畸變（沒填焦距時依算出的 fx 判斷），這一項會影響結果。")
         lens_row = QHBoxLayout()
         self.spn_focal = QDoubleSpinBox()
         self.spn_focal.setRange(0.0, 500.0)
@@ -1514,9 +1515,27 @@ class CalibWindow(QMainWindow):
         return len(hit), missing
 
     def _calibrate(self):
-        """執行校正並計算每組樣本的誤差與傾斜角"""
+        """執行校正並計算每組樣本的誤差與傾斜角。
+
+        沒填鏡頭焦距時，算出來是長焦（≥ TELEPHOTO_MM）就改成鎖住畸變再算一次。實際採用的設定在
+        distortion_locked；這裡可能在背景執行緒，勾選框由 show_distortion_lock() 更新。"""
+        self.distortion_locked = self.chk_lock_dist.isChecked()
+        result = self._solve(self.distortion_locked)
+        if (not self.distortion_locked and not self.spn_focal.value()
+                and result[1][0, 0] * self.PIXEL_SIZE_MM >= self.TELEPHOTO_MM):
+            self.distortion_locked = True
+            result = self._solve(True)
+        return result
+
+    def show_distortion_lock(self):
+        """畸變是計算時自動鎖住的：勾起畫面上的選項並說明。"""
+        if self.distortion_locked and not self.chk_lock_dist.isChecked():
+            self.chk_lock_dist.setChecked(True)
+            self.log(f"算出的焦距是長焦（≥ {self.TELEPHOTO_MM:g} mm），畸變估不準，已鎖住畸變重新計算。")
+
+    def _solve(self, lock_distortion):
         flags, camera_matrix = 0, None
-        if self.chk_lock_dist.isChecked():
+        if lock_distortion:
             # 長焦鏡頭視角窄、幾乎沒有畸變，照片裡沒有足夠資訊估畸變，
             # 放著不鎖會估出不合理的係數（2026-10-08 正面 50 mm 的 k2 = 33.5），去畸變時反而把影像扭曲。
             # 同樣的原因，主點與 fx/fy 比例也估不準（2026-11-11 正面 50 mm 的 cy 偏離中心 186 px、
@@ -1619,6 +1638,7 @@ class CalibWindow(QMainWindow):
         QApplication.processEvents()
 
         rms, mtx, dist, per_image_rms, tilts = self._calibrate()
+        self.show_distortion_lock()
         verdict, problems, bad = self._assess(rms, per_image_rms, tilts, mtx)
 
         # 有異常樣本時，詢問是否剔除後重算
@@ -1780,18 +1800,11 @@ class CalibWindow(QMainWindow):
 
 
 def main():
-    from Src.UI_Control.widgets.appearance import configure_high_dpi
-    from Src.common.error_hook import install_error_hook
-    configure_high_dpi()   # follow Windows' 125% / 150% display scale, as main.py does
-    install_error_hook()
-    app = QApplication(sys.argv)
+    from Src.UI_Control.widgets.appearance import fit_to_screen, tool_application
+    app = tool_application(sys.argv)
     app.setFont(QFont("Microsoft JhengHei", 12))
     window = CalibWindow()
-    screen = app.primaryScreen()
-    if screen is not None:  # never open larger than the screen's free area
-        area = screen.availableGeometry()
-        window.resize(min(1400, int(area.width() * 0.96)), min(920, int(area.height() * 0.94)))
-        window.move(area.center() - window.rect().center())
+    fit_to_screen(window, 1400, 920)
     window.show()
     sys.exit(app.exec_())
 

@@ -15,7 +15,8 @@ from Src.analysis.analysis_io import atomic_json
 
 ROSTER_FILE = DB_DIR / "Players" / "players.json"
 SCHEMA = "player_roster_v1"
-FIELDS = ("code", "name", "english_name", "hand", "venue", "note")
+FIELDS = ("code", "name", "english_name", "hand", "height_cm", "venue", "note")
+HEIGHT_CM = (100., 230.)  # optional; turns the 2D page's body heights into centimetres and m/s
 # Where the player is recorded; the editor offers these, other saved values are kept.
 VENUES = ("成大牛棚", "台鋼牛棚", "高雄長庚", "實驗室")
 # Folder name of each venue (ASCII, so OpenCV can open the videos).
@@ -75,7 +76,25 @@ def normalize_player(player):
         raise ValueError(f"{UNNAMED} 保留給沒有名字的舊錄影，請換一個英文名字。")
     if player["hand"] not in HANDS:
         raise ValueError("投球手別必須是右投、左投或兩手。")
+    player["height_cm"] = _height(player["height_cm"])
     return player
+
+
+def _height(text):
+    if not text:
+        return None
+    try:
+        height = float(text)
+    except ValueError:
+        height = 0.
+    if not HEIGHT_CM[0] <= height <= HEIGHT_CM[1]:
+        raise ValueError(f"身高須在 {HEIGHT_CM[0]:.0f}–{HEIGHT_CM[1]:.0f} 公分之間，不知道就留白：{text!r}")
+    return height
+
+
+def find_player(players, code):
+    """The player whose recordings are in the folder <code>, or None."""
+    return next((p for p in players if p["code"].lower() == str(code).lower()), None)
 
 
 def name_to_code(english_name):

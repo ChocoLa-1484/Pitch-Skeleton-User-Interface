@@ -9,7 +9,7 @@ from Src.common.players import (load_roster, save_roster, normalize_player, uniq
 
 
 class PlayerEditDialog(QDialog):
-    """Chinese name, English name (filled in automatically, editable), hand, venue, note.
+    """Chinese name, English name (filled in automatically, editable), hand, height, venue, note.
 
     The English name without spaces becomes the recording folder name. It can be changed
     until the player has recordings; after that the folder name stays.
@@ -39,6 +39,11 @@ class PlayerEditDialog(QDialog):
                              "兩手：選這位選手時不改目前的左右投，投球分析中由「自動偵測」切換。")
         if player:
             self.hand.setCurrentIndex(self.hand.findData(player["hand"]))
+        height = (player or {}).get("height_cm")
+        self.body_height = QLineEdit(f"{height:g}" if height else "")
+        self.body_height.setPlaceholderText("公分，可留白")
+        self.body_height.setToolTip("2D 頁用身高把影像換算成公分與 m/s（跨步長度、出手高度、手腕速度…）。\n"
+                               "留白時仍以「佔身高的百分比」顯示。")
         self.venue = QComboBox()
         self.venue.addItem("（未指定）", "")
         for venue in VENUES:
@@ -52,6 +57,7 @@ class PlayerEditDialog(QDialog):
         form.addRow("英文名字 *", self.english)
         form.addRow("錄影資料夾", self.folder)
         form.addRow("投球手別", self.hand)
+        form.addRow("身高", self.body_height)
         form.addRow("場地", self.venue)
         form.addRow("備註", self.note)
         if self.code_locked:
@@ -94,7 +100,8 @@ class PlayerEditDialog(QDialog):
     def accept(self):
         code = self._code()
         player = {"code": code, "name": self.name.text(), "english_name": self.english.text(),
-                  "hand": self.hand.currentData(), "venue": self.venue.currentData(),
+                  "hand": self.hand.currentData(), "height_cm": self.body_height.text(),
+                  "venue": self.venue.currentData(),
                   "note": self.note.text()}
         try:
             player = normalize_player(player)

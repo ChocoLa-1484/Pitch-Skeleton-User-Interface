@@ -15,16 +15,19 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from PyQt5.QtWidgets import (
-    QApplication, QComboBox, QFileDialog, QHBoxLayout, QLabel, QMainWindow,
+    QComboBox, QFileDialog, QHBoxLayout, QLabel, QMainWindow,
     QMessageBox, QPushButton, QTextEdit, QVBoxLayout, QWidget,
 )
 
+from Src.UI_Control.widgets.appearance import ask_save_path, fit_to_screen
 from Src.calibration import calib_store
 from Src.calibration.calibrate import Job
 from Src.calibration.calibrate_manual_coordinates import AnnotationCanvas
 from Src.calibration.calibrate_wood_frame import load_intrinsic_choices, read_image
 from Src.calibration.calibration_workflow import save_json, validate_intrinsic
-from Src.calibration.wood_frame import validate_target, wood_frame_target
+from Src.calibration.wood_frame import (
+    corrected_points, faces_angle, keep_old_session, outdated_target, validate_target, wood_frame_target,
+)
 from Src.calibration.wood_frame_geometry import POINT_IDS, SESSION_SCHEMA, fit_wood_frame_geometry
 from Src.calibration.wood_frame_aruco import detect_frame_markers, marker_config
 
@@ -32,6 +35,8 @@ from Src.calibration.wood_frame_aruco import detect_frame_markers, marker_config
 def fit_session(document):
     if not isinstance(document, dict) or document.get("schema") != SESSION_SCHEMA:
         raise ValueError("需要 wood_frame_geometry_session_v1 工作階段。")
+    if outdated_target(document.get("target") or {}):
+        raise ValueError("這個工作階段用的是舊版木框座標（側面板放錯邊）；請先用視窗載入，核對角點後重新儲存。")
     return fit_wood_frame_geometry(document["camera"], document["views"],
                                    target=document.get("target"), min_views=5,
                                    max_rms_px=document.get("max_rms_px", 3.))
@@ -41,7 +46,7 @@ class WoodFrameGeometryWindow(QMainWindow):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("木框雙面幾何／非 90° 校正")
-        self.resize(1150, 900)
+        fit_to_screen(self, 1150, 900)
         self.entries, self.views = {}, []
         self.index = 0
         self.target = wood_frame_target()
@@ -69,8 +74,8 @@ class WoodFrameGeometryWindow(QMainWindow):
         layout.addLayout(row)
         geometry = QLabel(
             "實體編號（不是螢幕左右）：正面 F1 左上 (0,232,0)、F2 右上 (232,232,0)、F3 右下、F4 左下。\n"
-            "側面 S1 上方靠接縫 (363,232,106)、S2 上方遠端 (363,232,338)、S3 下方遠端、S4 下方靠接縫；單位 mm，厚度已包含。\n"
-            "DICT_4X4_50：正面 ID 0（逆時針 90°）、側面 ID 1（原方向）。匯入後自動辨識八個黑色外框角點。\n"
+            "側面 S1 左上、靠接縫 (363,232,-106)、S2 右上 (363,232,-338)、S3 右下、S4 左下；側面板往後，Z 為負；單位 mm，厚度已包含。\n"
+            "DICT_4X4_50：正面 ID 0、側面 ID 1，兩張都是逆時針轉 90° 貼上。匯入後自動辨識八個黑色外框角點。\n"
             "滑鼠滾輪放大，中鍵拖曳；請核對疊圖，選編號後可手動修正。")
         geometry.setWordWrap(True)
         layout.addWidget(geometry)
@@ -80,8 +85,8 @@ class WoodFrameGeometryWindow(QMainWindow):
         self.canvas.clicked.connect(self.mark_point)
         layout.addWidget(self.canvas, 1)
         row = QHBoxLayout()
-        self.add_button("上一張", lambda: self.move(-1), row)
-        self.add_button("下一張", lambda: self.move(1), row)
+        self.add_button("上一張", lambda: self.step(-1), row)
+        self.add_button("下一張", lambda: self.step(1), row)
         self.point = QComboBox()
         self.point.addItems(POINT_IDS)
         row.addWidget(QLabel("下一個標記"))
@@ -258,7 +263,7 @@ class WoodFrameGeometryWindow(QMainWindow):
         self.update_progress()
         self.autosave()
 
-    def move(self, offset):
+    def step(self, offset):
         if self.views:
             self.index = min(len(self.views) - 1, max(0, self.index + offset))
             self.show_view()
@@ -299,7 +304,7 @@ class WoodFrameGeometryWindow(QMainWindow):
 
     def save_session(self):
         default = self.session_path or Path(calib_store.CALIB_DIR) / "wood_frame" / "geometry_session.json"
-        path, _ = QFileDialog.getSaveFileName(self, "儲存標記工作階段", str(default), "JSON (*.json)")
+        path = ask_save_path(self, "儲存標記工作階段", default)
         if path:
             try:
                 save_json(path, self.document())
@@ -337,14 +342,25 @@ class WoodFrameGeometryWindow(QMainWindow):
                     if (name not in POINT_IDS or xy.shape != (2,) or not np.isfinite(xy).all()
                             or np.any(xy < 0) or np.any(xy >= view["image_size"])):
                         raise ValueError("照片包含無效的控制點或像素座標。")
+            old = outdated_target(data["target"])
+            if old:
+                keep_old_session(path)
             key = str(data.get("camera_key", "camera"))
             self.entries = {key: data["camera"]}
             self.intrinsics.clear()
             self.intrinsics.addItem(key)
             self.views, self.target = data["views"], data["target"]
             self.index, self.session_path = 0, Path(path)
+            if old:
+                self.target = wood_frame_target()
+                for view in self.views:
+                    found = ((view.get("aruco_detection") or {}).get("cs") or {}).get("points")
+                    view["points"] = corrected_points(view["points"], found, old)
             self.invalidate_result()
             self.show_view()
+            if old:
+                self.summary.setPlainText("這個工作階段用的是舊版木框座標（側面板放錯邊），已改成正確座標；請核對八點後重新儲存。")
+                self.detect_aruco_views(list(range(len(self.views))))
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
             self.fail(exc)
 
@@ -378,17 +394,17 @@ class WoodFrameGeometryWindow(QMainWindow):
             fit = self.result["metadata"]["geometry_calibration"]
             self.result["metadata"]["geometry_source_session"] = str(self.session_path.resolve())
             self.summary.setPlainText(
-                "完成 {} 張。依實體點序定義的兩面法向角 {:.3f}°；重投影 RMS {:.3f} px，最差照片 {:.3f} px。\n"
+                "完成 {} 張。木框兩面夾角 {:.2f}°（垂直是 90°）；重投影 RMS {:.3f} px，最差照片 {:.3f} px。\n"
                 "請匯出 target.json，回到「木框 PnP」載入此幾何，再拍雙機外參照片。\n"
                 "正面座標／兩面各自尺寸保持實測值；此誤差是擬合結果，另用未參與校正的已知長度驗證。\n工作階段：{}".format(
-                    fit["view_count"], fit["normal_angle_deg"], fit["rms_px"], fit["max_view_rms_px"], self.session_path))
+                    fit["view_count"], faces_angle(self.result), fit["rms_px"], fit["max_view_rms_px"], self.session_path))
             self.export_button.setEnabled(True)
         job.deleteLater()
 
     def export_target(self):
         if self.result is None:
             return
-        path, _ = QFileDialog.getSaveFileName(self, "匯出修正後木框幾何", str(Path(calib_store.CALIB_DIR) / "wood_frame" / "target.json"), "JSON (*.json)")
+        path = ask_save_path(self, "匯出修正後木框幾何", Path(calib_store.CALIB_DIR) / "wood_frame" / "target.json")
         if path:
             try:
                 save_json(path, self.result)
@@ -418,7 +434,8 @@ def main(argv=None):
         return 0
     if args.output:
         parser.error("--output 需要 --session")
-    app = QApplication.instance() or QApplication(sys.argv)
+    from Src.UI_Control.widgets.appearance import tool_application
+    app = tool_application(sys.argv)
     window = WoodFrameGeometryWindow()
     window.show()
     return app.exec_()

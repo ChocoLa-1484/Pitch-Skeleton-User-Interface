@@ -42,7 +42,7 @@ def align_pitch_layout(ui):
         header_widget.setLayout(header)
         header_widget.setFixedHeight(34)
         grid.addWidget(header_widget, 0, column)
-        view.setMinimumSize(280, 190)
+        view.setMinimumSize(280, 165)
         view.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
         grid.addWidget(view, 1, column)
         grid.setColumnStretch(column, 1)
@@ -69,9 +69,14 @@ def align_pitch_layout(ui):
 
     keyframes = QHBoxLayout()
     keyframes.setSpacing(8)
-    ui.FC_label_unit.setText('°\ncm')
-    ui.MER_label_unit.setText('°\n')
-    ui.BR_label_unit.setText('m/s\ncm')
+    # The numbers and units are filled in by the tab; the throwing hand's name as well.
+    ui.FC_label_2.setText('跨步長度:\n前膝彎曲:')
+    ui.MER_label_2.setText('肩外旋角度:\n時間點:')
+    for widget in (ui.MER_label, ui.MER_label_2, ui.MER_label_unit):
+        widget.setToolTip('時間點：前導腳著地是 0 %，球離手是 100 %。')
+    ui.BR_label_2.setText('右手腕速度:\n出手點距離:')
+    for unit in (ui.FC_label_unit, ui.MER_label_unit, ui.BR_label_unit):
+        unit.setText('\n')
     for old, title, view, metrics, button, label in (
             (ui.verticalLayout_2, ui.FC, ui.fcView, ui.horizontalLayout_10, ui.footContact_ptn, ui.footContact_label),
             (ui.verticalLayout_7, ui.MER, ui.merView, ui.horizontalLayout_16, ui.maxER_ptn, ui.maxER_label),

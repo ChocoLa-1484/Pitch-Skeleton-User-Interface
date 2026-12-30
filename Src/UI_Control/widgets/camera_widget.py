@@ -258,7 +258,8 @@ class PoseCameraTabControl(QWidget):
         thread = self.camera.video_thread
         if thread is not None:
             try:
-                save_recording_context(output_dir, self.camera.pitch_hand, thread.serial_front, thread.serial_side)
+                save_recording_context(output_dir, self.camera.pitch_hand, thread.serial_front, thread.serial_side,
+                                       side_lag=getattr(thread, 'side_lag_s', None))
             except (ValueError, OSError) as exc:
                 # Only the cameras' hand and calibration note beside the videos; record anyway.
                 print(f"[Record] 未存相機資訊：{exc}")

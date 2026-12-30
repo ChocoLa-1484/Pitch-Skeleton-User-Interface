@@ -10,6 +10,7 @@ os.environ["QT_QPA_PLATFORM"] = "offscreen"
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
 import numpy as np
+from PyQt5.QtWidgets import QApplication
 
 
 class CalibrationCaptureTests(unittest.TestCase):
@@ -22,7 +23,7 @@ class CalibrationCaptureTests(unittest.TestCase):
         import Src.calibration.calibrate as calibrate
         cls.calib = calib
         cls.gui = calibrate
-        cls.app = calibrate.QApplication.instance() or calibrate.QApplication([])
+        cls.app = QApplication.instance() or QApplication([])
 
     def collector(self):
         with patch.object(self.calib, "list_cameras", return_value=[]), \
@@ -200,6 +201,15 @@ class CalibrationCaptureTests(unittest.TestCase):
             self.assertEqual(window.front_combo.currentText(), "oldF")
             self.assertEqual(window.side_combo.currentText(), "oldS")
 
+    def test_without_saved_roles_the_intrinsics_tell_front_from_side(self):
+        entries = {"1side": {"view": "CS"}, "2front": {"view": "CF"}}
+        with patch.object(self.calib, "list_cameras", return_value=[]), \
+             patch.object(self.gui, "profile_serials", return_value=None), \
+             patch.object(self.gui.calib_store, "load_roles", return_value=None), \
+             patch.object(self.gui.calib_store, "load_intrinsics", return_value=entries):
+            window = self.gui.CalibrationWindow()
+        self.addCleanup(window.close)
+        self.assertEqual((window.front_combo.currentText(), window.side_combo.currentText()), ("2front", "1side"))
 
     def test_camera_settings_tab_opens_the_selected_pair_and_frees_it_for_the_wizard(self):
         with patch.object(self.calib, "list_cameras", return_value=[("A", "model"), ("B", "model")]),              patch.object(self.gui.calib_store, "load_roles", return_value=None),              patch.object(self.gui.calib_store, "load_intrinsics", return_value={}):

@@ -28,6 +28,12 @@ else:
 from Src.UI_Control.rendering.vis_image import ImageDrawer as SkeletonImageDrawer
 
 
+def _measured(value):
+    """A per-frame value as a number, None when it was not measured (missing, [] or NaN)."""
+    value = np.asarray([] if value is None else value, float).reshape(-1)
+    return float(value[0]) if len(value) and np.isfinite(value[0]) else None
+
+
 class ImageDrawer(SkeletonImageDrawer):
     def __init__(self, pose_estimater: PoseEstimater=None, pose_analyzer:PoseAnalyzer=None, angle_name:str = "右手肘",angle_name2:str="右腋窩"):
         self.font_path = os.path.join(application_path, 'R-PMingLiU-TW-2.ttf')
@@ -49,6 +55,7 @@ class ImageDrawer(SkeletonImageDrawer):
         self.keyframe_shoulder_angle = None
         self.keyframe_wrist_speed = None
         self.keyframe_extension_distance = None
+        self.release_seen = True  # the hand was in sight at release; else nothing is measured at it
         # 指標文字框位置微調：可全域調整上下與左右位移
         self.metric_offset_x = 150
         self.metric_offset_y = -120
@@ -185,49 +192,6 @@ class ImageDrawer(SkeletonImageDrawer):
             cv2.line(img, (f_kptx, f_kpty), (s_kptx, s_kpty), (0, 255, 0), 5)
 
         return img
-
-    def draw_extended_angle(self, img, p1, p2, p3, offset=50, return_angle=False):
-        """
-        p1: 支點1 (例如肩膀)，欲凸出的方向
-        p2: 關節中心 (例如手肘)
-        p3: 支點2 (例如手腕)
-        offset: 凸出去的距離 (像素)
-        """
-        # 轉為 numpy 陣列
-        p1, p2, p3 = np.array(p1[:2]), np.array(p2[:2]), np.array(p3[:2])
-
-        # 1. 計算向量
-        v1 = p1 - p2
-
-        # 2. 單位化
-        v1_unit = v1 / np.linalg.norm(v1)
-
-        # 3. 定義延伸線的終點
-        # 重點：沿著骨骼的方向「反向」延伸或延伸出關節點
-        # 這裡我們讓它從關節點 p2 出發，往 p1 和 p3 的方向畫出長度為 offset 的線
-        ext_p3 = p2 - v1_unit * offset  # 這條線是往反方向延伸，讓 V 字型更明顯
-
-        # 4. 繪製兩條紅色的線 (組成一個 V 字型)
-        # 線條起點都是關節中心 p2
-        cv2.line(img, tuple(p2.astype(int)), tuple(p1.astype(int)), (0, 0, 255), 7, cv2.LINE_AA)
-        cv2.line(img, tuple(p2.astype(int)), tuple(p3.astype(int)), (0, 0, 255), 7, cv2.LINE_AA)
-        cv2.line(img, tuple(p2.astype(int)), tuple(ext_p3.astype(int)), (0, 0, 255), 7, cv2.LINE_AA)
-        if return_angle:
-            angle = self._calculate_angle_between_vectors(ext_p3 - p2, p3 - p2)
-            return img, int(angle)
-        return img
-    
-    def _calculate_angle_between_vectors(self, v1: np.ndarray, v2: np.ndarray):
-        """計算兩向量夾角（度）。若向量長度為 0，回傳 None。"""
-        norm_v1 = np.linalg.norm(v1)
-        norm_v2 = np.linalg.norm(v2)
-        if norm_v1 == 0 or norm_v2 == 0:
-            return None
-
-        cos_theta = np.dot(v1, v2) / (norm_v1 * norm_v2)
-        cos_theta = np.clip(cos_theta, -1.0, 1.0)
-        angle_deg = np.degrees(np.arccos(cos_theta))
-        return float(angle_deg)
 
     def draw_styled_metric(self, img, point, label, value, unit="", direction='right',
                            value_color=(255, 255, 255), label_color=(220, 220, 220),
@@ -383,9 +347,18 @@ class ImageDrawer(SkeletonImageDrawer):
                         cv2.FONT_HERSHEY_COMPLEX, 3.5, (0, 255, 0), 3)
         return img
 
+    def _draw_3d_bend(self, img, keypoints, joints, label, frame_num, **style):
+        """The bend at the middle joint (0 = straight) as it is in 3D, nothing when that was not measured.
+        The front leg bends towards the front camera: the angle in the picture would mean little."""
+        angle = _measured(self.pose_analyzer.joint_angle_3d(frame_num, *joints))
+        if angle is None:
+            return img
+        img = self.draw_extended_angle(img, *(keypoints[joint] for joint in joints), offset=80)
+        return self.draw_styled_metric(img, keypoints[joints[1]], label, f"{180 - angle:.0f}", "°", **style)
+
     def _drawKeyframeFootContact(self, img: np.ndarray, frame_num: int, start_frame: int = 1) -> np.ndarray:
         """
-        繪製第一個關鍵幀的信息：肩髖分離角度 + 跨步距離
+        繪製第一個關鍵幀的信息：肩髖分離角度、投球手肘與前膝的彎曲、跨步距離
         """
         self.keyframe_shoulder_hip_angle = None
         self.keyframe_stride_distance = None
@@ -403,18 +376,22 @@ class ImageDrawer(SkeletonImageDrawer):
                 _, shoulder_hip_angle = self.pose_analyzer.get_frame_angleOrSpeed_data(
                     frame_num, speed_name="shoulder_hiple_angle"
                 )
+                shoulder_hip_angle = _measured(shoulder_hip_angle)
                 if shoulder_hip_angle is not None and keypoints is not None:
-                    # 確保轉換為數字
-                    if isinstance(shoulder_hip_angle, (list, tuple, np.ndarray)):
-                        shoulder_hip_angle = int(shoulder_hip_angle[0])
-                    else:
-                        shoulder_hip_angle = int(shoulder_hip_angle)
+                    shoulder_hip_angle = int(shoulder_hip_angle)
                     self.keyframe_shoulder_hip_angle = shoulder_hip_angle
                     hip_center = keypoints[19]
                     img = self.draw_styled_metric(img, hip_center, "肩髖分離角度", shoulder_hip_angle, "°", direction='left', offset_y=100)
             except Exception as e:
                 print(f"Error getting shoulder_hip_angle: {e}")
             
+            if keypoints is not None:
+                joints = self.pitch_joints
+                img = self._draw_3d_bend(img, keypoints, (joints.shoulder, joints.elbow, joints.wrist), "肘彎曲",
+                                         frame_num, direction='left', offset_y=-150)
+                img = self._draw_3d_bend(img, keypoints, (joints.ankle, joints.knee, joints.hip), "前膝彎曲",
+                                         frame_num, direction='right', offset_y=-150)
+
             # 獲取跨步距離
             try:
                 base_x = self._get_baseline_right_ankle_x()
@@ -422,7 +399,6 @@ class ImageDrawer(SkeletonImageDrawer):
                 if stride_distance is not None and keypoints is not None:
                     self.keyframe_stride_distance = float(stride_distance)
                     metric = getattr(self.pose_analyzer.viewer3D, 'metric', False)
-                    joints = self.pitch_joints
                     foot = keypoints[self.pose_analyzer.viewer3D.heel if metric else joints.ankle]
                     if base_x is not None and np.isfinite(foot[0]) and np.isfinite(foot[1]):
                         pts = np.array([
@@ -432,13 +408,7 @@ class ImageDrawer(SkeletonImageDrawer):
                             (int(foot[0]), int(foot[1]) + 70)
                         ], dtype=np.int32).reshape((-1, 1, 2))
                         cv2.polylines(img, [pts], False, (219, 124, 28), 5, cv2.LINE_AA)
-                    img, elbow_angle = self.draw_extended_angle(img, keypoints[joints.shoulder], keypoints[joints.elbow], keypoints[joints.wrist], offset=80, return_angle=True)
-                    img, knee_angle = self.draw_extended_angle(img, keypoints[joints.ankle], keypoints[joints.knee], keypoints[joints.hip], offset=80, return_angle=True)
-                                        
                     img = self.draw_styled_metric(img, foot, "後腳3D位移" if metric else "跨步距離", f"{stride_distance*100:.1f}", "cm", direction='right')
-                    if elbow_angle is not None and knee_angle is not None:
-                        img = self.draw_styled_metric(img, keypoints[joints.elbow], "肘彎曲", f"{elbow_angle}", "°", direction='left', offset_y=-150)
-                        img = self.draw_styled_metric(img, keypoints[joints.knee], "膝彎曲", f"{knee_angle}", "°", direction='right', offset_y=-150)
             except Exception as e:
                 print(f"Error calculating stride distance: {e}")
         
@@ -449,7 +419,7 @@ class ImageDrawer(SkeletonImageDrawer):
 
     def _drawKeyframeMaxShoulderER(self, img: np.ndarray, frame_num: int) -> np.ndarray:
         """
-        繪製第二個關鍵幀的信息：最大肩外旋角度
+        繪製第二個關鍵幀的信息：最大肩外旋角度（公制校正為手臂平面與軀幹的夾角）、前膝的彎曲
         """
         self.keyframe_shoulder_angle = None
         try:
@@ -460,22 +430,22 @@ class ImageDrawer(SkeletonImageDrawer):
                 _, shoulder_angle = self.pose_analyzer.get_frame_angleOrSpeed_data(
                     frame_num, speed_name="shoulder_angle"
                 )
+                shoulder_angle = _measured(shoulder_angle)
                 if shoulder_angle is not None and keypoints is not None:
-                    # 確保轉換為數字
-                    if isinstance(shoulder_angle, (list, tuple, np.ndarray)):
-                        shoulder_angle = int(shoulder_angle[0])
-                    else:
-                        shoulder_angle = int(shoulder_angle)
+                    shoulder_angle = int(shoulder_angle)
                     self.keyframe_shoulder_angle = shoulder_angle
                     joints = self.pitch_joints
                     elbow = keypoints[joints.elbow]
                     img = self.draw_extended_angle(img, keypoints[joints.wrist], elbow, (elbow[0] + (100 if joints.wrist == 10 else -100), elbow[1]), offset=0)
-                    img, knee_angle = self.draw_extended_angle(img, keypoints[joints.ankle], keypoints[joints.knee], keypoints[joints.hip], offset=80, return_angle=True)
-                    img = self.draw_styled_metric(img, keypoints[joints.shoulder], "最大肩外旋角度", shoulder_angle, "°", direction='left')
-                    if knee_angle is not None:
-                        img = self.draw_styled_metric(img, keypoints[joints.knee], "膝彎曲", f"{knee_angle}", "°", direction='right')
+                    metric = getattr(self.pose_analyzer.viewer3D, 'metric', False)
+                    img = self.draw_styled_metric(img, keypoints[joints.shoulder], "手臂平面/軀幹角" if metric else "最大肩外旋角度",
+                                                  shoulder_angle, "°", direction='left')
             except Exception as e:
                 print(f"Error getting shoulder_angle: {e}")
+            if keypoints is not None:
+                joints = self.pitch_joints
+                img = self._draw_3d_bend(img, keypoints, (joints.ankle, joints.knee, joints.hip), "前膝彎曲",
+                                         frame_num, direction='right')
         
         except Exception as e:
             print(f"Error in _drawKeyframeMaxShoulderER: {e}")
@@ -484,66 +454,53 @@ class ImageDrawer(SkeletonImageDrawer):
 
     def _drawKeyframeRelease(self, img: np.ndarray, frame_num: int, start_frame: int = 1) -> np.ndarray:
         """
-        繪製第三個關鍵幀的信息：最大手腕速度
+        繪製第三個關鍵幀（出手）的信息：手腕軌跡、手腕速度、出手點距離、前膝彎曲。
+        出手時手被擋住（release_seen 為 False）就沒有手腕位置可量，只留軌跡和前膝彎曲。
         """
         self.keyframe_wrist_speed = None
         self.keyframe_extension_distance = None
+        joints = self.pitch_joints
+        img = self._draw_keypoint_trajectory(img, frame_num, kpt_index=joints.wrist, start_frame=start_frame)
+        keypoints = self.pose_estimater.getPersonDf(frame_num=frame_num, is_select=True, is_kpt=True)
+        if keypoints is None:
+            return img
+        if self.release_seen:
+            img = self._draw_wrist_at_release(img, frame_num, keypoints)
+        return self._draw_3d_bend(img, keypoints, (joints.ankle, joints.knee, joints.hip), "前膝彎曲",
+                                  frame_num, direction='right', offset_y=100)
+
+    def _draw_wrist_at_release(self, img, frame_num, keypoints):
+        wrist, joints = keypoints[self.pitch_joints.wrist], self.pitch_joints
         try:
-            keypoints = self.pose_estimater.getPersonDf(frame_num=frame_num, is_select=True, is_kpt=True)
-            joints = self.pitch_joints
-            
-            try:
-                # 繪製投球手腕軌跡
-                img = self._draw_keypoint_trajectory(img, frame_num, kpt_index=joints.wrist, start_frame=start_frame)
-            except Exception as e:
-                print(f"Error drawing wrist trajectory: {e}")
-
-            # 獲取手腕速度
-            try:
-                _, wrist_speed = self.pose_analyzer.get_frame_angleOrSpeed_data(
-                    frame_num, speed_name="wrist_speed"
-                )
-                if wrist_speed is not None and keypoints is not None:
-                    # 確保轉換為數字
-                    if isinstance(wrist_speed, (list, tuple, np.ndarray)):
-                        wrist_speed = float(wrist_speed[0])
-                    else:
-                        wrist_speed = float(wrist_speed)
-                    self.keyframe_wrist_speed = wrist_speed
-                    img = self.draw_styled_metric(img, keypoints[joints.wrist], "手腕速度", f"{wrist_speed:.1f}", "m/s", direction='left')
-            except Exception as e:
-                print(f"Error getting wrist_speed: {e}")
-
-            # 獲取出手點距離
-            try:
-                extension_distance = self._calculate_extension_distance(frame_num)
-                if extension_distance is not None and keypoints is not None:
-                    base_x = self._get_baseline_right_ankle_x()
-                    if base_x is not None:
-                        wrist_x, ankle_y = int(keypoints[joints.wrist][0]), int(keypoints[joints.ankle][1])
-                        pts = np.array([
-                            (int(base_x), ankle_y - 800),
-                            (int(base_x), ankle_y - 830),
-                            (wrist_x, ankle_y - 830),
-                            (wrist_x, ankle_y - 800)
-                        ], dtype=np.int32).reshape((-1, 1, 2))
-                        cv2.polylines(img, [pts], False, (12, 170, 200), 5, cv2.LINE_AA)
-                    img, knee_angle = self.draw_extended_angle(img, keypoints[joints.ankle], keypoints[joints.knee], keypoints[joints.hip], offset=80, return_angle=True)
-                    img = self.draw_styled_metric(
-                        img, keypoints[joints.wrist], "初始腳跟至手腕3D距離" if getattr(self.pose_analyzer.viewer3D, 'metric', False) else "出手點距離", f"{extension_distance*100:.1f}", "cm",
-                        direction='right', value_color=(255, 255, 0), label_color=(255, 255, 0)
-                    )    
-                    self.keyframe_extension_distance = float(extension_distance)        
-                    if knee_angle is not None:
-                        img = self.draw_styled_metric(img, keypoints[joints.knee], "膝彎曲", f"{knee_angle}", "°", direction='right', offset_y=100)
-            except Exception as e:
-                print(f"Error calculating extension distance: {e}")
-        
+            _, wrist_speed = self.pose_analyzer.get_frame_angleOrSpeed_data(frame_num, speed_name="wrist_speed")
+            wrist_speed = _measured(wrist_speed)
+            if wrist_speed is not None:
+                self.keyframe_wrist_speed = wrist_speed
+                img = self.draw_styled_metric(img, wrist, "手腕速度", f"{wrist_speed:.1f}", "m/s", direction='left')
         except Exception as e:
-            print(f"Error in _drawKeyframeRelease: {e}")
-        
+            print(f"Error getting wrist_speed: {e}")
+        try:
+            extension_distance = self._calculate_extension_distance(frame_num)
+            if extension_distance is not None:
+                base_x = self._get_baseline_right_ankle_x()
+                if base_x is not None:
+                    ankle_y = int(keypoints[joints.ankle][1])
+                    pts = np.array([
+                        (int(base_x), ankle_y - 800),
+                        (int(base_x), ankle_y - 830),
+                        (int(wrist[0]), ankle_y - 830),
+                        (int(wrist[0]), ankle_y - 800)
+                    ], dtype=np.int32).reshape((-1, 1, 2))
+                    cv2.polylines(img, [pts], False, (12, 170, 200), 5, cv2.LINE_AA)
+                metric = getattr(self.pose_analyzer.viewer3D, 'metric', False)
+                img = self.draw_styled_metric(
+                    img, wrist, "初始腳跟至手腕3D距離" if metric else "出手點距離", f"{extension_distance*100:.1f}", "cm",
+                    direction='right', value_color=(255, 255, 0), label_color=(255, 255, 0))
+                self.keyframe_extension_distance = float(extension_distance)
+        except Exception as e:
+            print(f"Error calculating extension distance: {e}")
         return img
-    
+
     def _draw_keypoint_trajectory(self, img: np.ndarray, frame_num: int, kpt_index: int, start_frame: int = 1) -> np.ndarray:
         """
         繪製任意關節在指定時間段的軌跡
@@ -755,6 +712,7 @@ class ImageDrawer(SkeletonImageDrawer):
         self.keyframe_shoulder_angle = None
         self.keyframe_wrist_speed = None
         self.keyframe_extension_distance = None
+        self.release_seen = True
         
         # 清空可能儲存的軌跡和數據
         if hasattr(self, 'trajectory_points'):

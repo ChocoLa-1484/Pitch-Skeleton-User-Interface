@@ -105,7 +105,8 @@ class ManualCoordinateUiTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         from PyQt5.QtWidgets import QApplication
-        from Src.calibration import calibrate_manual_coordinates as ui
+        from Src.calibration import calib_store, calibrate_manual_coordinates as ui
+        cls.store = calib_store
         cls.ui = ui
         cls.app = QApplication.instance() or QApplication([])
 
@@ -154,6 +155,14 @@ class ManualCoordinateUiTests(unittest.TestCase):
         self.assertEqual(document["views"]["CF"]["axes_px"]["X"], [260, 300])
         self.assertEqual(document["notes"], "原點位於木框左下角")
         self.assertEqual(document["views"]["CS"]["scale"]["mm_per_pixel"], 0.5)
+
+    def test_export_is_offered_in_the_folder_of_the_venue(self):
+        from PyQt5.QtWidgets import QFileDialog
+        self.fill_window()
+        with patch.object(self.store, "CALIB_DIR", str(self.root / "TSG_Bullpen")), \
+                patch.object(QFileDialog, "getSaveFileName", side_effect=lambda parent, title, path, kinds: (path, "")):
+            self.window.export_dialog()
+        self.assertTrue((self.root / "TSG_Bullpen" / "wood_frame" / "manual_coordinates.json").is_file())
 
     def test_canvas_clicks_use_source_pixels_after_zoom_and_pan(self):
         from PyQt5.QtCore import QPointF, Qt

@@ -7,19 +7,29 @@ if __package__ in (None, ""):
 
 from PyQt5.QtWidgets import *
 from Src.UI_Control.widgets.toggle_button import busy, replace_checkbox
-from PyQt5.QtGui import QImage, QPixmap, QColor, QPainter, QFont, QPen
-from PyQt5.QtCore import Qt, QTimer, QRect, QEvent, QThread, pyqtSignal
+from PyQt5.QtGui import QImage, QPixmap, QColor, QFont
+from PyQt5.QtCore import Qt, QTimer, QThread, pyqtSignal
 import numpy as np
-from Src.analysis.pitch_events import detect_pitch_events, PitchEventDetector, EVENT_METHOD, knee_lift_peak
-from Src.UI_Control.widgets.keyframe_navigation import bind_keyframe_navigation
+from Src.analysis.camera_sync import side_offset_of_pitch
+from Src.analysis.pitch_events import (detect_pitch_events, PitchEventDetector, PitchEvents, EVENT_METHOD,
+                                       knee_lift_peak)
+from Src.analysis.pitch_metrics import (BY_KEY, LENGTHS, METRICS, SPEEDS, reference_text, side_view_metrics,
+                                        value_parts, value_text)
+from Src.analysis.saved_pitch import (EVENT_SUFFIX, analysis_of, best_events, camera_names, event_files,
+                                      folder_events, has_keyframes, rapsodo_data, recorded_hand, results_3d,
+                                      saved_keyframes, saved_release_point, side_offset)
+from Src.UI_Control.widgets.keyframe_navigation import PageKeys, bind_keyframe_navigation
 import pandas as pd
 import sys
 import os
-from Src.paths import DB_DIR, RAPSODO_DATA_DIR, RECORD_DIR, OLD_RECORD_DIR
-import math
+from Src.paths import RAPSODO_DATA_DIR, RECORD_DIR, OLD_RECORD_DIR
 from Src.UI_Control.forms.pitch_ui import Ui_pitch_ui
 from Src.UI_Control.widgets.pitch_layout import align_pitch_layout
-from Src.UI_Control.widgets.analysis_layout import playback_row
+from Src.UI_Control.widgets.analysis_layout import event_text, playback_row
+from Src.UI_Control.widgets.metrics_table import MetricsPanel
+from Src.UI_Control.widgets.phase_timeline import SliderColorOverlay, follow_frames, phase_segments
+from Src.UI_Control.widgets.rapsodo_box import (RapsodoPicture, SpinDirectionWidget, rapsodo_text,
+                                                saved_pictures, show_saved_rapsodo)
 from Src.UI_Control.widgets.playVideo_2 import FullscreenVideoDialog
 from datetime import datetime
 import time
@@ -36,10 +46,9 @@ from Src.pose.model import Model
 from Src.analysis.PitchingAnalyzer import PitchingAnalyzer
 from Src.analysis.handedness import HandednessDetector
 from Src.cameras.video_threads import FramesToVideoWriterThread
-from Src.calibration import calib_store
 from Src.cameras.pitch_profiles import save_recording_context, read_recording_context, side_cm_per_px
 from Src.common.players import (next_pitch_number, pitcher_folder, VENUES, VENUE_CODES, DEFAULT_VENUE,
-                                load_roster, name_to_code, is_unnamed, UNNAMED)
+                                load_roster, find_player, name_to_code, is_unnamed, UNNAMED)
 
 # 回放「選手」選單的特殊選項：全部、舊資料（UnNamed…）
 REPLAY_ALL, REPLAY_OTHERS = "", "*others*"
@@ -48,12 +57,11 @@ OLD_DATA_VENUE = "成大牛棚"
 from Src.analysis.keyframe_labels import load_labels, save_labels
 from Src.analysis.coarse_fine import coarse_step, coarse_events, dense_window
 from Src.analysis.analysis_io import atomic_json, read_optional_json
-from Src.analysis.pose_replay import pose_timeline, remap_pose_rows, saved_pose_offset, save_pose_timeline
+from Src.analysis.pose_replay import pose_timeline, remap_pose_rows, save_pose_timeline
 from Src.rapsodo.capture_tablet_images import TabletImageCaptureThread
 from Src.rapsodo.rapsodo_source import (list_video_devices, load_source, load_velocity_unit,
                                         pick_device, save_source, save_velocity_unit)
 import cv2
-import json
 import gc
 import base64
 import re
@@ -62,147 +70,13 @@ import traceback
 # 錄影狀態（RecordStatelabel）
 WRITING_TEXT = "寫入影片中"  # followed by the percent written
 SAVED_TEXT = "影片已儲存"
+# 分析結束時（同一個欄位）
+ANALYSIS_SAVED_TEXT = "分析 JSON 已儲存"
+EARLIER_KEPT_TEXT = "這次沒找到關鍵幀，保留先前的結果"
+OTHER_HAND_KEPT_TEXT = "保留{}的結果，改{}請按「重新分析」"
 
-
-class SliderColorOverlay(QWidget):
-    """Phase bands on the frame slider, with each phase's duration above its band."""
-    LABEL_POINT_SIZE = 13  # at least 12 pt so the durations stay readable
-    BAND_HALF_THICKNESS = 6
-
-    def __init__(self, slider: QSlider, segments: list, fps: float = 30):
-        """segments: (start_frame, end_frame, color[, name[, timed]]) tuples.
-
-        timed=False draws the band with its name only: the follow-through band is a
-        fixed display window after BR, not a measured phase, so it gets no duration.
-        """
-        super().__init__(slider.parent())
-        self.slider = slider
-        self.segments = segments
-        self.fps = fps
-        self.label_rects = []  # where the last paint put each label (for tests)
-        self.setAttribute(Qt.WA_TransparentForMouseEvents)  # 透明且不阻擋滑鼠
-        self.setGeometry(self.slider.geometry())
-        self.show()
-
-    def updateSegments(self, segments):
-        self.segments = segments
-        self.update()
-
-    def resizeEvent(self, event):
-        """當覆蓋層本身被 resize 時，確保尺寸與 Slider 相同"""
-        self.setGeometry(self.slider.geometry())
-        super().resizeEvent(event)
-
-    def label_font(self):
-        font = QFont("Microsoft JhengHei", self.LABEL_POINT_SIZE)
-        font.setBold(True)
-        return font
-
-    def paintEvent(self, event):
-        self.setGeometry(self.slider.geometry())
-        total = self.slider.maximum() - self.slider.minimum()
-        # A band whose end is not after its start (e.g. a hand label against an
-        # automatic event) has no duration to show.
-        segments = [seg for seg in self.segments
-                    if seg[0] is not None and seg[1] is not None and seg[1] > seg[0]]
-        self.label_rects = []
-        if not segments or total <= 0:
-            return
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
-        painter.setFont(self.label_font())
-        metrics = painter.fontMetrics()
-        width = max(1, self.width() - 4)
-        band_top = self.height() // 2 - self.BAND_HALF_THICKNESS
-        band_height = self.BAND_HALF_THICKNESS * 2
-        label_height = min(metrics.height(), band_top)
-        fps = self.fps if self.fps and self.fps > 0 else 60
-        next_free_x = 0
-        for start, end, color, *rest in segments:
-            name = rest[0] if rest else None
-            timed = rest[1] if len(rest) > 1 else True
-            x1 = 2 + start / total * width
-            x2 = 2 + end / total * width
-            painter.fillRect(QRect(int(x1), band_top, max(1, int(x2 - x1)), band_height), color)
-            label = " ".join(part for part in (name, f"{(end - start) / fps:.2f}s" if timed else None)
-                             if part)
-            text_width = metrics.horizontalAdvance(label) + 6
-            # Centre over the band, but never on top of the previous label.
-            x = max(int((x1 + x2) / 2 - text_width / 2), next_free_x)
-            x = min(x, self.width() - text_width)
-            rect = QRect(max(0, x), 0, text_width, label_height)
-            painter.setPen(QColor(color).darker(135))
-            painter.drawText(rect, Qt.AlignCenter, label)
-            self.label_rects.append(rect)
-            next_free_x = rect.right() + 8
-        painter.end()
-
-
-class SpinDirectionWidget(QWidget):
-    def __init__(self, parent=None, show_title=True):
-        super().__init__(parent)
-        self._direction = "N/A"
-        # Without the 「旋轉方向」 title (shown by the caller) it is just the clock face.
-        self.show_title = show_title
-        self.setMinimumSize(180, 120) if show_title else self.setMinimumSize(48, 48)
-
-    def setDirection(self, direction):
-        text = str(direction).strip() if direction is not None else ""
-        self._direction = text if text else "N/A"
-        self.update()
-
-    @staticmethod
-    def _parse_clock_direction(direction_text):
-        try:
-            hour_text, minute_text = direction_text.split(":", 1)
-            hour = int(hour_text)
-            minute = int(minute_text)
-        except Exception:
-            return None
-
-        if hour < 0 or minute < 0 or minute >= 60:
-            return None
-
-        # Clock style angle: 12 o'clock is up, increasing clockwise.
-        fraction = ((hour % 12) + (minute / 60.0)) / 12.0
-        return fraction * 2.0 * math.pi - (math.pi / 2.0)
-
-    def paintEvent(self, event):
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
-
-        if self.show_title:
-            text_rect = QRect(0, 0, self.width(), 28)
-            painter.setPen(QColor("#1f1f1f"))
-            painter.setFont(QFont("Arial", 11, QFont.Bold))
-            painter.drawText(text_rect, Qt.AlignCenter, f"旋轉方向: {self._direction}")
-            chart_rect = QRect(8, 32, max(1, self.width() - 16), max(1, self.height() - 40))
-        else:
-            chart_rect = QRect(2, 2, max(1, self.width() - 4), max(1, self.height() - 4))
-        diameter = max(30, min(chart_rect.width(), chart_rect.height()) - 6)
-        cx = chart_rect.center().x()
-        cy = chart_rect.center().y()
-        radius = diameter // 2
-
-        circle_rect = QRect(cx - radius, cy - radius, radius * 2, radius * 2)
-        painter.setPen(QPen(QColor("#6d7782"), 2))
-        painter.setBrush(Qt.NoBrush)
-        painter.drawEllipse(circle_rect)
-
-        painter.setPen(QPen(QColor("#a0a7af"), 1))
-        painter.drawLine(cx - radius, cy, cx + radius, cy)
-        painter.drawLine(cx, cy - radius, cx, cy + radius)
-
-        angle = self._parse_clock_direction(self._direction)
-        if angle is None:
-            return
-
-        tip_x = int(round(cx + (radius - 6) * math.cos(angle)))
-        tip_y = int(round(cy + (radius - 6) * math.sin(angle)))
-        painter.setPen(QPen(QColor("#e53935"), 3, Qt.SolidLine, Qt.RoundCap))
-        painter.drawLine(cx, cy, tip_x, tip_y)
-        painter.setBrush(QColor("#e53935"))
-        painter.drawEllipse(tip_x - 4, tip_y - 4, 8, 8)
+# What the Rapsodo showed for a pitch, in its event JSON.
+RAPSODO_FIELDS = ("roi_frame_1", "roi_frame_2", "roi_frame_3", "ball_center", "metrics")
 
 
 class SingleVideoKeyframeWorker(QThread):
@@ -303,7 +177,7 @@ class PosePitchTabControl(QWidget):
         self.video_filename = None  # 用來保存最新錄製的影片路徑
         self.video_filename_2 = None
         self.overlay = None  # 初始化 SliderColorOverlay
-        self.frame_offset = 2
+        self.frame_offset = 0
         self.single_video_mode = False
         self.single_video_scan_running = False
         self.single_video_keyframes = {
@@ -317,27 +191,16 @@ class PosePitchTabControl(QWidget):
         if QApplication.platformName() != "offscreen":  # tests never open the capture card
             QTimer.singleShot(0, self._init_tablet_source)
         self.setFocusPolicy(Qt.StrongFocus)
-        app = QApplication.instance()
-        if app is not None:
-            app.installEventFilter(self)
-        self._global_key_handlers = {
+        self._keys = PageKeys(self, {
             Qt.Key_Space: self.playBtnClicked,
             Qt.Key_A: lambda: self.ui.frameSlider.setValue(self.ui.frameSlider.value() - 1),
             Qt.Key_D: lambda: self.ui.frameSlider.setValue(self.ui.frameSlider.value() + 1),
             Qt.Key_F: lambda: self.set_keyframe_label('fc'),
             Qt.Key_M: lambda: self.set_keyframe_label('mer'),
             Qt.Key_B: lambda: self.set_keyframe_label('br'),
-        }
+        })
 
     def _applyStartupWindowGeometry(self):
-        # Relax a few strict minimum heights so the window can fit smaller working areas.
-        if hasattr(self.ui, 'fcView') and self.ui.fcView is not None:
-            self.ui.fcView.setMinimumHeight(180)
-        if hasattr(self.ui, 'merView') and self.ui.merView is not None:
-            self.ui.merView.setMinimumHeight(180)
-        if hasattr(self.ui, 'brView') and self.ui.brView is not None:
-            self.ui.brView.setMinimumHeight(180)
-
         self.setMinimumSize(1200, 760)
 
         app = QApplication.instance()
@@ -378,7 +241,6 @@ class PosePitchTabControl(QWidget):
         self._perf_update_interval = 5
         self.tablet_capture_thread = None
         self.tablet_capture_latest_roi_frames_save = {}
-        self._rapsodo_pixmap = None  # the Rapsodo crops side by side, refitted when the box resizes
         self.tablet_capture_latest_metrics = None
         self._tablet_metrics_at = None  # time.time() of the latest OCR numbers
         self._pitch_trigger_at = 0.0  # time.time() of the latest auto-recorded pitch
@@ -391,11 +253,12 @@ class PosePitchTabControl(QWidget):
         self.tablet_capture_roi_3 = (507, 312, 270, 254)
         self.tablet_capture_every_n_frames = 5
 
-        self.br_points = []
+        self.br_points = []  # earlier pitches' release points in the side picture; None: not read yet
+        self._earlier_pitches = []
+        self._saved_rapsodo = {}  # what was saved from the Rapsodo with the replayed pitch
         self.ball_center = []
         self.ball_center_live = []
         self.show_br_points = False  # 是否顯示釋放點
-        self.ROIidx = 0
         self.rapsodo_start_idx = 1
         self.rapsodo_end_idx = 0
 
@@ -444,8 +307,13 @@ class PosePitchTabControl(QWidget):
         self.is_auto_recorded_video = False  # 標記是否為自動錄影產生的影片
         self._poses_prescanned = False  # 已先粗後細掃過骨架：播放時不再逐幀推論
         self._video_end_pending = False
-        self._analysis_dirty = False
-        self._analysis_finalized = False
+        self._analysis_dirty = False        # something of it is not on disk yet
+        self._analysis_saved = False        # this pitch has a saved result: labels are added to it
+        self._analysis_finalized = False    # complete and saved (a recorded pitch: its replay has ended)
+        self._result_asked = False          # by the user: it replaces a saved one whatever it found
+        self._kept_text = ""                # shown when the saved result was left as it was
+        self._fast_analysis = False         # 「重新分析」 is running
+        self._last_phase_frame, self._phase_poses = -1, None    # the last detection, and how many poses it had
         self._video_generation = 0
         # 階段檢測相關變量
         self.preparation_frame = None
@@ -503,8 +371,9 @@ class PosePitchTabControl(QWidget):
         for widget in (self.ui.label, self.ui.label_5, self.ui.label_6, self.ui.comboBox):
             widget.hide()
         self._manual_keyframes = {}
-        self._auto_keyframes = {}
+        self._forget_automatic()
         self._build_label_panel()
+        self._build_metrics_panel()
         self._build_venue_row()
 
         # 建立投手選擇互斥按鈕組
@@ -588,7 +457,7 @@ class PosePitchTabControl(QWidget):
         layout.insertLayout(0, row)
         layout.insertWidget(1, self.tabletStatusLabel)
         layout.setStretchFactor(self.ui.RoiLabel, 1)
-        self.ui.RoiLabel.setAlignment(Qt.AlignCenter)  # refitted on resize, see eventFilter
+        self.rapsodo_picture = RapsodoPicture(self.ui.RoiLabel)
         self.ui.spinDirectionWidget.setFixedSize(84, 84)
         self.ui.RapsodoDataLabel.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
 
@@ -600,44 +469,6 @@ class PosePitchTabControl(QWidget):
         self.tabletStatusLabel.setVisible(live and bool(self.tabletStatusLabel.text()))
         for widget in (self.ui.label_3, self.ui.spinBox, self.ui.label_4):
             widget.setVisible(not live)
-
-    @staticmethod
-    def _rapsodo_text(metrics):
-        def number(key, form):
-            value = metrics.get(key)
-            return form.format(value) if isinstance(value, (int, float)) else "N/A"
-        return (f"球速：{number('velocity_mph', '{:.1f}')} kph\n"
-                f"轉速：{number('total_spin_rpm', '{:.0f}')} rpm\n"
-                f"旋轉效率：{number('spin_efficiency_pct', '{:.1f}')}%\n"
-                f"旋轉方向：{metrics.get('spin_direction') or 'N/A'}")
-
-    def _set_rapsodo_preview(self, frames):
-        """The Rapsodo crops side by side at one height, as large as the box allows."""
-        frames = [frame for frame in frames if frame is not None and frame.size]
-        if not frames:
-            self._rapsodo_pixmap = None
-            self.ui.RoiLabel.clear()
-            return
-        height = max(frame.shape[0] for frame in frames)
-        parts = []
-        for frame in frames:
-            if frame.shape[0] != height:
-                width = max(1, round(frame.shape[1] * height / frame.shape[0]))
-                frame = cv2.resize(frame, (width, height), interpolation=cv2.INTER_LINEAR)
-            if parts:
-                parts.append(np.full((height, 6, 3), 240, np.uint8))
-            parts.append(frame)
-        preview = np.ascontiguousarray(np.hstack(parts))
-        h, w = preview.shape[:2]
-        image = QImage(preview.data, w, h, preview.strides[0], QImage.Format_RGB888).rgbSwapped().copy()
-        self._rapsodo_pixmap = QPixmap.fromImage(image)
-        self._fit_rapsodo_preview()
-
-    def _fit_rapsodo_preview(self):
-        label = self.ui.RoiLabel
-        if self._rapsodo_pixmap is not None and label.width() > 1 and label.height() > 1:
-            label.setPixmap(self._rapsodo_pixmap.scaled(label.size(), Qt.KeepAspectRatio,
-                                                        Qt.SmoothTransformation))
 
     def resizeEvent(self, event):
         # The replay frame is redrawn once the views have their new size (_refit_video_views).
@@ -742,23 +573,6 @@ class PosePitchTabControl(QWidget):
             if hasattr(self, "_play_timer") and self._play_timer.isActive():
                 self._play_timer.stop()
 
-    def eventFilter(self, obj, event):
-        if event.type() == QEvent.Resize and obj is self.ui.RoiLabel:
-            self._fit_rapsodo_preview()  # the box grew or shrank (window, rows shown or hidden)
-        # Application-wide filters also see typing in other tabs and dialogs.
-        focus = QApplication.focusWidget()
-        editing = isinstance(focus, (QLineEdit, QTextEdit, QPlainTextEdit, QAbstractSpinBox, QComboBox))
-        if (event.type() == QEvent.KeyPress and self.isVisible()
-                and QApplication.activeWindow() == self.window() and not editing):
-            handler = self._global_key_handlers.get(event.key())
-            if handler is not None:
-                handler()
-                return True
-        return super().eventFilter(obj, event)
-
-    def keyPressEvent(self, event):
-        super().keyPressEvent(event)
-
     def playFrame(self, start_num:int=0):
         """Start playing frames using a timer instead of blocking calls."""
         if self.video_loader.total_frames is None or self.video_loader.total_frames <= 0:
@@ -799,7 +613,7 @@ class PosePitchTabControl(QWidget):
 
     def _get_play_interval_ms(self) -> int:
         """Compute playback interval based on video fps and UI playback rate."""
-        if getattr(self, '_fast_analysis', False):
+        if self._fast_analysis:
             return 0  # Reanalysis is independent of the slow-motion playback rate.
         base_fps = self.video_loader.video_fps if self.video_loader.video_fps else 60
         try:
@@ -869,6 +683,8 @@ class PosePitchTabControl(QWidget):
         self._clear_auto_hand_status()  # an earlier detection's message no longer applies
         side = "右" if hand == "right" else "左"
         self.ui.BR_label_2.setText(f"{side}手腕速度:\n出手點距離:")
+        if hasattr(self, 'pose_analyzer_2'):
+            self._apply_side_scale()
         if getattr(self, '_analysis_hand', hand) != hand:
             self.is_play = False
             self.ui.playBtn.setText('▶')
@@ -877,8 +693,6 @@ class PosePitchTabControl(QWidget):
             self.pose_analyzer.reset()
             self.pose_analyzer_2.reset()
             self.resetPhaseDetection()
-            for drawer in (self.image_drawer, self.image_drawer_2):
-                drawer.stride_distance = drawer.extension_distance = None
             if getattr(self, 'overlay', None) is not None:
                 self.overlay.hide()
                 self.overlay.deleteLater()
@@ -889,15 +703,14 @@ class PosePitchTabControl(QWidget):
             if self.is_video and self.video_loader.total_frames:
                 self.updateFrame(frame_num=self.ui.frameSlider.value())
         self._analysis_hand = hand
-        if hasattr(self, 'pose_analyzer_2'):
-            self._apply_side_scale()
 
     def _apply_side_scale(self, context=None):
-        """Centimetres per side-image pixel for 2D stride, release distance and wrist speed.
+        """Centimetres per side-image pixel from the side camera's distance.
 
         The value saved with the recording (recording_context.json) wins, so a replay
         keeps the scale of the venue it was recorded at; otherwise this venue's side
-        camera distance / side fx. None when neither is known: no cm values are shown.
+        camera distance / side fx. None when neither is known: the pitcher's height in
+        the roster is used instead (_update_metrics).
         """
         hand = 'right' if self.ui.pitchInput.isChecked() else 'left'
         if context is None and getattr(self.video_loader, 'folder_path', None):
@@ -914,11 +727,8 @@ class PosePitchTabControl(QWidget):
                 scale = None
         if scale is None:
             scale = side_cm_per_px(hand)
-        self.pose_analyzer_2.cm_per_px = self.image_drawer_2.cm_per_px = scale
-        self.pose_analyzer.cm_per_px = self.image_drawer.cm_per_px = None  # front camera: no scale
-        tip = "" if scale else "沒有側面相機距離或側面內參，2D 跨步距離、出手點距離與手腕速度不換算公分。"
-        for label in (self.ui.FC_label, self.ui.BR_label):
-            label.setToolTip(tip)
+        self.pose_analyzer_2.cm_per_px = scale
+        self.pose_analyzer.cm_per_px = None  # front camera: no scale
         self.side_cm_per_px = scale
         return scale
 
@@ -937,12 +747,16 @@ class PosePitchTabControl(QWidget):
     REPLAY_TITLES = ('側面 CS', '側面骨架')
 
     LIVE_SIDEBAR_TAB = "即時"
+    METRICS_SIDEBAR_TAB = "運科數據"
+
+    def _sidebar_tab(self):
+        tabs = self.ui.tabWidget
+        return tabs.tabText(tabs.currentIndex())
 
     def is_live(self):
         """The right sidebar chooses the layout: its 「即時」 tab shows the cameras, the other
-        tabs (回放, 關鍵幀標註) the replay layout, whatever is open or loaded."""
-        tabs = self.ui.tabWidget
-        return tabs.tabText(tabs.currentIndex()) == self.LIVE_SIDEBAR_TAB
+        tabs (回放, 關鍵幀標註, 運科數據) the replay layout, whatever is open or loaded."""
+        return self._sidebar_tab() == self.LIVE_SIDEBAR_TAB
 
     def _sidebar_changed(self, _index):
         self.apply_view_mode()
@@ -950,10 +764,7 @@ class PosePitchTabControl(QWidget):
             self.updateFrame(frame_num=self.ui.frameSlider.value())
         elif not self.is_video and hasattr(self, '_last_display_frames'):
             self.updateFrame(*self._last_display_frames)
-        if self.is_live():
-            self._show_live_tablet()
-        elif self.video_loader.video_name and not self.is_auto_recorded_video:
-            self.onRapsodoSpinChanged(self.ui.spinBox.value())  # the replayed pitch's Rapsodo
+        self._show_rapsodo()
 
     def apply_view_mode(self):
         """「即時」 tab: front CF left, side CS right, skeletons optional (on, both views, while
@@ -963,6 +774,13 @@ class PosePitchTabControl(QWidget):
         for label, text in zip(self.ui.view_titles, self.LIVE_TITLES if live else self.REPLAY_TITLES):
             label.setText(text)
         self._apply_rapsodo_mode(live)
+        # The table of values gets the whole sidebar for a pitch without Rapsodo data.
+        hide = self._sidebar_tab() == self.METRICS_SIDEBAR_TAB and not self._saved_rapsodo
+        if self.ui.groupBox_2.isHidden() != hide:
+            self.ui.groupBox_2.setHidden(hide)
+            grid, sidebar = self.ui.analysis_grid, self.ui.tabWidget
+            grid.removeWidget(sidebar)
+            grid.addWidget(sidebar, 0, 2, 3 if hide else 2, 1)
         box = self.ui.showSkeletonCheckBox
         analysing = live and self.ui.startPitchCheckBox.isChecked()
         box.setEnabled(live and not analysing)
@@ -983,6 +801,22 @@ class PosePitchTabControl(QWidget):
             self.ui.cameraCheckBox.blockSignals(False)
             return  # A scan owns the pose estimators; wait for it to finish.
         if state == 2:
+            before_open = getattr(self, "before_camera_open", None)
+            if before_open is not None:
+                before_open()  # e.g. let a camera scan finish first
+            error = None
+            with busy(self.ui.cameraCheckBox):
+                try:
+                    frame_width, frame_height, fps = self.camera.toggleCamera(True)
+                except Exception as exc:
+                    error = str(exc) or type(exc).__name__
+            if error is not None:
+                self.camera.toggleCamera(False)  # closes whatever opened before the failure
+                self.ui.cameraCheckBox.blockSignals(True)
+                self.ui.cameraCheckBox.setChecked(False)
+                self.ui.cameraCheckBox.blockSignals(False)
+                QMessageBox.warning(self, "無法連接相機", error)
+                return  # the replay on screen stays as it was
             self.reset()
             if not self.video_loader.is_loading:
                 # The last clip's frames (about 7 GB after a pitch) are not shown live, and the
@@ -994,19 +828,6 @@ class PosePitchTabControl(QWidget):
             self.ui.selectKptCheckBox.setCheckState(0)
             self.is_video = False
             self._manual_keyframes = {}  # Labels belong to a loaded video, not the live camera.
-            before_open = getattr(self, "before_camera_open", None)
-            if before_open is not None:
-                before_open()  # e.g. let a camera scan finish first
-            error = None
-            with busy(self.ui.cameraCheckBox):
-                try:
-                    frame_width, frame_height, fps = self.camera.toggleCamera(True)
-                except Exception as exc:
-                    error = str(exc) or type(exc).__name__
-            if error is not None:
-                self.ui.cameraCheckBox.setChecked(False)  # closes whatever opened before the failure
-                QMessageBox.warning(self, "無法連接相機", error)
-                return
             self.camera_fps = fps if fps else 60
             self.model.setImageSize((frame_width, frame_height))
             self._set_resolution_text(f"(0, 0) - ({frame_width} x {frame_height}), FPS: {fps}")
@@ -1112,7 +933,8 @@ class PosePitchTabControl(QWidget):
         side_sn = getattr(thread, 'serial_side', None)
         try:
             context = save_recording_context(self.output_dir, self.camera.pitch_hand, front_sn, side_sn,
-                                             pitcher=getattr(self, '_recording_pitcher', None))
+                                             pitcher=getattr(self, '_recording_pitcher', None),
+                                             side_lag=getattr(thread, 'side_lag_s', None))
             ok = bool(context["calibrations"])
             msg = "；".join(context["warnings"]) or "已儲存左右投相機資訊與可用的校正快照"
         except Exception as e:
@@ -1139,6 +961,8 @@ class PosePitchTabControl(QWidget):
             self.select_replay_pitcher(player["code"] if player else REPLAY_ALL)
             self.pitchCount = 0
             self.ui.PitchCountLabel.setText(f"{self.pitchCount}")
+        if self.is_video and self.video_loader.total_frames and self.pitch_values:
+            self._render_keyframe_results()  # the replayed pitcher's height may have been added
 
     def _build_venue_row(self):
         """場地 menu under the player row; recordings go to Record/<venue code>/..."""
@@ -1325,8 +1149,7 @@ class PosePitchTabControl(QWidget):
         self.tablet_capture_latest_metrics = None
         self._ball_candidate = None
         if self.is_live():
-            self._set_rapsodo_preview([])
-            self._show_tablet_metrics(None)
+            self._show_live_tablet()     # empties the box
         if not self._isTabletCaptureRunning():
             self.startTabletCapture()
         else:  # switch without waiting for the thread (it may be in the middle of an OCR read)
@@ -1389,56 +1212,25 @@ class PosePitchTabControl(QWidget):
     def _show_live_tablet(self):
         """The latest Rapsodo crops (earlier pitch locations circled green) and numbers."""
         frames = dict(self.tablet_capture_latest_roi_frames_save)
-        if not frames and self.tablet_capture_latest_metrics is None:
-            return
         if 0 in frames:
             frame = frames[0] = frames[0].copy()
             for cx, cy in self.ball_center_live[:-1]:
                 if 0 <= cx < frame.shape[1] and 0 <= cy < frame.shape[0]:
                     cv2.circle(frame, (cx, cy), 6, (0, 255, 0), 2)
         self._show_tablet_metrics(self.tablet_capture_latest_metrics)
-        self._set_rapsodo_preview([frames[index] for index in sorted(frames)])
+        self.rapsodo_picture.show_frames([frames[index] for index in sorted(frames)])
 
-    def onRapsodoSpinChanged(self, selected_pitch_idx: int):
-        """依 spinBox 的球次更新回放 ROI：顯示第 N 球到 current_idx。
-        
-        - is_auto_recorded_video=True 時：使用實時 ROI 帧（onTabletCaptureRoiFrame）
-        - is_auto_recorded_video=False 時：從 JSON 加載 ROI 圖像並繪製軌跡點（display_roi_from_json）
-        """
-        if self.rapsodo_end_idx < self.rapsodo_start_idx:
-            self.ROIidx = 0
-            return
+    def _show_rapsodo(self):
+        """「即時」 tab: the tablet as it is now. Other tabs: what was saved with the open pitch
+        (still the tablet while a pitch just recorded is being analysed)."""
+        if self.is_live() or (self.is_auto_recorded_video and not self._saved_rapsodo):
+            self._show_live_tablet()
+        elif self.video_loader.video_name:
+            self._show_saved_rapsodo()
 
-        selected_pitch_idx = max(self.rapsodo_start_idx, min(selected_pitch_idx, self.rapsodo_end_idx))
-        # 轉成 ball_center 的起始索引（0-based）
-        self.ROIidx = max(0, min(selected_pitch_idx - self.rapsodo_start_idx, len(self.ball_center)))
-
-        # 實時錄制模式：使用平板實時 ROI 帧
-        if self.is_auto_recorded_video:
-            if self.is_live():
-                self._show_live_tablet()
-        else:
-            # 回放模式：從 JSON 加載 ROI 圖像和軌跡點
-            try:
-                if not self.video_loader.video_name:
-                    return
-                # 構建 JSON 路徑（與 play_video_from_item 一致）
-                rapsodo_json_path = os.path.join(
-                    self.video_loader.folder_path, 
-                    f"{os.path.splitext(os.path.basename(self.video_loader.video_name))[0]}_BRandRapsodo.json"
-                )
-                if os.path.exists(rapsodo_json_path):
-                    # 調用 display_roi_from_json 顯示 JSON 中的 ROI 圖像和軌跡點
-                    self.display_roi_from_json(
-                        rapsodo_json_path, 
-                        self.ui.RoiLabel, 
-                        self.ui.RapsodoDataLabel, 
-                        self.spin_direction_widget
-                    )
-                else:
-                    print(f"[onRapsodoSpinChanged] JSON not found: {rapsodo_json_path}")
-            except Exception as e:
-                print(f"[onRapsodoSpinChanged] Error loading ROI from JSON: {e}")
+    def onRapsodoSpinChanged(self, _pitch):
+        """「第 N 球到第 M 球」: which earlier ball positions are drawn on the picture."""
+        self._show_rapsodo()
 
     def onTabletCaptureMetrics(self, metrics: dict):
         """接收背景 OCR 數據（「即時」分頁才顯示）。"""
@@ -1446,9 +1238,11 @@ class PosePitchTabControl(QWidget):
         self._tablet_metrics_at = time.time()
         if self.is_live():
             self._show_tablet_metrics(metrics)
+        if self.is_auto_recorded_video and self.is_video and self._analysis_saved:
+            self._save_analysis(skeletons=False)    # this pitch was analysed before its numbers came
 
     def _show_tablet_metrics(self, metrics):
-        self.ui.RapsodoDataLabel.setText(self._rapsodo_text(metrics) if metrics else "")
+        self.ui.RapsodoDataLabel.setText(rapsodo_text(metrics) if metrics else "")
         self.spin_direction_widget.setDirection(metrics.get('spin_direction') if metrics else None)
 
     def _isTabletCaptureRunning(self) -> bool:
@@ -1659,90 +1453,73 @@ class PosePitchTabControl(QWidget):
             label_widget.fitInView(scene.sceneRect(), Qt.KeepAspectRatio)
         return True
 
-    def display_roi_from_json(self, json_path, label_widget: QLabel, text_label: QLabel = None, direction_widget: SpinDirectionWidget = None):
-        # 1. 讀取 JSON 檔案
-        try:
-            data = read_optional_json(json_path)
-        except (OSError, ValueError) as exc:
-            print(f"[Replay] Cannot read optional ROI JSON: {exc}")
+    def _show_saved_rapsodo(self):
+        """The replayed pitch's Rapsodo pictures, numbers and spin direction; empty when none were saved."""
+        data = self._saved_rapsodo
+        frames = saved_pictures(data)
+        if frames[0] is not None:
+            # Ball positions on the first picture: earlier pitches from the chosen one on in red,
+            # this pitch in blue.
+            for number, x, y in self.ball_center:
+                if number == self.rapsodo_end_idx:
+                    cv2.circle(frames[0], (x, y), 8, (255, 0, 0), 1)
+                elif number >= self.ui.spinBox.value():
+                    cv2.circle(frames[0], (x, y), 6, (0, 0, 255), 2)
+        show_saved_rapsodo(data, self.rapsodo_picture, self.ui.RapsodoDataLabel, self.spin_direction_widget, frames)
+
+    def _detect_events(self, through_frame):
+        if not hasattr(self, '_pitch_event_cache'):
+            self._pitch_event_cache = PitchEventDetector()
+        return detect_pitch_events(self.pose_estimater_2.person_df,
+            self.video_loader.video_fps, 'right' if self.ui.pitchInput.isChecked() else 'left',
+            through_frame=through_frame, person_id=self.pose_estimater_2.person_id,
+            cache=self._pitch_event_cache, revision=self.pose_estimater_2.pose_revision)
+
+    def _keep_automatic(self, result, method=EVENT_METHOD, saved=False):
+        self._auto_keyframes = {'fc': result.fc, 'mer': result.mer, 'br': result.br}
+        self._auto_preparation = result.preparation
+        self._auto_locked = {'mer': result.mer_confirmed, 'br': result.br_confirmed}
+        self._auto_method, self._auto_saved = method, saved
+
+    def _forget_automatic(self):
+        self._auto_keyframes, self._auto_preparation, self._auto_locked = {}, None, {}
+        self._auto_method, self._auto_saved = EVENT_METHOD, False
+
+    def _keep_earlier(self):
+        """Where the rules find nothing, the keyframes this pitch was saved with for the same hand stay
+        (older rules found them, say), also on screen; True when there are any."""
+        if self._result_asked or any(frame is not None for frame in self._auto_keyframes.values()):
             return False
-        if not isinstance(data, dict):
+        loader = self.video_loader
+        data = event_files(self.output_dir or loader.folder_path, loader.video_name).get(loader.video_name, {})
+        analysis = analysis_of(data)
+        hand = 'right' if self.ui.pitchInput.isChecked() else 'left'
+        if not has_keyframes(data) or analysis.get('pitch_hand', 'right') != hand:
             return False
-        
-        # 2. 取得 Base64 字串 (假設我們要看 roi_frame_1)
-        base64_str = data.get("roi_frame_1")
-        base64_str_2 = data.get("roi_frame_2")
-        base64_str_3 = data.get("roi_frame_3")
-        if not base64_str or not base64_str_2:
-            print("找不到影像數據")
-            return False
+        # A label is not what the rules found: it is laid over them, and can be cleared.
+        frames = {key: None if key in (analysis.get('manual_events') or ()) else frame
+                  for key, frame in self._saved_on_screen(data).items()}
+        confirmed = [(data['Keyframes'].get(key) or {}).get('confirmed', True) for key in ('MER', 'BR')]
+        self._keep_automatic(PitchEvents(*(frames[key] for key in ('preparation', 'fc', 'mer', 'br')), *confirmed),
+                             analysis.get('event_detection'), saved=True)
+        self._use_keyframes()
+        return True
 
-        # 3. 將 Base64 解碼回二進位 Bytes
-        img_bytes = base64.b64decode(base64_str)
-        img_bytes_2 = base64.b64decode(base64_str_2)
-        img_bytes_3 = base64.b64decode(base64_str_3) if base64_str_3 else None
+    def _saved_on_screen(self, data):
+        """The keyframes of an event file on the present timeline."""
+        total, side = self.video_loader.total_frames, self.video_loader.video_name_2
+        shift = (0 if self.single_video_mode else self.frame_offset) - side_offset(data, side)
+        return {key: frame + shift if frame is not None and 0 <= frame + shift < total else None
+                for key, frame in saved_keyframes(data).items()}
 
-        # 4. 使用 QImage 直接讀取 Bytes
-        # QImage.fromData 會自動偵測格式 (你在 export 時用的是 .png)
-        q_img = QImage.fromData(img_bytes)
-        q_img_2 = QImage.fromData(img_bytes_2)
-        q_img_3 = QImage.fromData(img_bytes_3) if img_bytes_3 is not None else None
-
-        def _normalize_points(points):
-            if not points:
-                return []
-            if len(points) >= 2 and isinstance(points[0], (int, float)) and isinstance(points[1], (int, float)):
-                return [points]
-            return points
-
-        # 5. 轉換為影像陣列後，補齊高度再用 np.hstack 串成預覽圖
-        def _qimage_to_rgb_array(qimg: QImage) -> np.ndarray:
-            qimg_rgb = qimg.convertToFormat(QImage.Format_BGR888)
-            width = qimg_rgb.width()
-            height = qimg_rgb.height()
-            bytes_per_line = qimg_rgb.bytesPerLine()
-            ptr = qimg_rgb.bits()
-            ptr.setsize(qimg_rgb.byteCount())
-            arr = np.frombuffer(ptr, np.uint8).reshape((height, bytes_per_line))[:, :width * 3]
-            return arr.reshape((height, width, 3)).copy()
-
-        frames = [
-            _qimage_to_rgb_array(q_img),
-            _qimage_to_rgb_array(q_img_2),
-        ]
-        if q_img_3 is not None and not q_img_3.isNull():
-            frames.append(_qimage_to_rgb_array(q_img_3))
-
-        ball_centers = getattr(self, 'ball_center', None) or _normalize_points(data.get('ball_center'))
-        if ball_centers and frames:
-            first_frame = frames[0]
-            try:
-                pts = list(ball_centers[self.ROIidx:-1])
-            except Exception:
-                pts = list(ball_centers)
-
-            for pt in pts:
-                try:
-                    cx, cy = int(pt[0]), int(pt[1])
-                except Exception:
-                    continue
-                if 0 <= cx < first_frame.shape[1] and 0 <= cy < first_frame.shape[0]:
-                    cv2.circle(first_frame, (cx, cy), 6, (0, 0, 255), 2)
-
-            try:
-                lx, ly = int(ball_centers[-1][0]), int(ball_centers[-1][1])
-                if 0 <= lx < first_frame.shape[1] and 0 <= ly < first_frame.shape[0]:
-                    cv2.circle(first_frame, (lx, ly), 8, (255, 0, 0), 1)
-            except Exception:
-                pass
-
-        self._set_rapsodo_preview(frames)  # same look as the live picture
-
-        metrics = data.get("metrics") or {}  # null when the numbers were not read
-        if text_label:
-            text_label.setText(self._rapsodo_text(metrics))
-            if direction_widget:
-                direction_widget.setDirection(metrics.get('spin_direction', 'N/A'))
+    def _use_keyframes(self):
+        """Show the automatic keyframes, and the labels made by hand in their place."""
+        for key, attr, _ in self.KEYFRAME_FIELDS:
+            setattr(self, attr, self._auto_keyframes.get(key))
+        self.preparation_frame = self._auto_preparation
+        self.mer_locked = self._auto_locked.get('mer', False)
+        self.release_locked = self._auto_locked.get('br', False)
+        self._apply_manual_keyframes()
 
     def phaseDetection(self, frame_num: int):
         """階段檢測主方法
@@ -1751,59 +1528,35 @@ class PosePitchTabControl(QWidget):
         1. 獲取當前幀的分析數據
         2. 依序檢測各個投球階段
    """
-        if frame_num <= getattr(self, '_last_phase_frame', -1):
+        # The slider can be dragged ahead of the analysis: poses added behind it count at the last frame.
+        poses = len(self.pose_estimater_2.processed_frames)
+        added = self._phase_poses not in (None, poses) and frame_num == self.video_loader.total_frames - 1
+        if frame_num <= self._last_phase_frame and not added:
             return
-        self._last_phase_frame = frame_num
-        if not hasattr(self, '_pitch_event_cache'):
-            self._pitch_event_cache = PitchEventDetector()
-        result = detect_pitch_events(self.pose_estimater_2.person_df,
-            self.video_loader.video_fps, 'right' if self.ui.pitchInput.isChecked() else 'left',
-            through_frame=frame_num, person_id=self.pose_estimater_2.person_id,
-            cache=self._pitch_event_cache, revision=self.pose_estimater_2.pose_revision)
+        self._last_phase_frame, self._phase_poses = frame_num, poses
+        result = self._detect_events(frame_num)
         previous = (self.foot_contact_frame, self.max_shoulder_angle_frame, self.wrist_speed_frame)
-        self.preparation_frame, self.foot_contact_frame = result.preparation, result.fc
-        self.max_shoulder_angle_frame, self.wrist_speed_frame = result.mer, result.br
-        self.mer_locked, self.release_locked = result.mer_confirmed, result.br_confirmed
-        self._auto_keyframes = {'fc': result.fc, 'mer': result.mer, 'br': result.br}
-        self._auto_preparation = result.preparation
-        self._apply_manual_keyframes()
+        self._keep_automatic(result)
+        self._use_keyframes()
         current = (self.foot_contact_frame, self.max_shoulder_angle_frame, self.wrist_speed_frame)
         if previous != current:
             self.max_shoulder_angle_value = -np.inf
             self.max_wrist_speed_after_er = -np.inf
             self.release_view_rendered = False
             self._render_keyframe_results()
-        elif self.wrist_speed_frame is not None and frame_num == self.wrist_speed_frame + self._follow_frames():
+        elif (self.wrist_speed_frame is not None
+              and frame_num == self.wrist_speed_frame + follow_frames(self.video_loader.video_fps)):
             self._render_keyframe_results()
         self._update_phase_segments()
 
-    # 跟隨期沒有偵測終點：BR 之後固定顯示這段時間（原本固定 7 幀，在 60 fps 約 0.12 s，
-    # 180 fps 只剩 0.04 s）。它不是量測值，所以時間軸上不標秒數。
-    FOLLOW_THROUGH_S = 0.12
-
-    def _follow_frames(self):
-        fps = self.video_loader.video_fps or self.camera_fps or 60
-        return max(1, int(round(self.FOLLOW_THROUGH_S * fps)))
-
     def _update_phase_segments(self):
-        # 設置顏色區段（僅加入有效區間）
-        segments = []
-        if self.preparation_frame is not None and self.foot_contact_frame is not None:
-            segments.append((self.preparation_frame, self.foot_contact_frame, QColor("#1C7CDB"), "跨步"))
-        if self.foot_contact_frame is not None and self.max_shoulder_angle_frame is not None:
-            segments.append((self.foot_contact_frame, self.max_shoulder_angle_frame, QColor("#C90E0E"), "舉臂"))
-        if self.max_shoulder_angle_frame is not None and self.wrist_speed_frame is not None:
-            segments.append((self.max_shoulder_angle_frame, self.wrist_speed_frame, QColor("#F2A900"), "加速"))
-        if self.wrist_speed_frame is not None:
-            segments.append((self.wrist_speed_frame, self.wrist_speed_frame + self._follow_frames(),
-                             QColor("#00AC2D"), "跟隨", False))
-        
-        # 更新 Slider 顏色覆蓋層
-        overlay_fps = self.video_loader.video_fps if self.video_loader.video_fps else self.camera_fps
+        fps = self.video_loader.video_fps or self.camera_fps
+        segments = phase_segments(self.preparation_frame, self.foot_contact_frame, self.max_shoulder_angle_frame,
+                                  self.wrist_speed_frame, fps)
         if self.overlay is None:
-            self.overlay = SliderColorOverlay(self.ui.frameSlider, segments, fps=overlay_fps)
+            self.overlay = SliderColorOverlay(self.ui.frameSlider, segments, fps=fps)
         else:
-            self.overlay.fps = overlay_fps
+            self.overlay.fps = fps
             self.overlay.updateSegments(segments)
 
     KEYFRAME_FIELDS = (('fc', 'foot_contact_frame', 'FC'),
@@ -1849,6 +1602,69 @@ class PosePitchTabControl(QWidget):
         tabs.insertTab(replay + 1, scroll, "關鍵幀標註")
         self.label_panel = box
 
+    def _build_metrics_panel(self):
+        """「運科數據」 beside 關鍵幀標註: every sport-science value of the pitch on screen."""
+        self.pitch_values = {}
+        self.side_cm_per_px = None  # see _apply_side_scale
+        self.metrics_panel = MetricsPanel(("項目", "本球", "參考"))
+        tabs = self.ui.tabWidget
+        labels = next(i for i in range(tabs.count()) if tabs.tabText(i) == "關鍵幀標註")
+        tabs.insertTab(labels + 1, self.metrics_panel, self.METRICS_SIDEBAR_TAB)
+        self._show_metrics()
+
+    def _pitcher_height(self):
+        """Height in cm of the pitcher this recording belongs to; None when the roster has none."""
+        folder = self.output_dir or self.video_loader.folder_path
+        if not folder:
+            return None
+        try:
+            player = find_player(load_roster(), _Path(folder).parent.name)
+        except (OSError, ValueError):
+            return None
+        return player["height_cm"] if player else None
+
+    def _update_metrics(self):
+        """Measure the pitch on screen again; the cards, pictures, table and JSON all use these values."""
+        height = None if self.side_cm_per_px else self._pitcher_height()
+        self.pitch_values = side_view_metrics(
+            self.pose_estimater_2.person_df,
+            PitchEvents(self.preparation_frame, self.foot_contact_frame, self.max_shoulder_angle_frame,
+                        self.wrist_speed_frame),
+            self.video_loader.video_fps, "right" if self.ui.pitchInput.isChecked() else "left",
+            hand_seen=self.release_locked, cm_per_px=self.side_cm_per_px, height_cm=height,
+            person_id=self.pose_estimater_2.person_id)
+        self.pitch_values["height_cm"] = height
+        self.image_drawer_2.values = self.pitch_values
+        self._show_metrics()
+
+    def _show_metrics(self):
+        values = self.pitch_values
+        self.metrics_panel.table.show_rows(METRICS, {
+            metric.key: (value_text(metric, values), reference_text(metric)) for metric in METRICS})
+        cards = (self.ui.FC_label, self.ui.FC_label_unit, self.ui.BR_label, self.ui.BR_label_unit)
+        if not any(values.get(metric.key) is not None for metric in METRICS):
+            self.metrics_panel.summary.setText("載入並分析一球後，這裡會列出這一球的運科數據。")
+            self.metrics_panel.note.setText("")
+            for label in cards:
+                label.setToolTip("")
+            return
+        folder = self.output_dir or self.video_loader.folder_path or ""
+        self.metrics_panel.summary.setText(
+            f"{os.path.basename(folder)}・{'右投' if self.ui.pitchInput.isChecked() else '左投'}")
+        if self.side_cm_per_px:
+            scale = "公分與 m/s 由側面相機距離換算。"
+        elif values.get("height_cm"):
+            scale = f"公分與 m/s 由名冊的身高 {values['height_cm']:g} 公分換算。"
+        else:
+            scale = "名冊沒有這位投手的身高：長度只以佔身高的百分比表示。在「名冊」填身高後會換算成公分與 m/s。"
+        if self.wrist_speed_frame is not None and not self.release_locked:
+            scale += "\n出手時手被擋住（候選），所以不計算手腕的數據；確認後按「設為 BR」就會計算。"
+        for label in cards:
+            label.setToolTip(scale)
+        self.metrics_panel.note.setText(
+            scale + "\n參考是職業投手 3D 動作擷取的平均，不是標準值。側面影像量的角度和 3D 約差 5°，"
+            "左投的膝角可能差 10° 以上。")
+
     def _show_label_frame(self, frame_num):
         total = self.video_loader.total_frames
         if not total:
@@ -1868,7 +1684,7 @@ class PosePitchTabControl(QWidget):
 
     def _load_keyframe_labels(self):
         self._manual_keyframes = {}
-        self._auto_keyframes = {}
+        self._forget_automatic()
         side = self._side_video()
         if side is None:
             self.label_status.setText("載入影片後即可標註。")
@@ -1931,22 +1747,19 @@ class PosePitchTabControl(QWidget):
             self.playBtnClicked()
 
     def clear_keyframe_labels(self):
-        if not self._labeling_ready() or not self._manual_keyframes:
-            return
-        cleared = dict(self._manual_keyframes)
-        if self._store_labels({}):
-            # Bring back the automatic result for the cleared events.
-            for key, attr, _ in self.KEYFRAME_FIELDS:
-                if key in cleared:
-                    setattr(self, attr, self._auto_keyframes.get(key))
-            if 'fc' in cleared:
-                self.preparation_frame = getattr(self, '_auto_preparation', self.preparation_frame)
-            self._render_keyframe_results()
-            self._update_phase_segments()
+        if self._labeling_ready() and self._manual_keyframes:
+            self._store_labels({})  # the automatic keyframes come back
 
     def _store_labels(self, manual):
         folder, name, offset = self._side_video()
         frames_2 = self.video_loader.video_frames_2
+        # During 「重新分析」 only the keyframes up to here are known: its end saves them all.
+        saves = self._analysis_saved and not self._fast_analysis
+        if saves and not self._auto_keyframes:
+            # The hand was changed since: the frames without a label are not to be saved as unknown.
+            if not self.pose_estimater_2.person_df.empty:
+                self._keep_automatic(self._detect_events(self.video_loader.total_frames - 1))
+            self._keep_earlier()
         try:
             save_labels(folder, name, {k: f - offset for k, f in manual.items()},
                         fps=self.video_loader.video_fps,
@@ -1954,12 +1767,14 @@ class PosePitchTabControl(QWidget):
                         pitch_hand="right" if self.ui.pitchInput.isChecked() else "left",
                         auto={k: (f - offset if f is not None else None)
                               for k, f in self._auto_keyframes.items()},
-                        auto_method=EVENT_METHOD)
+                        auto_method=self._auto_method)
         except (OSError, ValueError) as exc:
             self.label_status.setText(f"未儲存：{exc}")
             return False
+        skeletons = self._analysis_dirty
+        ended = self._analysis_finalized or not self.is_auto_recorded_video
         self._manual_keyframes = manual
-        self._apply_manual_keyframes()
+        self._use_keyframes()
         self._analysis_dirty = True
         self._analysis_finalized = False
         self.max_shoulder_angle_value = -np.inf
@@ -1967,6 +1782,14 @@ class PosePitchTabControl(QWidget):
         self._render_keyframe_results()
         self._update_phase_segments()
         self._show_label_status()
+        if saves:
+            self._result_asked = True       # even with nothing left after clearing the labels
+            if self._save_analysis(skeletons):
+                self._analysis_finalized = ended
+                if self._kept_text and self.ui.RecordStatelabel.text() == self._kept_text:
+                    self.ui.RecordStatelabel.setText(ANALYSIS_SAVED_TEXT)
+            else:
+                self.label_status.setText("標註已儲存，但分析 JSON 沒有更新：" + self.ui.RecordStatelabel.toolTip())
         return True
 
     def _show_label_status(self):
@@ -1986,17 +1809,12 @@ class PosePitchTabControl(QWidget):
             text += f"\n注意：{problem}，時間軸不畫這一段；請一併標註其他事件。"
         self.label_status.setText(text)
 
-    def _show_manual_marks(self):
+    def _refresh_keyframe_labels(self):
         labels = {'fc': self.ui.footContact_label, 'mer': self.ui.maxER_label, 'br': self.ui.release_label}
         locked = {'fc': True, 'mer': self.mer_locked, 'br': self.release_locked}
         for key, attr, _ in self.KEYFRAME_FIELDS:
-            frame = getattr(self, attr)
-            if frame is None:
-                labels[key].setText("未找到")
-            elif key in self._manual_keyframes:
-                labels[key].setText(f"第{frame}幀（標註）")
-            else:
-                labels[key].setText(f"第{frame}幀" + ("" if locked[key] else "（候選）"))
+            labels[key].setText(event_text(
+                getattr(self, attr), '標註' if key in self._manual_keyframes else '' if locked[key] else '候選'))
 
     def resetPhaseDetection(self):
         """重置階段檢測相關變量"""
@@ -2017,7 +1835,8 @@ class PosePitchTabControl(QWidget):
         self.max_wrist_speed_after_er = -np.inf
         self.mer_locked = False
         self.release_locked = False
-        self._last_phase_frame = -1
+        self._forget_automatic()
+        self._last_phase_frame, self._phase_poses = -1, None
         # 清除分析數據緩存
         if hasattr(self, '_analysis_data_cache'):
             self._analysis_data_cache.clear()
@@ -2033,7 +1852,7 @@ class PosePitchTabControl(QWidget):
         total_start = time.perf_counter()
         if self.is_video:
             frame_num = self.ui.frameSlider.value()
-            preview_due = (not getattr(self, '_fast_analysis', False)
+            preview_due = (not self._fast_analysis
                            or time.perf_counter() >= self._analysis_preview_at
                            or frame_num == self.video_loader.total_frames - 1)
             video_fps = self.video_loader.video_fps if self.video_loader.video_fps else 60
@@ -2217,8 +2036,16 @@ class PosePitchTabControl(QWidget):
         except (ValueError, TypeError):
             return "N/A"
 
+    @staticmethod
+    def _show_card(number_label, unit_label, *parts):
+        """The numbers in one column, their units in the next."""
+        parts = [part or ('N/A', '') for part in parts]
+        number_label.setText("\n".join(number for number, _ in parts))
+        unit_label.setText("\n".join(unit for _, unit in parts))
+
     def _render_keyframe_results(self):
         """Render all known events, including a release near the end of the clip."""
+        self._update_metrics()
         events = ((self.foot_contact_frame, self.ui.fcView, 'foot_contact', self.ui.footContact_ptn),
                   (self.max_shoulder_angle_frame, self.ui.merView, 'max_shoulder_er', self.ui.maxER_ptn),
                   (self.wrist_speed_frame, self.ui.brView, 'release', self.ui.release_ptn))
@@ -2228,46 +2055,52 @@ class PosePitchTabControl(QWidget):
             if not shown and view.scene() is not None:
                 view.scene().clear()
         mer_data = self._get_frame_analysis_data(self.max_shoulder_angle_frame) if self.max_shoulder_angle_frame is not None else {}
-        br_data = self._get_frame_analysis_data(self.wrist_speed_frame) if self.wrist_speed_frame is not None else {}
         angle = mer_data.get('right_shoulder_external_rotation_angle', float('nan'))
-        speed = br_data.get('wrist_speed_2d', float('nan'))
         if np.isfinite(angle):
             self.max_shoulder_angle_value = angle
-        if np.isfinite(speed):
-            self.max_wrist_speed_after_er = speed / 100.
-        self.ui.FC_label.setText("\n" + self._metric_text(self.image_drawer_2.stride_distance))
-        self.ui.FC_label_unit.setText("°\ncm")
-        self.ui.MER_label.setText(self._metric_text(self.max_shoulder_angle_value) + "\n")
-        self.ui.MER_label_unit.setText("°\n")
-        self.ui.BR_label.setText(self._metric_text(self.max_wrist_speed_after_er) + "\n" +
-                                 self._metric_text(self.image_drawer_2.extension_distance))
-        self.ui.BR_label_unit.setText("m/s\ncm")
+        values = self.pitch_values
+        if not self.pose_estimater_2.person_df.empty:
+            speed = values.get('wrist_speed')
+            self.max_wrist_speed_after_er = -np.inf if speed is None else speed
+        elif np.isfinite(self.max_wrist_speed_after_er):
+            values = {**values, 'wrist_speed': self.max_wrist_speed_after_er}  # saved, without its skeleton
+        shoulder = self._metric_text(self.max_shoulder_angle_value)
+        timing = value_parts(BY_KEY['mer_timing'], values)
+        self._show_card(self.ui.FC_label, self.ui.FC_label_unit,
+                        value_parts(BY_KEY['stride_length'], values), value_parts(BY_KEY['knee_flexion_fc'], values))
+        self._show_card(self.ui.MER_label, self.ui.MER_label_unit, (shoulder, '' if shoulder == 'N/A' else '°'),
+                        timing)
+        self._show_card(self.ui.BR_label, self.ui.BR_label_unit,
+                        value_parts(BY_KEY['wrist_speed'], values), value_parts(BY_KEY['release_extension'], values))
         self.release_view_rendered = self.wrist_speed_frame is not None
         self._refresh_keyframe_labels()
 
     def _complete_video_analysis(self):
         if self._analysis_finalized and not self._analysis_dirty:
             return True
-        if getattr(self, '_fast_analysis', False):
+        if self._fast_analysis:
             self._fast_analysis = False
             if hasattr(self, '_play_timer'):
                 self._play_timer.setInterval(self._get_play_interval_ms())
         if self.single_video_mode:
             self._mirror_single_video_analysis()
+        earlier = self._keep_earlier()
         self._render_keyframe_results()
+        if earlier:
+            self._update_phase_segments()
+        self._analysis_finalized = self._save_analysis(final=True)
+        return self._analysis_finalized
+
+    def _save_analysis(self, skeletons=True, final=False):
+        """Write what is on screen beside the pitch's videos; False, with the reason shown, when that fails."""
         try:
-            export_dir = self.output_dir or self.video_loader.folder_path
-            self.video_loader.saveVideo(export_dir)
-            loader = self.video_loader
-            for name, estimator in ((loader.video_name, self.pose_estimater), (loader.video_name_2, self.pose_estimater_2)):
-                if not estimator.person_df.empty:
-                    save_pose_timeline(export_dir, name, loader.video_name, loader.video_name_2, self.frame_offset)
-            path = self.exportReleasePointJson()
-            self._analysis_dirty = False
-            self._analysis_finalized = True
-            self.ui.RecordStatelabel.setText("分析 JSON 已儲存")
-            self.ui.RecordStatelabel.setToolTip(path)
-            return True
+            if skeletons:
+                loader, export_dir = self.video_loader, self.output_dir or self.video_loader.folder_path
+                loader.saveVideo(export_dir)
+                for name, estimator in ((loader.video_name, self.pose_estimater), (loader.video_name_2, self.pose_estimater_2)):
+                    if not estimator.person_df.empty:
+                        save_pose_timeline(export_dir, name, loader.video_name, loader.video_name_2, self.frame_offset)
+            path = self.exportReleasePointJson(final)
         except Exception as exc:
             # Keep dirty state so retrying playback/export can recover after a
             # full disk or temporary permission failure.
@@ -2275,15 +2108,14 @@ class PosePitchTabControl(QWidget):
             self.ui.RecordStatelabel.setToolTip(str(exc))
             print(f"[Analysis export] {exc}")
             return False
-
-    def save_current_analysis(self):
-        if self.single_video_scan_running:
-            return False
-        if not self.is_video or not self.video_loader.total_frames:
-            self.ui.RecordStatelabel.setText("請先載入並分析影片")
-            return False
-        self._analysis_finalized = False
-        return self._complete_video_analysis()
+        self._analysis_dirty, self._analysis_saved = False, True
+        if final:
+            now, other = ("右投", "左投") if self.ui.pitchInput.isChecked() else ("左投", "右投")
+            self._kept_text = ("" if path else EARLIER_KEPT_TEXT if self._auto_saved else
+                               OTHER_HAND_KEPT_TEXT.format(other, now))
+            self.ui.RecordStatelabel.setText(self._kept_text or ANALYSIS_SAVED_TEXT)
+            self.ui.RecordStatelabel.setToolTip(path or "")
+        return True
 
     def restart_video_analysis(self):
         if self.single_video_scan_running or not self.is_video or not self.video_loader.total_frames:
@@ -2300,6 +2132,7 @@ class PosePitchTabControl(QWidget):
             drawer.reset()
         self._analysis_dirty = True
         self._analysis_finalized = False
+        self._result_asked = True
         self.ui.skeletonVideoCheckBox.blockSignals(True)
         self.ui.skeletonVideoCheckBox.setChecked(True)
         self.ui.skeletonVideoCheckBox.blockSignals(False)
@@ -2312,71 +2145,72 @@ class PosePitchTabControl(QWidget):
         self._fast_analysis = True
         self.playBtnClicked()
 
-    def exportReleasePointJson(self):
-        """匯出球釋放點、ROI 影像與 OCR metrics 到 JSON。"""
+    def exportReleasePointJson(self, final=True):
+        """匯出球釋放點、ROI 影像與 OCR metrics 到 JSON，回傳檔案路徑。
+
+        ``final`` is False while a recorded pitch is still replayed: the Rapsodo may not show it yet.
+        Returns None when the file holds the keyframes of an earlier analysis and this one, which the
+        user did not ask for, found none or was for the other hand. Then only what the Rapsodo showed
+        for a pitch just recorded is added to the file.
+        """
         export_dir = self.output_dir or self.video_loader.folder_path
         if not export_dir or not self.video_loader.video_name:
             raise ValueError("尚未載入影片，不能匯出分析 JSON。")
         os.makedirs(export_dir, exist_ok=True)
+        json_path = os.path.join(export_dir, self.video_loader.video_name + EVENT_SUFFIX)
+        previous = read_optional_json(json_path, {})
+        if not isinstance(previous, dict):
+            raise ValueError(f"Existing event JSON is not an object: {json_path}")
+        hand = "right" if self.ui.pitchInput.isChecked() else "left"
+        found = any(getattr(self, attr) is not None for _, attr, _ in self.KEYFRAME_FIELDS)
+        rapsodo = self._live_rapsodo(previous, final)
+        if (has_keyframes(previous) and not self._result_asked
+                and (not found or self._auto_saved or analysis_of(previous).get('pitch_hand', hand) != hand)):
+            print(f"[ReleasePoint] Kept the earlier result: {json_path}")
+            if rapsodo:
+                self._write_events(json_path, {**previous, **rapsodo}, rapsodo)
+            return None
 
-        def encode_image_to_base64(image):
-            if image is None:
-                return None
-            success, buffer = cv2.imencode('.png', image)
-            if not success:
-                return None
-            return base64.b64encode(buffer.tobytes()).decode('ascii')
-
-        latest_point = release_point(self.pose_estimater, self.wrist_speed_frame)
-        if latest_point is not None and len(latest_point) >= 2:
-            latest_point = [float(latest_point[0]), float(latest_point[1])]
-        # The Rapsodo screen belongs to the pitch just recorded, never to a video loaded later;
-        # its numbers only if read after that pitch (otherwise they are the previous pitch's).
-        live_pitch = self.is_auto_recorded_video
-        ball_center = self.ball_center_live[-1] if live_pitch and self.ball_center_live else None
-        if ball_center is not None and len(ball_center) >= 2:
-            ball_center = [float(ball_center[0]), float(ball_center[1])]
-        metrics_read = self._tablet_metrics_at is not None and self._tablet_metrics_at >= self._pitch_trigger_at
-        metrics = self.tablet_capture_latest_metrics if live_pitch and metrics_read else None
-
-        roi_frame_1 = None
-        roi_frame_2 = None
-        roi_frame_3 = None
-        if live_pitch and isinstance(self.tablet_capture_latest_roi_frames_save, dict):
-            if 0 in self.tablet_capture_latest_roi_frames_save:
-                roi_frame_1 = encode_image_to_base64(self.tablet_capture_latest_roi_frames_save.get(0))
-            if 1 in self.tablet_capture_latest_roi_frames_save:
-                roi_frame_2 = encode_image_to_base64(self.tablet_capture_latest_roi_frames_save.get(1))
-            if 2 in self.tablet_capture_latest_roi_frames_save:
-                roi_frame_3 = encode_image_to_base64(self.tablet_capture_latest_roi_frames_save.get(2))
-
+        # Where the hand was at release, in each camera's own picture; nowhere when it was hidden.
+        points = {field: release_point(estimator, self.wrist_speed_frame) if self.release_locked else None
+                  for field, estimator in (("wrist_point", self.pose_estimater),
+                                           ("wrist_point_side", self.pose_estimater_2))}
+        values = self.pitch_values
         payload = {
             "video_name": self.video_loader.video_name,
             "video_name_2": self.video_loader.video_name_2,
-            "wrist_point": latest_point,
-            "roi_frame_1": roi_frame_1,
-            "roi_frame_2": roi_frame_2,
-            "roi_frame_3": roi_frame_3,
-            "ball_center": ball_center,
-            "metrics": metrics,
+            **{field: list(point) if point is not None else None for field, point in points.items()},
+            **{field: (rapsodo or {}).get(field) for field in RAPSODO_FIELDS},
             "Analysis": {
                 "schema": "pitch_2d_analysis_v1",
-                "event_detection": EVENT_METHOD,
+                "event_detection": self._auto_method,
                 "manual_events": sorted(self._manual_keyframes),
-                "pitch_hand": "right" if self.ui.pitchInput.isChecked() else "left",
+                "pitch_hand": hand,
                 "pose_frame_number_space": "playback_timeline",
                 "frame_offset": self.video_loader.frame_offset,
                 "frame_mapping": "video1 = frame_number; video2 = clip(frame_number - frame_offset)",
                 "video_fps": self.video_loader.video_fps,
                 "video_total_frames": self.video_loader.total_frames,
                 "analyzed_frame_count": len(self.pose_analyzer_2.processed_frames),
-                "distance_method": "legacy_pixel_scale_0.224_cm_per_px_not_chessboard_calibrated",
+                "distance_method": ("side_camera_distance" if self.side_cm_per_px else
+                                    "pitcher_height" if values.get("height_cm") else "none"),
+                "cm_per_px": values.get("cm_per_px"),
+            },
+            # Every value of the 「運科數據」 tab; null where it could not be measured.
+            "SportScience": {
+                "schema": "pitch_2d_metrics_v1",
+                "body_height_px": values.get("height_px"),
+                "body_height_cm": values.get("height_cm"),
+                "values": {metric.key: values.get(metric.key) for metric in METRICS},
+                "centimetres": {key: values.get(key + "_cm") for key in LENGTHS},
+                "body_heights_per_second": {key: values.get(key + "_heights") for key in SPEEDS},
+                "units": {metric.key: metric.unit for metric in METRICS},
             },
             "Keyframes": {
                 "preparation_frame": self.preparation_frame,
                 "FC": {
                     "frame": self.foot_contact_frame,
-                    "stride_distance": self.image_drawer_2.stride_distance if hasattr(self.image_drawer_2, 'stride_distance') else None
+                    "stride_distance": values.get("stride_length_cm")
                 },
                 "MER": {
                     "frame": self.max_shoulder_angle_frame,
@@ -2387,23 +2221,55 @@ class PosePitchTabControl(QWidget):
                     "frame": self.wrist_speed_frame,
                     "confirmed": self.release_locked,
                     "wrist_speed": self.max_wrist_speed_after_er if self.max_wrist_speed_after_er != -np.inf else None,
-                    "extension_distance": self.image_drawer_2.extension_distance if hasattr(self.image_drawer_2, 'extension_distance') else None
+                    "extension_distance": values.get("release_extension_cm")
                 }
             }
         }
 
-        json_path = os.path.join(export_dir, f"{self.video_loader.video_name}_BRandRapsodo.json")
-        previous = read_optional_json(json_path, {})
-        if not isinstance(previous, dict):
-            raise ValueError(f"Existing event JSON is not an object: {json_path}")
         # Offline analysis has no new tablet capture. Preserve saved ROI/OCR and
         # other metadata instead of replacing them with null.
-        for field in ('wrist_point', 'roi_frame_1', 'roi_frame_2', 'roi_frame_3', 'ball_center', 'metrics'):
+        kept = list(RAPSODO_FIELDS)
+        # A front release point stays only for the release it was measured at, when this
+        # analysis has no front skeleton to measure it again.
+        if (self.release_locked and self.wrist_speed_frame is not None and self.pose_estimater.person_df.empty
+                and saved_keyframes(previous)['br'] == self.wrist_speed_frame):
+            kept.append('wrist_point')
+        for field in kept:
             if payload[field] is None:
                 payload[field] = previous.get(field)
-        atomic_json(json_path, {**previous, **payload})
-        print(f"[ReleasePoint] JSON saved: {json_path}")
+        self._write_events(json_path, {**previous, **payload}, rapsodo)
         return json_path
+
+    def _write_events(self, json_path, content, rapsodo):
+        atomic_json(json_path, content)
+        print(f"[ReleasePoint] JSON saved: {json_path}")
+        if rapsodo is not None:
+            self._saved_rapsodo = rapsodo_data({self.video_loader.video_name: content})
+            self.apply_view_mode()
+            self._show_rapsodo()
+
+    def _live_rapsodo(self, previous, final):
+        """What the Rapsodo shows for the pitch just recorded, ready for its event file ``previous``;
+        None for any other video, and while the screen may still be the pitch's before."""
+        # The screen belongs to the pitch just recorded, never to a video loaded later; its
+        # numbers only if read after that pitch (otherwise they are the previous pitch's).
+        # Saved numbers are replaced by the same entry corrected, not by the next pitch's.
+        metrics_read = self._tablet_metrics_at is not None and self._tablet_metrics_at >= self._pitch_trigger_at
+        metrics = self.tablet_capture_latest_metrics if self.is_auto_recorded_video and metrics_read else None
+        known = previous.get('metrics')
+        if (not self.is_auto_recorded_video or not (final or metrics not in (None, known))
+                or known and metrics and metrics.get('entry_id') != known.get('entry_id')):
+            return None
+        fields = {'metrics': metrics}
+        center = self.ball_center_live[-1] if self.ball_center_live else None
+        if center is not None:
+            fields['ball_center'] = [float(value) for value in center[:2]]
+        for index in range(3):
+            image = (self.tablet_capture_latest_roi_frames_save or {}).get(index)
+            success, picture = cv2.imencode('.png', image) if image is not None else (False, None)
+            if success:
+                fields[f'roi_frame_{index + 1}'] = base64.b64encode(picture.tobytes()).decode('ascii')
+        return {field: value for field, value in fields.items() if value is not None}
 
     def pitherAnaylze(self):
         """使用 PitchingAnalyzer 分析投球動作"""
@@ -2494,16 +2360,14 @@ class PosePitchTabControl(QWidget):
         # In a single-video replay both frames are the side video.
         left_is_frame = live_view or self.single_video_mode
 
-        # Release points come from the first estimator: the front camera when live, the side
-        # video in single-video replay; they are drawn only where that view is on the left.
-        br_on_left = (self.show_br_points and left_is_frame
-                      and (not self.is_video or self.single_video_mode))
-        if br_on_left:
-            frame = self._draw_br_points(frame)
-            if drawed_img is not None:
-                drawed_img = self._draw_br_points(drawed_img)
-
         left = frame if left_is_frame else frame_2
+        # Release points are measured in the side video: on the left in a replay, on the right in
+        # the 「即時」 layout.
+        if self.show_br_points and self.is_video:
+            if live_view:
+                drawed_img_2 = self._draw_br_points(drawed_img_2)
+            else:
+                left = self._draw_br_points(left)
         self.showImage(drawed_img if left_drawn else left, self.view_scene, self.ui.FrameView)
         self.showImage(drawed_img_2, self.view_scene_2, self.ui.FrameView_2)
 
@@ -2839,10 +2703,7 @@ class PosePitchTabControl(QWidget):
 
         self.single_video_mode = len(video_paths) == 1
         if self.single_video_mode:
-            self.frame_offset = 0
             video_paths = [video_paths[0], video_paths[0]]
-        else:
-            self.frame_offset = 2
 
         # 確認剛好取得 2 部影片
         if len(video_paths) == 2:
@@ -2865,119 +2726,63 @@ class PosePitchTabControl(QWidget):
             self.video_loader.loadVideo(video_path1, video_path2)
             self.checkVideoLoad()
             # self.init3DViewer()
-            rapsodo_json_path = os.path.join(os.path.dirname(video_path1), f"{os.path.splitext(os.path.basename(video_path1))[0]}_BRandRapsodo.json")
-            self.display_roi_from_json(rapsodo_json_path, self.ui.RoiLabel, self.ui.RapsodoDataLabel, self.spin_direction_widget)
+            side_name = os.path.splitext(os.path.basename(video_path2))[0]
+            self._saved_rapsodo = rapsodo_data(event_files(self.output_dir, *camera_names(side_name)))
+            self._show_saved_rapsodo()
+            self.apply_view_mode()
 
             # 清除選取狀態
             for item in self.tree.selectedItems():
                 item.setSelected(False)
 
     def load_cumulative_json_data(self, current_path):
-        """解析 PXX 格式並讀取從 P01 到當前球次的所有球心數據"""
-        folder_name = os.path.basename(current_path)
-        # 只關心球次編號，時間前綴可不同
-        match = re.search(r"_P(\d+)$", folder_name)
-        
-        if not match:
-            print(f"資料夾格式不符，無法解析累加數據: {folder_name}")
+        """Ball positions and release points of this pitcher's pitches up to the chosen one."""
+        def number_of(folder_name):
+            match = re.search(r"_P(\d+)$", folder_name)  # the time before it differs from pitch to pitch
+            return int(match.group(1)) if match else None
+
+        current = number_of(os.path.basename(current_path))
+        if current is None:
+            print(f"資料夾格式不符，無法解析累加數據: {os.path.basename(current_path)}")
             return
-
-        current_idx = int(match.group(1)) # 球次數字 (例如 3)
-        parent_dir = os.path.dirname(current_path) # 取得投手目錄
-
-        # 找出目前投手資料夾中，實際存在且不大於 current_idx 的最小球次
-        available_indices = []
-        for folder in os.listdir(parent_dir):
-            folder_path = os.path.join(parent_dir, folder)
-            if not os.path.isdir(folder_path):
-                continue
-            idx_match = re.search(r"_P(\d+)$", folder)
-            if not idx_match:
-                continue
-            idx = int(idx_match.group(1))
-            if idx <= current_idx:
-                available_indices.append(idx)
-
-        start_idx = min(available_indices) if available_indices else 1
-        print(f"[Cumulative] pitch range: P{start_idx:02d} -> P{current_idx:02d}")
-        self.rapsodo_start_idx = start_idx
-        self.rapsodo_end_idx = current_idx
-        self.ui.label_4.setText(f"球到第{current_idx}球")
-        self.ui.spinBox.setMinimum(start_idx)
-        self.ui.spinBox.setMaximum(current_idx)
-        self.ui.spinBox.setValue(start_idx)
-        
-        cumulative_centers = []
-        release_points = []
-
-        # 從實際最小球次迴圈到當前球次，忽略時間前綴差異
-        for i in range(start_idx, current_idx + 1):
-            target_suffix = f"_P{i:02d}"
-            candidate_folders = [
-                folder for folder in os.listdir(parent_dir)
-                if os.path.isdir(os.path.join(parent_dir, folder)) and folder.endswith(target_suffix)
-            ]
-            candidate_folders.sort()
-            
-            if not candidate_folders:
-                continue
-
-            json_path = None
-            for folder_name_candidate in candidate_folders:
-                folder_path = os.path.join(parent_dir, folder_name_candidate)
-                try:
-                    files_in_folder = os.listdir(folder_path)
-                except Exception:
-                    files_in_folder = []
-
-                # 優先使用 CF_..._BRandRapsodo(.json)，其次 CS_..._BRandRapsodo(.json)
-                cf_candidates = sorted([
-                    f for f in files_in_folder
-                    if f.startswith("CF_") and "_BRandRapsodo" in f and f.lower().endswith(".json")
-                ])
-                cs_candidates = sorted([
-                    f for f in files_in_folder
-                    if f.startswith("CS_") and "_BRandRapsodo" in f and f.lower().endswith(".json")
-                ])
-
-                if cf_candidates:
-                    json_path = os.path.join(folder_path, cf_candidates[0])
-                    break
-                if cs_candidates:
-                    json_path = os.path.join(folder_path, cs_candidates[0])
-                    break
-
-            if json_path is None:
-                continue
-
+        parent = os.path.dirname(current_path)
+        pitches = sorted((number_of(name), name) for name in os.listdir(parent)
+                         if number_of(name) is not None and os.path.isdir(os.path.join(parent, name)))
+        pitches = [(number, name) for number, name in pitches if number <= current]
+        start = pitches[0][0] if pitches else 1
+        self.rapsodo_start_idx, self.rapsodo_end_idx = start, current
+        self.ui.label_4.setText(f"球到第{current}球")
+        self.ui.spinBox.blockSignals(True)  # shown with the pitch's own picture once it is opened
+        self.ui.spinBox.setRange(start, current)
+        self.ui.spinBox.setValue(start)
+        self.ui.spinBox.blockSignals(False)
+        self.ball_center, self._earlier_pitches, self.br_points = [], [], None
+        for number, name in pitches:
+            folder = os.path.join(parent, name)
+            files = {video: {key: value for key, value in data.items() if not key.startswith("roi_frame")}
+                     for video, data in folder_events(folder).items()}  # without the pictures (about 1 MB each)
+            center = rapsodo_data(files).get("ball_center")
             try:
-                with open(json_path, 'r', encoding='utf-8') as f:
-                    data = json.load(f)
-                    # 假設球心儲存在 "ball_center" 欄位
-                    release_point = data.get("wrist_point")
-                    center = data.get("ball_center") 
-                    if release_point:
-                        try:
-                            release_points.append((int(release_point[0]), int(release_point[1])))
-                        except (TypeError, ValueError, IndexError):
-                            pass
-                    if center:
-                        try:
-                            cumulative_centers.append((int(center[0]), int(center[1])))
-                        except (TypeError, ValueError, IndexError):
-                            pass
-            except Exception as e:
-                print(f"讀取 JSON 失敗 {json_path}: {e}")
+                self.ball_center.append((number, int(center[0]), int(center[1])))
+            except (TypeError, ValueError, IndexError):
+                pass  # not read for this pitch
+            if number < current:
+                self._earlier_pitches.append((folder, files))
 
-        self.ball_center = cumulative_centers
-        self.br_points = release_points
-        self.onRapsodoSpinChanged(self.ui.spinBox.value())
+    def _earlier_release_points(self):
+        """Read only once they are shown: older recordings need each pitch's skeleton file."""
+        if self.br_points is None:
+            self.br_points = [saved_release_point(folder, files) for folder, files in self._earlier_pitches]
+        return self.br_points
 
     def updateVideoInfo(self):
         """更新與影片相關的資訊顯示在 UI 上。"""
-        context = read_recording_context(self.video_loader.folder_path)
-        if context:
-            hand = context['pitch_hand']
+        folder = self.video_loader.folder_path
+        context = read_recording_context(folder)
+        # With the other hand's rules the keyframes would not be found, or wrong ones.
+        names = camera_names(self.video_loader.video_name_2)
+        hand = recorded_hand(folder, event_files(folder, *names), context, results_3d(folder, names[0]))
+        if hand is not None:
             handler = getattr(self, 'pitch_hand_handler', None)
             if handler is not None and not handler(hand):
                 return
@@ -3009,8 +2814,10 @@ class PosePitchTabControl(QWidget):
         self.ui.fileNameLabel.setText(f"檔名:{self.video_loader.video_name_2}")
         self.ui.StateLabel.setText("回放模式")
         self.ui.StateLabel.setStyleSheet("color: white; background-color: blue; font-weight: bold;")
+        # The two videos are not always started together: the same offset as on the 3D page.
+        self.setFrameOffset(0 if self.single_video_mode else side_offset_of_pitch(
+            folder, self.video_loader.video_name, self.video_loader.video_name_2, video_fps, context).frames)
         # 以確定性流程啟動播放：先停止舊播放，再啟動新播放
-        self.setFrameOffset(self.frame_offset)
         self._load_keyframe_labels()
         restored = self._load_saved_analysis()
         # Restoring pose rows does not restore the drawer's visibility flag.
@@ -3031,8 +2838,8 @@ class PosePitchTabControl(QWidget):
             self.ui.StateLabel.setStyleSheet("color: white; background-color: #2c7be5; font-weight: bold;")
             QTimer.singleShot(0, self.scan_single_video_keyframes)
             return
-        if self.is_auto_recorded_video and not restored and coarse_step(video_fps) > 1:
-            # 剛錄完的高幀率投球：先粗後細掃側面骨架，再播放（播放時不推論）
+        if self.is_auto_recorded_video and not restored:
+            # 剛錄完的投球：先掃側面骨架並存檔（高幀率時先粗後細），再播放（播放時不推論）
             QTimer.singleShot(0, self.scan_recorded_pitch)
             return
         if self.is_play:
@@ -3040,54 +2847,41 @@ class PosePitchTabControl(QWidget):
         self.playBtnClicked()
 
     def _load_saved_analysis(self):
-        """Restore keyframes even when tablet ROI/OCR images are absent."""
-        folder = self.video_loader.folder_path
-        event_path = os.path.join(folder, f"{self.video_loader.video_name}_BRandRapsodo.json")
-        if not os.path.isfile(event_path):
-            event_path = os.path.join(folder, f"{self.video_loader.video_name_2}_BRandRapsodo.json")
-        try:
-            data = read_optional_json(event_path, {})
-            if not isinstance(data, dict):
-                data = {}
-        except (OSError, ValueError) as exc:
-            print(f"[Replay] Ignoring invalid event JSON: {exc}")
-            data = {}
-        analysis = data.get('Analysis', {})
-        offset = analysis.get('frame_offset') if isinstance(analysis, dict) else None
-        if isinstance(offset, int) and not isinstance(offset, bool) and not self.single_video_mode:
-            self.setFrameOffset(offset)
-        names = (self.video_loader.video_name, self.video_loader.video_name_2)
-        for index, (name, estimator, analyzer) in enumerate((
-                (self.video_loader.video_name, self.pose_estimater, self.pose_analyzer),
-                (self.video_loader.video_name_2, self.pose_estimater_2, self.pose_analyzer_2))):
+        """Restore the skeletons and keyframes saved with this pitch.
+
+        False when the events have to be detected (again): none were saved, or only by older
+        rules or for the other hand. The skeletons are reused in any case.
+        """
+        loader = self.video_loader
+        folder, first, side, total = loader.folder_path, loader.video_name, loader.video_name_2, loader.total_frames
+        files = event_files(folder, first, side, *camera_names(side))
+        data = files.get(best_events(files, folder), {})
+        analysis = analysis_of(data)
+        shift = 0 if self.single_video_mode else self.frame_offset
+        # Away from the delivery only every n-th frame has a skeleton: it is shown until the next one.
+        for drawer in (self.image_drawer, self.image_drawer_2):
+            drawer.pose_gap_fill = coarse_step(loader.video_fps or 60) - 1
+        for name, estimator, analyzer, offset, frames in (
+                (first, self.pose_estimater, self.pose_analyzer, 0, loader.video_frames),
+                (side, self.pose_estimater_2, self.pose_analyzer_2, shift, loader.video_frames_2)):
             try:
                 rows = read_optional_json(os.path.join(folder, name + '.json'), [])
                 if not isinstance(rows, list) or not rows:
                     continue
-                df = remap_pose_rows(rows, pose_timeline(folder, [name, *names]), name,
-                    self.frame_offset if index else 0,
-                    len(self.video_loader.video_frames_2 if index else self.video_loader.video_frames),
-                    self.video_loader.total_frames)
+                df = remap_pose_rows(rows, pose_timeline(folder, [name, first, side]), name, offset, len(frames), total)
                 estimator.setProcessedData(df)
                 for frame in sorted(estimator.processed_frames):
                     analyzer.addAnalyzeInfo(int(frame))
             except (OSError, ValueError, TypeError, KeyError, IndexError) as exc:
                 print(f"[Replay] Cannot restore {name} skeleton: {exc}")
         hand = "right" if self.ui.pitchInput.isChecked() else "left"
-        if analysis.get('pitch_hand', 'right') != hand:
-            return False  # Reuse poses, but re-detect events for the selected hand.
-        if analysis.get('event_detection') != EVENT_METHOD:
-            return False  # Reuse poses, but re-detect events with the current rules.
-        events = data.get('Keyframes')
-        if not isinstance(events, dict):
+        if (analysis.get('pitch_hand', 'right') != hand or analysis.get('event_detection') != EVENT_METHOD
+                or not isinstance(data.get('Keyframes'), dict)):
             return False
 
-        def valid_frame(value):
-            if type(value) is int and self.single_video_mode:
-                value -= saved_pose_offset({**analysis, 'video_name': data.get('video_name'),
-                                           'video_name_2': data.get('video_name_2')}, names[0])
-            return value if (isinstance(value, int) and not isinstance(value, bool)
-                             and 0 <= value < self.video_loader.total_frames) else None
+        frames = self._saved_on_screen(data)
+        mer, br = (event if isinstance(event, dict) else {}
+                   for event in (data['Keyframes'].get('MER'), data['Keyframes'].get('BR')))
 
         def finite_value(value):
             try:
@@ -3095,39 +2889,23 @@ class PosePitchTabControl(QWidget):
             except (ValueError, TypeError):
                 return -np.inf
 
-        fc, mer, br = (events.get(k) if isinstance(events.get(k), dict) else {} for k in ('FC', 'MER', 'BR'))
-        self.preparation_frame = valid_frame(events.get('preparation_frame'))
-        self.foot_contact_frame = valid_frame(fc.get('frame'))
-        self.max_shoulder_angle_frame = valid_frame(mer.get('frame'))
-        self.wrist_speed_frame = valid_frame(br.get('frame'))
         self.max_shoulder_angle_value = finite_value(mer.get('shoulder_angle'))
         self.max_wrist_speed_after_er = finite_value(br.get('wrist_speed'))
-        self.mer_locked = self.max_shoulder_angle_frame is not None and mer.get('confirmed', True)
-        self.release_locked = self.wrist_speed_frame is not None and br.get('confirmed', True)
-        self.image_drawer_2.stride_distance = fc.get('stride_distance')
-        self.image_drawer_2.extension_distance = br.get('extension_distance')
-        self._auto_keyframes = {'fc': self.foot_contact_frame, 'mer': self.max_shoulder_angle_frame,
-                                'br': self.wrist_speed_frame}
-        self._auto_preparation = self.preparation_frame
-        self._apply_manual_keyframes()
-        restored = any(f is not None for f in (self.foot_contact_frame, self.max_shoulder_angle_frame, self.wrist_speed_frame))
+        if analysis.get('manual_events') and not self.pose_estimater_2.person_df.empty:
+            # The file has the corrected frames: what the rules find is wanted when a label is cleared.
+            self._keep_automatic(self._detect_events(total - 1))
+        else:
+            self._auto_keyframes = {key: frames[key] for key in ('fc', 'mer', 'br')}
+            self._auto_preparation = frames['preparation']
+            self._auto_locked = {'mer': mer.get('confirmed', True), 'br': br.get('confirmed', True)}
+        self._use_keyframes()
+        restored = any(getattr(self, attr) is not None for _, attr, _ in self.KEYFRAME_FIELDS)
         if restored:
             self._render_keyframe_results()
             self._update_phase_segments()
-            self._last_phase_frame = self.video_loader.total_frames - 1
-            self._analysis_finalized = True
+            self._last_phase_frame, self._phase_poses = total - 1, len(self.pose_estimater_2.processed_frames)
+            self._analysis_finalized = self._analysis_saved = True
         return restored
-
-    def _refresh_keyframe_labels(self):
-        if getattr(self, '_manual_keyframes', None):
-            self._show_manual_marks()
-            return
-        if hasattr(self.ui, 'footContact_label'):
-            self.ui.footContact_label.setText(f"第{self.foot_contact_frame}幀" if self.foot_contact_frame is not None else "未找到")
-        if hasattr(self.ui, 'maxER_label'):
-            self.ui.maxER_label.setText((f"第{self.max_shoulder_angle_frame}幀" + ("（候選）" if not self.mer_locked else "")) if self.max_shoulder_angle_frame is not None else "未找到")
-        if hasattr(self.ui, 'release_label'):
-            self.ui.release_label.setText((f"第{self.wrist_speed_frame}幀" + ("（候選）" if not self.release_locked else "")) if self.wrist_speed_frame is not None else "未找到")
 
     def _mirror_single_video_analysis(self):
         self.pose_estimater.person_df = self.pose_estimater_2.person_df.copy()
@@ -3313,8 +3091,9 @@ class PosePitchTabControl(QWidget):
         if last_frame >= 0:
             self.phaseDetection(last_frame)
         if recorded:
-            # Saved when playback ends, as before.
+            # Saved at once, in case the user goes on before the replay ends; then again, with the Rapsodo's picture.
             self._render_keyframe_results()
+            self._save_analysis()
             return True
         self._mirror_single_video_analysis()
         self.single_video_keyframes = {
@@ -3367,12 +3146,12 @@ class PosePitchTabControl(QWidget):
         self.ui.frameNumLabel.setText(self._time_text(0, 1))
         self.label_frame.setText("目前：—")
         self.ui.RecordStatelabel.setText(" ")
-        if hasattr(self.ui, 'FC_label'):
-            self.ui.FC_label.setText(" ")
-        if hasattr(self.ui, 'MER_label'):
-            self.ui.MER_label.setText(" ")
-        if hasattr(self.ui, 'BR_label'):
-            self.ui.BR_label.setText(" ")
+        for number, unit in ((self.ui.FC_label, self.ui.FC_label_unit), (self.ui.MER_label, self.ui.MER_label_unit),
+                             (self.ui.BR_label, self.ui.BR_label_unit)):
+            number.setText("\n")
+            unit.setText("\n")
+        self.pitch_values = {}
+        self._show_metrics()
 
     def reset(self):
         import gc        
@@ -3385,8 +3164,7 @@ class PosePitchTabControl(QWidget):
             self._analysis_data_cache.clear()
         self._video_end_pending = False
         self._video_generation = getattr(self, '_video_generation', 0) + 1
-        self._analysis_dirty = False
-        self._analysis_finalized = False
+        self._analysis_dirty = self._analysis_saved = self._analysis_finalized = self._result_asked = False
 
         self._perf_ema_ms = {'detect': 0.0, 'analyze': 0.0, 'draw': 0.0, 'total': 0.0}
         self._perf_sample_count = 0
@@ -3539,6 +3317,8 @@ class PosePitchTabControl(QWidget):
         self.ui.cameraCheckBox.setCheckState(0)
         self.video_loader.reset()
         self.is_auto_recorded_video = True  # 標記為自動錄影產生的影片
+        # Nothing of a replay opened before belongs to this pitch.
+        self._saved_rapsodo, self.ball_center, self._earlier_pitches, self.br_points = {}, [], [], []
         self.play2videos = False  # 自動錄影的影片不啟用雙視窗播放
         self.single_video_mode = False
         self.ui.StateLabel.setText("錄影分析中...")
@@ -3638,8 +3418,8 @@ class PosePitchTabControl(QWidget):
         QTimer.singleShot(0, lambda: self._begin_recorded_analysis(frames_copy, write_fps))
 
     def _draw_br_points(self, image):
-        point = release_point(self.pose_estimater, self.wrist_speed_frame)
-        return draw_release_points(image, [*self.br_points, point])
+        point = release_point(self.pose_estimater_2, self.wrist_speed_frame) if self.release_locked else None
+        return draw_release_points(image, [*self._earlier_release_points(), point])
 
     def toggleShowBRPoints(self, state: int):
         self.show_br_points = (state == 2)

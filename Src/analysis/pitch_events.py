@@ -3,7 +3,7 @@
 These are image-based candidates, not a measurement of glenohumeral rotation
 or ball separation. All distances scale with leg length; time windows use fps.
 
-Release-anchored (v5): ball release is found first and everything else is searched
+Release-anchored (v6): ball release is found first and everything else is searched
 backwards from it, so knee lifts or arm swings after the pitch cannot move the
 earlier events:
   - direction to the plate: where the hips moved during the last 0.5 s
@@ -16,13 +16,15 @@ earlier events:
 The side camera sees a left-hander's back, so the head hides the throwing arm from
 lay-back to just before release. The pose model then loses the arm or puts it on the
 glove arm, often with a high score. The rules therefore use where the forearm points
-and never the wrist's speed peak: such a jump is faster than any pitch.
+and never the wrist's speed peak: such a jump is faster than any pitch. When the hand
+was out of sight at release, the frame is calculated back from where the arm came into
+sight; ``br_confirmed`` is then False and nothing may be measured at the wrist there.
 """
 from dataclasses import dataclass, replace
 import numpy as np
 from Src.analysis.pitch_hand import pitch_joints
 
-EVENT_METHOD = 'side_view_release_anchored_v5'
+EVENT_METHOD = 'side_view_release_anchored_v6'
 
 # Side-view angle of the forearm: 0 = towards the plate, 90 = straight up, above 90 = laid
 # back. Labelled pitches (KCGH, 180 fps) pass 75 degrees four frames before the label from
@@ -40,10 +42,10 @@ class PitchEvents:
     mer: int = None
     br: int = None
     mer_confirmed: bool = False
-    br_confirmed: bool = False
+    br_confirmed: bool = False  # the hand was seen at release
 
 
-class _PoseSequence:
+class PoseSequence:
     """Parse a pose table once; prefix detection only takes NumPy views."""
 
     def __init__(self, person_df, person_id=None):
@@ -126,7 +128,7 @@ class PitchEventDetector:
                 or self._sequence is None):
             self._source = person_df  # Hold the object, so Python cannot reuse its id.
             self._source_key = source_key
-            self._sequence = _PoseSequence(person_df, person_id)
+            self._sequence = PoseSequence(person_df, person_id)
             self._result_key = None
         frames, points, end = self._sequence.prefix(through_frame)
         result_key = (end, fps, throwing_hand)
@@ -143,12 +145,12 @@ def detect_pitch_events(person_df, fps=60., throwing_hand='right', through_frame
         return cache.detect(person_df, fps, throwing_hand, through_frame, person_id, revision)
     if through_frame is not None and person_df is not None and not person_df.empty:
         person_df = person_df[person_df.frame_number <= through_frame]
-    sequence = _PoseSequence(person_df, person_id)
+    sequence = PoseSequence(person_df, person_id)
     frames, points, _ = sequence.prefix(None)
     return _detect_arrays(frames, points, fps, throwing_hand)
 
 
-def _clean_fps(fps):
+def clean_fps(fps):
     try:
         fps = float(fps or 60)
     except (ValueError, TypeError):
@@ -156,7 +158,7 @@ def _clean_fps(fps):
     return max(fps, 1.) if np.isfinite(fps) else 60.
 
 
-def _leg_length(p, valid, joints):
+def leg_length(p, valid, joints):
     """Median lead-leg length (hip-knee + knee-ankle) in pixels; None without one."""
     hip, knee, ankle = joints.hip, joints.knee, joints.ankle
     leg_ok = valid[:, [hip, knee, ankle]].all(axis=1)
@@ -181,20 +183,20 @@ def knee_lift_peak(person_df, fps=60., throwing_hand='right', before_frame=None,
     The 2D tab uses this when FC is labelled by hand, so the stride phase starts
     from a knee lift before that FC rather than before the automatic one.
     """
-    frames, p, _ = _PoseSequence(person_df, person_id).prefix(None)
+    frames, p, _ = PoseSequence(person_df, person_id).prefix(None)
     if not len(frames):
         return None
-    fps = _clean_fps(fps)
+    fps = clean_fps(fps)
     joints = pitch_joints(throwing_hand)
     valid = np.isfinite(p).all(axis=2) & (p[:, :, 2] >= .6)
-    leg = _leg_length(p, valid, joints)
+    leg = leg_length(p, valid, joints)
     if leg is None:
         return None
     return _knee_lift_peak(frames, p, valid, joints, leg, before_frame,
                            max(1, int(round(2.0 * fps))))
 
 
-def _plate_direction(frames, p, valid, joints, leg, span):
+def plate_direction(frames, p, valid, joints, leg, span):
     """+1 or -1 per row: the image direction of the plate.
 
     The hips travel to the plate in every delivery, while the pivot foot can step past the
@@ -202,6 +204,10 @@ def _plate_direction(frames, p, valid, joints, leg, span):
     the lead foot tells the direction.
     """
     stride = p[:, joints.ankle, 0] - p[:, joints.rear_ankle, 0]
+    # A foot that was not found lies anywhere: keep the last direction both feet showed.
+    feet = np.flatnonzero(valid[:, [joints.ankle, joints.rear_ankle]].all(axis=1))
+    if len(feet):
+        stride = stride[feet[np.maximum(np.searchsorted(feet, np.arange(len(frames)), side='right') - 1, 0)]]
     direction = np.where(stride >= 0, 1., -1.)
     hips = [joints.hip, joints.rear_hip]
     seen = np.flatnonzero(valid[:, hips].all(axis=1))
@@ -214,10 +220,14 @@ def _plate_direction(frames, p, valid, joints, leg, span):
     return direction
 
 
-def _find_release(frames, p, valid, joints, leg, fps, span):
-    """The fastest throw: (release frame, lay-back row, lay-back seen to its end), or None."""
+def _find_release(frames, p, valid, joints, leg, fps, span, blurred=False):
+    """The fastest throw: (release frame, hand seen there, lay-back row, lay-back seen to its end).
+
+    None without one. ``blurred`` also accepts an arm that motion blur hid until it had
+    swung below the shoulder, common at 70 fps; used only when nothing else was found.
+    """
     shoulder, elbow, wrist = joints.shoulder, joints.elbow, joints.wrist
-    direction = _plate_direction(frames, p, valid, joints, leg, span)
+    direction = plate_direction(frames, p, valid, joints, leg, span)
     # The feet were in a stride within the last 0.3 s; they can be together again at release.
     ankles = [joints.ankle, joints.rear_ankle]
     stride = valid[:, ankles].all(axis=1) & (np.abs(p[:, ankles[0], 0] - p[:, ankles[1], 0]) > .55 * leg)
@@ -242,6 +252,17 @@ def _find_release(frames, p, valid, joints, leg, fps, span):
                  & (p[:, elbow, 1] < p[:, shoulder, 1] + .25 * leg))
     behind = raised & ((angle >= RELEASE_ANGLE) | (ahead <= .1))
     front = raised & (angle <= 60) & (angle >= -30) & (ahead >= .2)
+    if blurred:
+        sight = np.flatnonzero(seen)
+        after_gap = sight[1:][raised[sight[:-1]] & (np.diff(frames[sight]) > 1)]
+        after_gap = after_gap[strode[after_gap] & (above[after_gap] < -.15) & (ahead[after_gap] >= .2)
+                              & (angle[after_gap] <= 60)]
+        front[after_gap] = raised[after_gap] = True
+    # Frames without a person have no row. The coarse scan leaves out frames on purpose.
+    step = max(1, int(round(fps / 60.)))
+
+    def missing(first, last):
+        return int(np.maximum(np.diff(frames[first:last + 1]) - step, 0).sum())
 
     def travel(row, others):
         """Distance (leg lengths) and time from one row to others, and whether a hand can do it.
@@ -270,7 +291,9 @@ def _find_release(frames, p, valid, joints, leg, fps, span):
             continue
         up = rows[np.searchsorted(at, frames[release] - span(.15)):index + 1]
         cocked = up[laid_back[up]]
-        hidden = not len(up) or release - up[0] - len(up) >= span(.015)
+        first = np.searchsorted(frames, frames[release] - span(.15))
+        hidden = not len(up) or (release - first - len(up) + missing(max(first - 1, 0), release)
+                                 >= span(.015))
         if not len(cocked) and not hidden:
             continue  # the hand came forward without a lay-back
         after = rows[index + 2:np.searchsorted(at, frames[release] + span(.04), side='right')]
@@ -279,17 +302,18 @@ def _find_release(frames, p, valid, joints, leg, fps, span):
         if best is not None and fastest <= best[0]:
             continue
         frame = frames[release]
-        if release - start > 1:
+        if release - start > 1 or missing(start, release):
             # The hand came out from behind the head already turned further.
             frame = max(frames[start] + 1, frame - int(round((RELEASE_ANGLE - angle[release]) / FOREARM_TURN * fps)))
         if len(cocked):
             lay_back = cocked[np.argmax(angle[cocked])]
             # An arm that was hidden after this may have laid back further there.
-            complete = bool(release - lay_back - np.sum(up >= lay_back) < span(.015))
+            complete = bool(release - lay_back - np.sum(up >= lay_back) + missing(lay_back, release)
+                            < span(.015))
         else:
             lay_back = max(0, np.searchsorted(frames, frame - span(MER_TO_RELEASE), side='right') - 1)
             complete = False
-        best = (fastest, int(frame), lay_back, complete)
+        best = (fastest, int(frame), bool(frame == frames[release]), lay_back, complete)
     return None if best is None else best[1:]
 
 
@@ -337,28 +361,28 @@ def _detect_arrays(frames, p, fps, throwing_hand):
     result = PitchEvents()
     if not len(frames):
         return result
-    fps = _clean_fps(fps)
+    fps = clean_fps(fps)
 
     def span(seconds):
         return max(1, int(round(seconds * fps)))
 
     joints = pitch_joints(throwing_hand)
     valid = np.isfinite(p).all(axis=2) & (p[:, :, 2] >= .6)
-    leg = _leg_length(p, valid, joints)
+    leg = leg_length(p, valid, joints)
     if leg is None:
         return result
 
-    found = _find_release(frames, p, valid, joints, leg, fps, span)
+    found = (_find_release(frames, p, valid, joints, leg, fps, span)
+             or _find_release(frames, p, valid, joints, leg, fps, span, blurred=True))
     if found is not None:
-        result.br, mer, result.mer_confirmed = found
-        result.br_confirmed = True  # the forearm was seen in front, so the throw is complete
+        result.br, result.br_confirmed, mer, result.mer_confirmed = found
         result.mer = int(frames[mer])
         contact = _foot_contact(frames, p, valid, joints, leg, mer, span)
         result.fc = None if contact is None else int(frames[contact])
 
-    # Preparation: highest knee lift before contact (or release), not the
+    # Preparation: highest knee lift before contact (or lay-back), not the
     # global maximum, which a later step or follow-through can win.
-    limit = result.fc if result.fc is not None else result.br
+    limit = result.fc if result.fc is not None else result.mer
     reach = span(2.0) if result.fc is not None else span(2.5)
     result.preparation = _knee_lift_peak(frames, p, valid, joints, leg, limit, reach)
     return result

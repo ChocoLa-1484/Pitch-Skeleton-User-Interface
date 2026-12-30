@@ -212,9 +212,12 @@ class VideoToImagesThread(QThread):
         return video_images, fps, count
 
     def run(self):
-        # capture from web cam
-        video_images, fps_1, count = self.video_to_frame(self.video_path)
-        video_images_2, fps_2, count_2 = self.video_to_frame(self.video_path_2)
+        try:
+            video_images, fps_1, count = self.video_to_frame(self.video_path)
+            video_images_2, fps_2, count_2 = self.video_to_frame(self.video_path_2)
+        except Exception as exc:  # a damaged file or no memory left: the page must not wait for ever
+            print(f"[影片] 讀取失敗：{exc!r}")
+            video_images, fps_1, count, video_images_2, fps_2, count_2 = [], 0., 0, [], 0., 0
         # 以第一支影片的 FPS 為主；若第一支無效則回退第二支
         fps = fps_1 if np.isfinite(fps_1) and fps_1 > 0 else fps_2
         # 以較小幀數避免越界
@@ -337,7 +340,9 @@ class VideoCaptureThread(QThread):
         except Exception as exc:  # e.g. a camera unplugged: the SDK raises
             self.failure = f"相機取像錯誤，已中斷連接：{exc}"
         dropped = f"，略過 {self.dropped} 組不完整畫面" if self.dropped else ""
-        print(f"[VideoCaptureThread] 停止: 總捕獲 {count} 幀{dropped}")
+        alone = getattr(self.cameras, "skipped", 0)
+        alone = f"，{alone} 張因另一台漏幀而略過" if alone else ""
+        print(f"[VideoCaptureThread] 停止: 總捕獲 {count} 幀{dropped}{alone}")
         if self.failure:
             print(f"[VideoCaptureThread] {self.failure}")
         try:
@@ -345,6 +350,11 @@ class VideoCaptureThread(QThread):
         finally:
             if self.failure:
                 self.failed.emit(self.failure)
+
+    @property
+    def side_lag_s(self):
+        """Seconds by which the side images are taken after the front ones."""
+        return self.cameras.side_lag()
 
     def lost(self):
         """Why the capture ended by itself while it was meant to run, else ""."""

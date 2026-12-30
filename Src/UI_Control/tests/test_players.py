@@ -63,6 +63,18 @@ class RosterTests(unittest.TestCase):
         self.assertNotIn("team", self.file.read_text(encoding="utf-8"))
         self.assertEqual(players.VENUES, ("成大牛棚", "台鋼牛棚", "高雄長庚", "實驗室"))
 
+    def test_height_is_optional_and_checked(self):
+        normalize, find = players.normalize_player, players.find_player
+        player = {"code": "Lin", "name": "林子偉", "hand": "right"}
+        for typed, saved in ((None, None), ("", None), ("181.5", 181.5), (181.5, 181.5)):
+            self.assertEqual(normalize({**player, "height_cm": typed})["height_cm"], saved)
+        for typed in ("1.81", "181cm", "0", 300):
+            with self.assertRaisesRegex(ValueError, "身高"):
+                normalize({**player, "height_cm": typed})
+        self.assertIsNone(normalize(player)["height_cm"])  # rosters saved before
+        self.assertEqual(find([normalize(player)], "lin")["code"], "Lin")
+        self.assertIsNone(find([normalize(player)], "UnNamed01"))
+
     def test_folder_name_comes_from_english_name_and_stays_unique(self):
         self.assertEqual(players.name_to_code("Lin Tzu-Wei"), "LinTzuWei")
         self.assertEqual(players.name_to_code("chen ta"), "ChenTa")
@@ -301,7 +313,20 @@ class PlayerEditorTests(unittest.TestCase):
         form = dialog.layout()
         labels = [form.itemAt(i, form.LabelRole).widget().text() for i in range(form.rowCount())
                   if form.itemAt(i, form.LabelRole) is not None]
-        self.assertEqual(labels, ["姓名 *", "英文名字 *", "錄影資料夾", "投球手別", "場地", "備註"])
+        self.assertEqual(labels, ["姓名 *", "英文名字 *", "錄影資料夾", "投球手別", "身高", "場地", "備註"])
+
+    def test_editor_saves_the_height(self):
+        dialog = self.make([])
+        dialog.name.setText("王小明")
+        dialog.english.setText("Wang Hsiao-Ming")
+        dialog.body_height.setText("178")
+        dialog.accept()
+        self.assertEqual(dialog.result_player["height_cm"], 178.)
+        dialog = self.make([dialog.result_player], dialog.result_player)
+        self.assertEqual(dialog.body_height.text(), "178")
+        dialog.body_height.setText("")
+        dialog.accept()
+        self.assertIsNone(dialog.result_player["height_cm"])
 
     def test_english_name_follows_chinese_name_until_edited(self):
         dialog = self.make([{"code": "LinTzuWei"}])
